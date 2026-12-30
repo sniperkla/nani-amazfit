@@ -22,9 +22,11 @@ fn coord_patterns() -> &'static [Regex] {
     PATS.get_or_init(|| {
         vec![
             Regex::new(r"@(-?\d+\.\d+),(-?\d+\.\d+)").unwrap(),
-            Regex::new(r"(?i)[?&](?:q|query|ll|destination|daddr|sll)=(-?\d+\.\d+)(?:%2C|,)\s*(-?\d+\.\d+)").unwrap(),
+            Regex::new(r"(?i)[?&](?:q|query|ll|center|destination|daddr|sll)=(-?\d+\.\d+)(?:%2C|,)\s*(-?\d+\.\d+)").unwrap(),
             Regex::new(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)").unwrap(),
             Regex::new(r"(?i)/maps/search/(-?\d+\.\d+)(?:%2C|,)\+?(-?\d+\.\d+)").unwrap(),
+            Regex::new(r"center=(-?\d+\.\d+)%2C(-?\d+\.\d+)").unwrap(),
+            Regex::new(r"\[null,null,(-?\d+\.\d+),(-?\d+\.\d+)\]").unwrap(),
         ]
     })
 }
@@ -34,9 +36,32 @@ fn place_name_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)/maps/place/([^/@?]+)").unwrap())
 }
 
+fn query_name_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)[?&](?:q|query)=([^&]+)").unwrap())
+}
+
 fn plain_coord_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(-?\d{1,2}\.\d{3,})\s*[,\s]\s*(-?\d{1,3}\.\d{3,})").unwrap())
+}
+
+pub fn extract_place_name_from_url(url_str: &str) -> Option<String> {
+    if let Some(caps) = place_name_regex().captures(url_str) {
+        let raw = caps.get(1)?.as_str();
+        let clean = percent_decode_basic(raw).replace('+', " ").trim().to_string();
+        if !clean.is_empty() && !plain_coord_regex().is_match(&clean) {
+            return Some(clean);
+        }
+    }
+    if let Some(caps) = query_name_regex().captures(url_str) {
+        let raw = caps.get(1)?.as_str();
+        let clean = percent_decode_basic(raw).replace('+', " ").trim().to_string();
+        if !clean.is_empty() && !plain_coord_regex().is_match(&clean) {
+            return Some(clean);
+        }
+    }
+    None
 }
 
 pub fn extract_coords_from_url(url_str: &str) -> Option<ParsedLocation> {
@@ -45,12 +70,7 @@ pub fn extract_coords_from_url(url_str: &str) -> Option<ParsedLocation> {
             let lat: f64 = caps.get(1)?.as_str().parse().ok()?;
             let lng: f64 = caps.get(2)?.as_str().parse().ok()?;
             if is_valid_coord(lat, lng) {
-                let name = place_name_regex()
-                    .captures(url_str)
-                    .and_then(|c| c.get(1))
-                    .map(|m| percent_decode_basic(m.as_str()).replace('+', " "))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                let name = extract_place_name_from_url(url_str)
                     .unwrap_or_else(|| "Map Pin".to_string());
                 return Some(ParsedLocation {
                     name,
@@ -95,14 +115,63 @@ pub fn extract_coords_from_text(text: &str) -> Option<ParsedLocation> {
     })
 }
 
-async fn resolve_short_map_url(client: &Client, link: &str) -> Option<ParsedLocation> {
-    let resp = client.get(link).send().await.ok()?;
-    let final_url = resp.url().to_string();
-    if let Some(loc) = extract_coords_from_url(&final_url) {
-        return Some(loc);
+async fn resolve_map_url(client: &Client, link: &str) -> Option<ParsedLocation> {
+    let place_hint = extract_place_name_from_url(link);
+
+    let resp = client
+        .get(link)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
+        .send()
+        .await
+        .ok();
+
+    if let Some(r) = resp {
+        let final_url = r.url().to_string();
+        if let Some(mut loc) = extract_coords_from_url(&final_url) {
+            if loc.name == "Map Pin" {
+                if let Some(hint) = place_hint.or_else(|| extract_place_name_from_url(&final_url)) {
+                    loc.name = title_case_if_lower(&hint);
+                }
+            }
+            return Some(loc);
+        }
+
+        let final_hint = place_hint
+            .clone()
+            .or_else(|| extract_place_name_from_url(&final_url));
+
+        if let Ok(body) = r.text().await {
+            if let Some(mut loc) = extract_coords_from_url(&body) {
+                if loc.name == "Map Pin" {
+                    if let Some(hint) = final_hint {
+                        loc.name = title_case_if_lower(&hint);
+                    }
+                }
+                return Some(loc);
+            }
+        }
+
+        if let Some(hint) = place_hint.or_else(|| extract_place_name_from_url(&final_url)) {
+            if let Some(mut loc) = geocode_nominatim(client, &hint).await {
+                loc.name = title_case_if_lower(&hint);
+                loc.source = "MAP";
+                return Some(loc);
+            }
+        }
+    } else if let Some(hint) = place_hint {
+        if let Some(mut loc) = geocode_nominatim(client, &hint).await {
+            loc.name = title_case_if_lower(&hint);
+            loc.source = "MAP";
+            return Some(loc);
+        }
     }
-    let body = resp.text().await.ok()?;
-    extract_coords_from_url(&body)
+
+    None
 }
 
 #[derive(Deserialize)]
@@ -149,16 +218,17 @@ pub async fn parse_user_text(client: &Client, text: &str) -> Option<ParsedLocati
         return None;
     }
 
-    // 1. Check URLs inside message
     if let Some(m) = url_regex().find(trimmed) {
         let link = m.as_str();
         let mut parsed = extract_coords_from_url(link);
         if parsed.is_none()
-            && (link.contains("maps.app.goo.gl")
+            && (link.contains("google.com/maps")
+                || link.contains("maps.google.")
+                || link.contains("maps.app.goo.gl")
                 || link.contains("goo.gl/maps")
                 || link.contains("maps.apple.com"))
         {
-            parsed = resolve_short_map_url(client, link).await;
+            parsed = resolve_map_url(client, link).await;
         }
         if let Some(mut loc) = parsed {
             let label = trimmed.replace(link, "").trim().to_string();
@@ -169,12 +239,10 @@ pub async fn parse_user_text(client: &Client, text: &str) -> Option<ParsedLocati
         }
     }
 
-    // 2. Direct lat, lng in text
     if let Some(loc) = extract_coords_from_text(trimmed) {
         return Some(loc);
     }
 
-    // 3. Place name geocoding
     let query = trimmed
         .strip_prefix("/go ")
         .or_else(|| trimmed.strip_prefix("/GO "))
@@ -185,6 +253,22 @@ pub async fn parse_user_text(client: &Client, text: &str) -> Option<ParsedLocati
     }
 
     None
+}
+
+fn title_case_if_lower(s: &str) -> String {
+    if s.chars().any(|c| c.is_uppercase()) {
+        return s.to_string();
+    }
+    s.split_whitespace()
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn percent_decode_basic(input: &str) -> String {

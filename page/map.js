@@ -308,16 +308,29 @@ Page(
 
     onReceivedFile(file) {
       file.on('change', (ev) => {
-        if (ev && ev.data && ev.data.readyState === 'transferred') {
+        const st = ev && ev.data && ev.data.readyState
+        if (st === 'transferred') {
           this.state.mapFetchInFlight = false
           const params = file.params || {}
           if (params.type === 'map' && this.currentStyle() !== 'vec') {
+            const firstLoad = !this.state.hasRealMapImg
             this.state.hasRealMapImg = true
+            if (this.state.widgets.canvas) {
+              this.state.widgets.canvas.setProperty(prop.VISIBLE, false)
+            }
             if (this.state.widgets.mapImg) {
-              this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
               this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+              this.state.widgets.mapImg.setProperty(prop.MORE, {
+                src: file.filePath
+              })
+            }
+            if (firstLoad) {
+              showToast({ content: 'Map loaded' })
             }
           }
+        } else if (st === 'error' || st === 'canceled') {
+          this.state.mapFetchInFlight = false
+          showToast({ content: `Map tx ${st}` })
         }
       })
     },
@@ -450,6 +463,9 @@ Page(
         if (this.state.widgets.mapImg) {
           this.state.widgets.mapImg.setProperty(prop.VISIBLE, false)
         }
+        if (this.state.widgets.canvas) {
+          this.state.widgets.canvas.setProperty(prop.VISIBLE, true)
+        }
         this.drawMap()
         showToast({ content: 'Vector map' })
       } else {
@@ -518,10 +534,13 @@ Page(
         .then((res) => {
           if (!res || !res.ok) {
             this.state.mapFetchInFlight = false
+            const errMsg = (res && res.error) || 'map_err'
+            showToast({ content: `Map: ${errMsg}` })
           }
         })
         .catch(() => {
           this.state.mapFetchInFlight = false
+          showToast({ content: 'Map: phone timeout' })
         })
     },
 

@@ -232,25 +232,37 @@ AppSideService(
           timeout: 10000
         })
 
-        dlTask.onSuccess = async () => {
+        dlTask.onSuccess = async (dlData) => {
           try {
-            await this.convert({
-              filePath: `data://download/${rawName}`,
-              targetFilePath: `data://download/${convName}`
+            const downloadedPath =
+              (dlData && dlData.filePath) || `data://download/${rawName}`
+            const targetPath = `data://download/${convName}`
+            const convRes = await this.convert({
+              filePath: downloadedPath,
+              targetFilePath: targetPath
             })
-            this.sendFile(`data://download/${convName}`, {
+            const sendPath = (convRes && convRes.filePath) || targetPath
+            const txTask = this.sendFile(sendPath, {
               type: 'map',
               style: String(style),
               zoom: String(zoom)
             })
-            res(null, { ok: true, queued: true })
+            if (txTask && typeof txTask.on === 'function') {
+              txTask.on('change', (ev) => {
+                if (ev && ev.data && ev.data.readyState === 'error') {
+                  this.error('map sendFile error')
+                }
+              })
+            }
+            res(null, { ok: true, queued: true, sendPath })
           } catch (err) {
-            res(null, { ok: false, error: `convert_err: ${err && err.message ? err.message : err}` })
+            res(null, { ok: false, error: `convert: ${err && err.message ? err.message : err}` })
           }
         }
 
-        dlTask.onFail = () => {
-          res(null, { ok: false, error: 'download_failed' })
+        dlTask.onFail = (failData) => {
+          const code = failData && (failData.code || failData.status || failData.message)
+          res(null, { ok: false, error: `dl_fail: ${code || 'network'}` })
         }
       } catch (err) {
         res(null, { ok: false, error: String(err && err.message ? err.message : err) })
