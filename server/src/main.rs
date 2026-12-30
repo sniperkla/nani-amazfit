@@ -6,11 +6,13 @@ mod map_renderer;
 mod parser;
 mod router_engine;
 mod telegram;
+mod voice;
 
 use api::{build_router, AppState};
 use config::Config;
 use db::Database;
 use map_renderer::MapRenderer;
+use voice::VoiceEngine;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -55,12 +57,14 @@ async fn main() {
         .expect("Failed to build HTTP client");
 
     let renderer = Arc::new(MapRenderer::new(cfg.tile_url_template.clone(), 256));
+    let voice = Arc::new(VoiceEngine::new(128));
 
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         db: db.clone(),
         client: client.clone(),
         renderer,
+        voice,
         sessions: RwLock::new(HashMap::new()),
     });
 

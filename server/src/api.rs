@@ -3,6 +3,9 @@ use crate::db::{Database, Destination};
 use crate::geo::{bearing_deg, haversine_m, is_valid_coord, snap_to_polyline};
 use crate::map_renderer::MapRenderer;
 use crate::router_engine::{compute_route, ComputedRoute, RouteStep};
+use crate::voice::{
+    build_auto_voice_cue, build_current_voice_phrase, normalize_lang, VoiceCue, VoiceEngine,
+};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -34,6 +37,7 @@ pub struct AppState {
     pub db: Arc<Database>,
     pub client: Client,
     pub renderer: Arc<MapRenderer>,
+    pub voice: Arc<VoiceEngine>,
     pub sessions: RwLock<HashMap<String, NavSession>>,
 }
 
@@ -46,6 +50,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/mode", post(set_mode))
         .route("/v1/nav/update", post(nav_update))
         .route("/v1/nav/map.png", get(render_nav_map))
+        .route("/v1/nav/voice.mp3", get(render_nav_voice))
         .with_state(state)
 }
 
@@ -70,7 +75,8 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "ok": true,
         "service": "tg-nav-server",
         "routing": if state.cfg.google_maps_api_key.is_some() { "google_routes_v2+osrm" } else { "osrm" },
-        "telegram": state.cfg.telegram_bot_token.is_some()
+        "telegram": state.cfg.telegram_bot_token.is_some(),
+        "voice": true
     }))
 }
 
@@ -196,6 +202,7 @@ struct NavUpdateRequest {
     lat: f64,
     lng: f64,
     mode: Option<String>,
+    lang: Option<String>,
     force_reroute: Option<bool>,
 }
 
@@ -215,6 +222,8 @@ struct NavUpdateResponse {
     bearing_deg: i64,
     traveled_idx: usize,
     next_step: Option<NextTurnInfo>,
+    voice_cue: Option<VoiceCue>,
+    voice_prompt: String,
     /// Sent on initial route or after a reroute to save BLE bandwidth
     points: Option<Vec<[f64; 2]>>,
 }
@@ -293,6 +302,8 @@ async fn nav_update(
         })
     };
 
+    let is_initial_route = existing_route.is_none();
+
     if existing_route.is_none() {
         need_route = true;
     } else if let Some(ref r) = existing_route {
@@ -352,6 +363,36 @@ async fn nav_update(
     let next_step = pick_next_step(snapped_lat, snapped_lng, &route.steps);
     let bearing = bearing_deg(snapped_lat, snapped_lng, dest_lat, dest_lng).round() as i64;
 
+    let voice_lang = normalize_lang(req.lang.as_deref().unwrap_or("th"));
+    let step_type = next_step.as_ref().map(|s| s.r#type.as_str());
+    let step_mod = next_step.as_ref().map(|s| s.r#mod.as_str());
+    let step_name = next_step.as_ref().map(|s| s.name.as_str());
+    let step_dist = next_step
+        .as_ref()
+        .map(|s| s.distance_m)
+        .unwrap_or(rem_dist_m.round() as i64);
+
+    let voice_cue = build_auto_voice_cue(
+        voice_lang,
+        arrived,
+        rerouted,
+        is_initial_route,
+        &dest_name,
+        step_type,
+        step_mod,
+        step_name,
+        step_dist,
+    );
+    let voice_prompt = build_current_voice_phrase(
+        voice_lang,
+        arrived,
+        &dest_name,
+        step_type,
+        step_mod,
+        step_name,
+        step_dist,
+    );
+
     // Save/refresh session (evict stale sessions older than 2 hours)
     {
         let now_ms = Utc::now().timestamp_millis();
@@ -388,6 +429,8 @@ async fn nav_update(
         bearing_deg: bearing,
         traveled_idx,
         next_step,
+        voice_cue,
+        voice_prompt,
         points: if rerouted {
             Some(route.watch_points)
         } else {
@@ -493,6 +536,37 @@ async fn render_nav_map(
             (header::CACHE_CONTROL, "no-store"),
         ],
         png,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct VoiceQuery {
+    text: String,
+    lang: Option<String>,
+    key: Option<String>,
+}
+
+async fn render_nav_voice(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<VoiceQuery>,
+) -> Result<Response, StatusCode> {
+    check_auth(&state.cfg, &headers, q.key.as_deref())?;
+    let lang = normalize_lang(q.lang.as_deref().unwrap_or("th"));
+    let mp3 = state
+        .voice
+        .synthesize_mp3(&state.client, &q.text, lang)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "audio/mpeg"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        mp3,
     )
         .into_response())
 }

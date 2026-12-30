@@ -16,6 +16,7 @@ Page(
     state: {
       destinations: [],
       travelMode: 'moto',
+      voiceLang: 'th',
       syncing: false,
       gpsFix: null,
       statusText: 'Syncing with Rust server...',
@@ -109,6 +110,8 @@ Page(
         if (Array.isArray(cached)) this.state.destinations = cached
         const mode = storage.getItem('tg_nav_mode')
         if (MODES.includes(mode)) this.state.travelMode = mode
+        const vLang = storage.getItem('tg_nav_voice_lang')
+        if (vLang === 'th' || vLang === 'en' || vLang === 'off') this.state.voiceLang = vLang
       } catch (_) {}
     },
 
@@ -116,6 +119,7 @@ Page(
       try {
         storage.setItem('tg_nav_destinations', this.state.destinations)
         storage.setItem('tg_nav_mode', this.state.travelMode)
+        storage.setItem('tg_nav_voice_lang', this.state.voiceLang)
       } catch (_) {}
     },
 
@@ -179,6 +183,9 @@ Page(
             this.state.travelMode = res.travelMode
             this.updateModeButton()
           }
+          if (res.voiceLang === 'th' || res.voiceLang === 'en' || res.voiceLang === 'off') {
+            this.state.voiceLang = res.voiceLang
+          }
           this.saveCachedDestinations()
 
           const tag = res.backend === 'rust' ? 'Rust OK' : 'Local'
@@ -224,6 +231,7 @@ Page(
       if (app && app.globalData) {
         app.globalData.selectedDestination = dest
         app.globalData.travelMode = this.state.travelMode
+        app.globalData.voiceLang = this.state.voiceLang
         if (this.state.gpsFix) app.globalData.lastFix = this.state.gpsFix
       }
       push({ url: 'page/map' })

@@ -65,6 +65,7 @@ AppSettingsPage({
     this.state.props = props
     const destinations = this.getDestinations(props)
     const mode = cleanValue(props.settingsStorage.getItem('travel_mode')) || 'moto'
+    const voiceLang = cleanValue(props.settingsStorage.getItem('voice_lang')) || 'th'
 
     return View(
       {
@@ -193,6 +194,67 @@ AppSettingsPage({
                     fontSize: '13px'
                   },
                   onClick: () => props.settingsStorage.setItem('travel_mode', 'foot')
+                })
+              ]
+            )
+          ]
+        ),
+
+        Section(
+          {
+            style: {
+              backgroundColor: '#ffffff',
+              borderRadius: '12px',
+              padding: '14px',
+              marginBottom: '14px'
+            }
+          },
+          [
+            Text({ style: { fontWeight: '700', fontSize: '15px', marginBottom: '8px' } }, '3. Voice Navigation Sound'),
+            View(
+              {
+                style: {
+                  display: 'flex',
+                  flexDirection: 'row',
+                  gap: '8px'
+                }
+              },
+              [
+                Button({
+                  label: 'ไทย (TH)',
+                  style: {
+                    flex: 1,
+                    backgroundColor: voiceLang === 'th' ? '#0284c7' : '#e2e8f0',
+                    color: voiceLang === 'th' ? '#ffffff' : '#334155',
+                    borderRadius: '8px',
+                    padding: '8px',
+                    fontSize: '13px'
+                  },
+                  onClick: () => props.settingsStorage.setItem('voice_lang', 'th')
+                }),
+                Button({
+                  label: 'English (EN)',
+                  style: {
+                    flex: 1,
+                    backgroundColor: voiceLang === 'en' ? '#0284c7' : '#e2e8f0',
+                    color: voiceLang === 'en' ? '#ffffff' : '#334155',
+                    borderRadius: '8px',
+                    padding: '8px',
+                    fontSize: '13px'
+                  },
+                  onClick: () => props.settingsStorage.setItem('voice_lang', 'en')
+                }),
+                Button({
+                  label: 'Muted',
+                  style: {
+                    flex: 1,
+                    backgroundColor: voiceLang === 'off' ? '#ef4444' : '#e2e8f0',
+                    color: voiceLang === 'off' ? '#ffffff' : '#334155',
+                    borderRadius: '8px',
+                    padding: '8px',
+                    fontSize: '13px'
+                  },
+                  onClick: () => props.settingsStorage.setItem('voice_lang', 'off')
                 })
               ]
             )

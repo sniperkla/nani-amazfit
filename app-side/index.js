@@ -2,6 +2,7 @@ import { BaseSideService } from '@zeppos/zml/base-side'
 
 const MAX_DESTINATIONS = 25
 let mapTransferSeq = 0
+let voiceTransferSeq = 0
 
 function cleanSetting(raw) {
   if (raw == null) return ''
@@ -27,6 +28,12 @@ function getTravelMode() {
   const mode = cleanSetting(settings.settingsStorage.getItem('travel_mode'))
   if (mode === 'foot' || mode === 'moto' || mode === 'driving') return mode
   return 'moto'
+}
+
+function getVoiceLang() {
+  const v = cleanSetting(settings.settingsStorage.getItem('voice_lang')).toLowerCase()
+  if (v === 'en' || v === 'off' || v === 'th') return v
+  return 'th'
 }
 
 function getStoredDestinations() {
@@ -87,6 +94,7 @@ async function rustFetch(path, method, bodyObj) {
 
 async function handleGetDestinations() {
   const cfg = getRustConfig()
+  const voiceLang = getVoiceLang()
   if (cfg.enabled) {
     try {
       const data = await rustFetch('/v1/destinations', 'GET')
@@ -99,7 +107,8 @@ async function handleGetDestinations() {
         backend: 'rust',
         hasConfig: true,
         destinations: list,
-        travelMode: mode
+        travelMode: mode,
+        voiceLang
       }
     } catch (err) {
       return {
@@ -108,7 +117,8 @@ async function handleGetDestinations() {
         hasConfig: true,
         message: `Server error: ${err.message}`,
         destinations: getStoredDestinations(),
-        travelMode: getTravelMode()
+        travelMode: getTravelMode(),
+        voiceLang
       }
     }
   }
@@ -119,14 +129,21 @@ async function handleGetDestinations() {
     backend: 'standalone',
     hasConfig: hasToken,
     destinations: getStoredDestinations(),
-    travelMode: getTravelMode()
+    travelMode: getTravelMode(),
+    voiceLang
   }
 }
 
 async function handleNavUpdate(params) {
   const cfg = getRustConfig()
+  const settingLang = getVoiceLang()
+  const reqLang =
+    (params && params.lang && params.lang !== 'off' ? params.lang : null) ||
+    (settingLang === 'en' ? 'en' : 'th')
+
   if (cfg.enabled) {
-    const data = await rustFetch('/v1/nav/update', 'POST', params)
+    const payload = Object.assign({}, params || {}, { lang: reqLang })
+    const data = await rustFetch('/v1/nav/update', 'POST', payload)
     return data
   }
 
@@ -165,6 +182,8 @@ async function handleNavUpdate(params) {
               distance_m: Math.round(next.distance || 0)
             }
           : null,
+        voice_cue: null,
+        voice_prompt: '',
         points: pts.slice(0, 110)
       }
     }
@@ -185,6 +204,8 @@ async function handleNavUpdate(params) {
     bearing_deg: 0,
     traveled_idx: 0,
     next_step: null,
+    voice_cue: null,
+    voice_prompt: '',
     points: [
       [lat, lng],
       [to_lat, to_lng]
@@ -210,7 +231,6 @@ AppSideService(
       const heading = Math.round((params && params.heading) || 0)
       const sessionId = (params && params.session_id) || ''
 
-      // Alternate between two filenames so Zepp OS IMG widget always reloads fresh pixels
       mapTransferSeq = (mapTransferSeq + 1) % 2
       const rawName = `nav_map_${mapTransferSeq}.png`
       const convName = `nav_map_c_${mapTransferSeq}.png`
@@ -269,6 +289,59 @@ AppSideService(
       }
     },
 
+    fetchAndTransferVoice(params, res) {
+      const cfg = getRustConfig()
+      if (!cfg.enabled) {
+        res(null, { ok: false, error: 'RUST_NOT_CONFIGURED' })
+        return
+      }
+
+      const text = String((params && params.text) || '').trim()
+      if (!text) {
+        res(null, { ok: false, error: 'EMPTY_TEXT' })
+        return
+      }
+      const lang = (params && params.lang) === 'en' ? 'en' : 'th'
+
+      voiceTransferSeq = (voiceTransferSeq + 1) % 2
+      const rawName = `nav_voice_${voiceTransferSeq}.mp3`
+
+      const qs =
+        `text=${encodeURIComponent(text)}` +
+        `&lang=${encodeURIComponent(lang)}` +
+        (cfg.apiKey ? `&key=${encodeURIComponent(cfg.apiKey)}` : '')
+
+      const url = `${cfg.url}/v1/nav/voice.mp3?${qs}`
+
+      try {
+        const dlTask = this.download(url, {
+          filePath: rawName,
+          timeout: 8000
+        })
+
+        dlTask.onSuccess = (dlData) => {
+          try {
+            const downloadedPath =
+              (dlData && dlData.filePath) || `data://download/${rawName}`
+            this.sendFile(downloadedPath, {
+              type: 'voice',
+              lang
+            })
+            res(null, { ok: true, queued: true })
+          } catch (err) {
+            res(null, { ok: false, error: `voice_tx: ${err && err.message ? err.message : err}` })
+          }
+        }
+
+        dlTask.onFail = (failData) => {
+          const code = failData && (failData.code || failData.status || failData.message)
+          res(null, { ok: false, error: `voice_dl: ${code || 'network'}` })
+        }
+      } catch (err) {
+        res(null, { ok: false, error: String(err && err.message ? err.message : err) })
+      }
+    },
+
     onRequest(req, res) {
       const method = req && req.method
 
@@ -280,7 +353,8 @@ AppSideService(
               ok: false,
               message: String(err && err.message ? err.message : err),
               destinations: getStoredDestinations(),
-              travelMode: getTravelMode()
+              travelMode: getTravelMode(),
+              voiceLang: getVoiceLang()
             })
           )
         return
@@ -300,6 +374,19 @@ AppSideService(
 
       if (method === 'FETCH_MAP_TILE') {
         this.fetchAndTransferMapTile(req.params, res)
+        return
+      }
+
+      if (method === 'FETCH_VOICE_AUDIO') {
+        this.fetchAndTransferVoice(req.params, res)
+        return
+      }
+
+      if (method === 'SET_VOICE_LANG') {
+        const raw = String((req.params && req.params.voiceLang) || 'th').toLowerCase()
+        const v = raw === 'en' || raw === 'off' || raw === 'th' ? raw : 'th'
+        settings.settingsStorage.setItem('voice_lang', v)
+        res(null, { ok: true, voiceLang: v })
         return
       }
 
