@@ -581,16 +581,16 @@ Page(
       if (!this.state.widgets.exploreBtn) return
       if (this.state.freePan || this.state.overviewMode) {
         this.state.widgets.exploreBtn.setProperty(prop.MORE, {
-          text: 'RECENTER',
           normal_color: 0xd97706,
           color: 0xffffff
         })
+        this.state.widgets.exploreBtn.setProperty(prop.TEXT, 'LIVE')
       } else {
         this.state.widgets.exploreBtn.setProperty(prop.MORE, {
-          text: 'ALL',
           normal_color: 0x1e293b,
           color: 0x38bdf8
         })
+        this.state.widgets.exploreBtn.setProperty(prop.TEXT, 'ALL')
       }
     },
 
@@ -821,6 +821,7 @@ Page(
               this.state.tileHeading = this.state.lastMapFetchHeading || 0
             }
             if (this.state.widgets.canvas) {
+              this.state.widgets.canvas.clear({ x: 0, y: 0, w: SCREEN_W, h: SCREEN_H })
               this.state.widgets.canvas.setProperty(prop.VISIBLE, false)
             }
             if (this.state.widgets.mapImg) {
@@ -887,9 +888,9 @@ Page(
       const rx = dxPx * cosH + dyPx * sinH
       const ry = -dxPx * sinH + dyPx * cosH
 
-      // Shift map opposite to user movement so user stays centered under live arrow
-      const ox = MAP_BASE_OFFSET + Math.max(-140, Math.min(140, Math.round(-rx)))
-      const oy = MAP_BASE_OFFSET + Math.max(-140, Math.min(140, Math.round(-ry)))
+      // Subtle shift opposite to user movement so map stays full-bleed until next tile arrives
+      const ox = MAP_BASE_OFFSET + Math.max(-60, Math.min(60, Math.round(-rx)))
+      const oy = MAP_BASE_OFFSET + Math.max(-60, Math.min(60, Math.round(-ry)))
       this.state.mapImgX = ox
       this.state.mapImgY = oy
       this.state.widgets.mapImg.setProperty(prop.MORE, { x: ox, y: oy })
@@ -1379,6 +1380,13 @@ Page(
     drawMap() {
       const canvas = this.state.widgets.canvas
       if (!canvas) return
+
+      // Never draw the vector navigator underneath when a real map PNG is active
+      if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) {
+        canvas.clear({ x: 0, y: 0, w: SCREEN_W, h: SCREEN_H })
+        canvas.setProperty(prop.VISIBLE, false)
+        return
+      }
 
       canvas.clear({ x: 0, y: 0, w: SCREEN_W, h: SCREEN_H })
       canvas.drawRect({ x1: 0, y1: 0, x2: SCREEN_W, y2: SCREEN_H, color: 0x060b16 })
