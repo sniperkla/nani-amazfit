@@ -81,8 +81,9 @@ Page(
       speedKmh: 0,
       headingDeg: 0,
       compassReady: false,
-      // Default North-Up (4 tiles = ~2.5x faster & sharper labels; toggleable to HDG)
+      // Orientation modes: N-UP -> HDG -> 2.5D perspective driving view
       headingUp: false,
+      tilt25d: false,
       zoomIdx: 1,
       customZoom: null,
       mapStyleIdx: 0,
@@ -478,11 +479,11 @@ Page(
         w: 68,
         h: 56,
         radius: 28,
-        normal_color: 0x0f172a,
+        normal_color: this.state.tilt25d ? 0x4f46e5 : 0x0f172a,
         press_color: 0x334155,
-        color: 0x38bdf8,
+        color: this.state.tilt25d ? 0xffffff : 0x38bdf8,
         text_size: 18,
-        text: this.state.headingUp ? 'HDG' : 'N-UP',
+        text: this.state.tilt25d ? '2.5D' : this.state.headingUp ? 'HDG' : 'N-UP',
         click_func: () => this.toggleOrientation()
       })
 
@@ -1024,8 +1025,11 @@ Page(
           : liveFix || destObj
       if (!centerFix) return
 
-      // Route-forward look-ahead in LIVE mode: put ~70% of the map ahead along the route
+      const useTilt = this.state.tilt25d && !this.state.overviewMode
+
+      // Route-forward look-ahead in 2D LIVE mode (2.5D already places user at y=61% looking ahead)
       if (
+        !useTilt &&
         !this.state.freePan &&
         !this.state.overviewMode &&
         liveFix &&
@@ -1039,7 +1043,7 @@ Page(
         ? 0
         : this.state.freePan
           ? Math.round(this.state.panHeading || 0)
-          : this.state.headingUp
+          : this.state.headingUp || useTilt
             ? Math.round(this.state.compassReady ? this.state.headingDeg || 0 : lookBrg)
             : 0
       this.state.mapReqSeq += 1
@@ -1063,7 +1067,8 @@ Page(
         style,
         heading: reqHeading,
         size: MAP_IMG_SIZE,
-        req_seq: reqSeq
+        req_seq: reqSeq,
+        tilt: useTilt ? 1 : 0
       }
       if (liveFix) {
         reqParams.user_lat = liveFix.lat
@@ -1427,16 +1432,41 @@ Page(
       }
     },
 
+    updateOrientBtn() {
+      const btn = this.state.widgets.orientBtn
+      if (!btn) return
+      const is25d = this.state.tilt25d && this.currentStyle() !== 'vec'
+      btn.setProperty(prop.MORE, {
+        normal_color: is25d ? 0x4f46e5 : 0x0f172a,
+        color: is25d ? 0xffffff : 0x38bdf8
+      })
+      btn.setProperty(prop.TEXT, is25d ? '2.5D' : this.state.headingUp ? 'HDG' : 'N-UP')
+    },
+
     toggleOrientation() {
-      this.state.headingUp = !this.state.headingUp
-      if (this.state.widgets.orientBtn) {
-        this.state.widgets.orientBtn.setProperty(prop.TEXT, this.state.headingUp ? 'HDG' : 'N-UP')
-      }
       if (this.currentStyle() === 'vec') {
+        this.state.tilt25d = false
+        this.state.headingUp = !this.state.headingUp
+        this.updateOrientBtn()
         this.drawVectorMap()
-      } else {
-        this.queueMapTile(true)
+        return
       }
+
+      if (!this.state.headingUp && !this.state.tilt25d) {
+        this.state.headingUp = true
+        this.state.tilt25d = false
+        showToast({ content: 'Heading-Up' })
+      } else if (this.state.headingUp && !this.state.tilt25d) {
+        this.state.headingUp = true
+        this.state.tilt25d = true
+        showToast({ content: '2.5D Driving View' })
+      } else {
+        this.state.headingUp = false
+        this.state.tilt25d = false
+        showToast({ content: 'North-Up' })
+      }
+      this.updateOrientBtn()
+      this.queueMapTile(true)
     },
 
     updateBottomSub() {

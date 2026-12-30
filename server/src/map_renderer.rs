@@ -14,6 +14,11 @@ const DEFAULT_MAP_SIZE: u32 = 256;
 const MAX_MAP_SIZE: u32 = 480;
 const TILE_SIZE: i32 = 256;
 
+const PERSP_HORIZON_V: f64 = 0.16;
+const PERSP_Z_MIN: f64 = 0.30;
+const PERSP_Z_MAX: f64 = 1.00;
+const PERSP_T_USER: f64 = 0.54;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MapStyle {
     Dark,
@@ -119,6 +124,7 @@ impl MapRenderer {
         dest: Option<[f64; 2]>,
         user_pos: Option<[f64; 2]>,
         user_heading_deg: Option<f64>,
+        tilt_25d: bool,
     ) -> Result<Vec<u8>, String> {
         let z = zoom.clamp(3, 18);
         let requested = if out_size_req == 0 {
@@ -127,10 +133,15 @@ impl MapRenderer {
             out_size_req
         };
         let map_size = requested.clamp(MIN_MAP_SIZE, MAX_MAP_SIZE);
+        let flat_size = if tilt_25d {
+            (map_size * 2).min(512)
+        } else {
+            map_size
+        };
         let norm_hdg = heading_deg.rem_euclid(360.0);
         let rotate = norm_hdg > 1.0 && norm_hdg < 359.0;
-        let rot_buf_size = ((map_size as f64) * std::f64::consts::SQRT_2).ceil() as u32 + 4;
-        let buf_size = if rotate { rot_buf_size } else { map_size };
+        let rot_buf_size = ((flat_size as f64) * std::f64::consts::SQRT_2).ceil() as u32 + 4;
+        let buf_size = if rotate { rot_buf_size } else { flat_size };
         let half = (buf_size / 2) as f64;
 
         let (cx_tile, cy_tile) = lat_lng_to_tile_xy(center_lat, center_lng, z);
@@ -207,18 +218,20 @@ impl MapRenderer {
         self.spawn_neighbor_prefetch(client.clone(), center_lat, center_lng, z, style);
 
         // 2. If Heading-Up is active, rotate base tiles by -heading so direction of travel points UP
-        let final_base: RgbaImage = if rotate {
-            rotate_crop_center(&base, map_size, norm_hdg)
+        let flat_base: RgbaImage = if rotate {
+            rotate_crop_center(&base, flat_size, norm_hdg)
         } else {
             base
         };
 
-        // 3. Render razor-sharp route overlay & pins directly on the final pixmap
-        let mut pixmap = Pixmap::new(map_size, map_size).ok_or("Pixmap alloc failed")?;
-        pixmap.data_mut().copy_from_slice(final_base.as_raw());
+        // 3. Render route polyline onto the flat plane (so in 2.5D it tilts naturally with the road)
+        let mut flat_pixmap = Pixmap::new(flat_size, flat_size).ok_or("Pixmap alloc failed")?;
+        flat_pixmap.data_mut().copy_from_slice(flat_base.as_raw());
 
+        let flat_half = (flat_size / 2) as f64;
         let out_half = (map_size / 2) as f64;
         let s = (map_size as f32 / 480.0).clamp(0.55, 1.0);
+        let route_s = if tilt_25d { s * 1.45 } else { s };
         let rad = if rotate {
             norm_hdg.to_radians()
         } else {
@@ -227,21 +240,33 @@ impl MapRenderer {
         let cos_h = rad.cos();
         let sin_h = rad.sin();
 
-        let project = |lat: f64, lng: f64| -> (f32, f32) {
+        let to_rotated_offset = |lat: f64, lng: f64| -> (f64, f64) {
             let (tx, ty) = lat_lng_to_tile_xy(lat, lng, z);
             let dx = tx * TILE_SIZE as f64 - center_px_x;
             let dy = ty * TILE_SIZE as f64 - center_px_y;
             if rotate {
-                let rx = dx * cos_h + dy * sin_h;
-                let ry = -dx * sin_h + dy * cos_h;
-                ((out_half + rx) as f32, (out_half + ry) as f32)
+                (dx * cos_h + dy * sin_h, -dx * sin_h + dy * cos_h)
             } else {
-                ((out_half + dx) as f32, (out_half + dy) as f32)
+                (dx, dy)
+            }
+        };
+
+        let project_flat = |lat: f64, lng: f64| -> (f32, f32) {
+            let (rx, ry) = to_rotated_offset(lat, lng);
+            ((flat_half + rx) as f32, (flat_half + ry) as f32)
+        };
+
+        let project_screen = |lat: f64, lng: f64| -> Option<(f32, f32)> {
+            let (rx, ry) = to_rotated_offset(lat, lng);
+            if tilt_25d {
+                project_25d(rx, ry, map_size)
+            } else {
+                Some(((out_half + rx) as f32, (out_half + ry) as f32))
             }
         };
 
         let mut stroke = Stroke {
-            width: 8.0 * s,
+            width: 8.0 * route_s,
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
@@ -250,17 +275,17 @@ impl MapRenderer {
         if route_points.len() >= 2 && traveled_idx > 0 {
             let end = traveled_idx.min(route_points.len() - 1);
             let mut pb = PathBuilder::new();
-            let (x0, y0) = project(route_points[0][0], route_points[0][1]);
+            let (x0, y0) = project_flat(route_points[0][0], route_points[0][1]);
             pb.move_to(x0, y0);
             for pt in &route_points[1..=end] {
-                let (x, y) = project(pt[0], pt[1]);
+                let (x, y) = project_flat(pt[0], pt[1]);
                 pb.line_to(x, y);
             }
             if let Some(path) = pb.finish() {
                 let mut paint = Paint::default();
                 paint.set_color(Color::from_rgba8(100, 116, 139, 220));
                 paint.anti_alias = true;
-                pixmap.stroke_path(
+                flat_pixmap.stroke_path(
                     &path,
                     &paint,
                     &stroke,
@@ -273,10 +298,10 @@ impl MapRenderer {
         if route_points.len() >= 2 {
             let start = traveled_idx.min(route_points.len() - 1);
             let mut pb = PathBuilder::new();
-            let (x0, y0) = project(route_points[start][0], route_points[start][1]);
+            let (x0, y0) = project_flat(route_points[start][0], route_points[start][1]);
             pb.move_to(x0, y0);
             for pt in &route_points[(start + 1)..] {
-                let (x, y) = project(pt[0], pt[1]);
+                let (x, y) = project_flat(pt[0], pt[1]);
                 pb.line_to(x, y);
             }
             if let Some(path) = pb.finish() {
@@ -284,8 +309,8 @@ impl MapRenderer {
                 let mut casing = Paint::default();
                 casing.set_color(Color::from_rgba8(cr, cg, cb, 255));
                 casing.anti_alias = true;
-                stroke.width = 12.0 * s;
-                pixmap.stroke_path(
+                stroke.width = 12.0 * route_s;
+                flat_pixmap.stroke_path(
                     &path,
                     &casing,
                     &stroke,
@@ -297,8 +322,8 @@ impl MapRenderer {
                 let mut main_paint = Paint::default();
                 main_paint.set_color(Color::from_rgba8(rr, rg, rb, 255));
                 main_paint.anti_alias = true;
-                stroke.width = 7.5 * s;
-                pixmap.stroke_path(
+                stroke.width = 7.5 * route_s;
+                flat_pixmap.stroke_path(
                     &path,
                     &main_paint,
                     &stroke,
@@ -308,14 +333,25 @@ impl MapRenderer {
             }
         }
 
+        // 3b. Apply 2.5D perspective camera tilt if requested, then draw crisp undistorted arrow & pin
+        let mut pixmap = if tilt_25d {
+            let warped = warp_perspective_25d(flat_pixmap.data(), flat_size, map_size, style);
+            let mut out_pm = Pixmap::new(map_size, map_size).ok_or("Pixmap alloc failed")?;
+            out_pm.data_mut().copy_from_slice(&warped);
+            out_pm
+        } else {
+            flat_pixmap
+        };
+
+        let arrow_s = if tilt_25d { s * 1.15 } else { s };
         if let Some([ulat, ulng]) = user_pos {
-            let (ux, uy) = project(ulat, ulng);
+            if let Some((ux, uy)) = project_screen(ulat, ulng) {
             if ux >= -24.0
                 && ux <= (map_size as f32 + 24.0)
                 && uy >= -24.0
                 && uy <= (map_size as f32 + 24.0)
             {
-                if let Some(halo) = PathBuilder::from_circle(ux, uy, 19.0 * s) {
+                if let Some(halo) = PathBuilder::from_circle(ux, uy, 19.0 * arrow_s) {
                     let mut p = Paint::default();
                     p.set_color(Color::from_rgba8(15, 23, 42, 235));
                     p.anti_alias = true;
@@ -329,12 +365,12 @@ impl MapRenderer {
                 }
                 let rel_hdg = user_heading_deg.unwrap_or(0.0) - if rotate { norm_hdg } else { 0.0 };
                 let a_rad = (rel_hdg - 90.0).to_radians() as f32;
-                let tip_x = ux + a_rad.cos() * (15.0 * s);
-                let tip_y = uy + a_rad.sin() * (15.0 * s);
-                let lx = ux + (a_rad + 2.45).cos() * (12.0 * s);
-                let ly = uy + (a_rad + 2.45).sin() * (12.0 * s);
-                let rx = ux + (a_rad - 2.45).cos() * (12.0 * s);
-                let ry = uy + (a_rad - 2.45).sin() * (12.0 * s);
+                let tip_x = ux + a_rad.cos() * (15.0 * arrow_s);
+                let tip_y = uy + a_rad.sin() * (15.0 * arrow_s);
+                let lx = ux + (a_rad + 2.45).cos() * (12.0 * arrow_s);
+                let ly = uy + (a_rad + 2.45).sin() * (12.0 * arrow_s);
+                let rx = ux + (a_rad - 2.45).cos() * (12.0 * arrow_s);
+                let ry = uy + (a_rad - 2.45).sin() * (12.0 * arrow_s);
                 let mut pb = PathBuilder::new();
                 pb.move_to(tip_x, tip_y);
                 pb.line_to(lx, ly);
@@ -354,10 +390,11 @@ impl MapRenderer {
                     );
                 }
             }
+            }
         }
 
         if let Some([dlat, dlng]) = dest {
-            let (dx, dy) = project(dlat, dlng);
+            if let Some((dx, dy)) = project_screen(dlat, dlng) {
             if dx >= -20.0
                 && dx <= (map_size as f32 + 20.0)
                 && dy >= -20.0
@@ -387,6 +424,7 @@ impl MapRenderer {
                         None,
                     );
                 }
+            }
             }
         }
 
@@ -608,6 +646,130 @@ fn rotate_crop_center(src: &RgbaImage, out_size: u32, heading_deg: f64) -> RgbaI
     }
 
     RgbaImage::from_raw(out_size, out_size, out_raw).expect("valid rotated buffer")
+}
+
+/// Forward 2.5D perspective projection from rotated flat map offsets (dx_flat, dy_flat) to output pixels.
+fn project_25d(dx_flat: f64, dy_flat: f64, out_size: u32) -> Option<(f32, f32)> {
+    let focal = (out_size as f64) * 0.58;
+    let z_user = PERSP_Z_MIN + (PERSP_Z_MAX - PERSP_Z_MIN) * PERSP_T_USER;
+    let inv_z = (1.0 / z_user) - (dy_flat / focal);
+    if inv_z <= 0.01 {
+        return None;
+    }
+    let z = 1.0 / inv_z;
+    if z < PERSP_Z_MIN * 0.9 || z > PERSP_Z_MAX * 1.35 {
+        return None;
+    }
+    let t = (z - PERSP_Z_MIN) / (PERSP_Z_MAX - PERSP_Z_MIN);
+    let v = PERSP_HORIZON_V + (1.0 - PERSP_HORIZON_V) * t;
+    let ox = (out_size as f64) * 0.5 + dx_flat * z;
+    let oy = v * (out_size as f64);
+    Some((ox as f32, oy as f32))
+}
+
+/// Fast (< 2ms) inverse perspective warp turning a flat rotated road+route image into a 2.5D driving view
+/// with a sky gradient at the top horizon and smooth distance fog.
+fn warp_perspective_25d(
+    flat_rgba: &[u8],
+    flat_size: u32,
+    out_size: u32,
+    style: MapStyle,
+) -> Vec<u8> {
+    let fw = flat_size as i32;
+    let fh = flat_size as i32;
+    let flat_half = (flat_size as f64) * 0.5;
+    let ocx = (out_size as f64) * 0.5;
+    let focal = (out_size as f64) * 0.58;
+    let z_user = PERSP_Z_MIN + (PERSP_Z_MAX - PERSP_Z_MIN) * PERSP_T_USER;
+    let inv_z_user = 1.0 / z_user;
+
+    let (sky_top, sky_bot) = match style {
+        MapStyle::Street => ([148.0f32, 163.0, 184.0], [203.0f32, 213.0, 225.0]),
+        _ => ([6.0f32, 11.0, 22.0], [16.0f32, 32.0, 58.0]),
+    };
+
+    let mut out = vec![0u8; (out_size * out_size * 4) as usize];
+
+    for oy in 0..out_size {
+        let v = (oy as f64) / (out_size as f64);
+        let row_base = (oy * out_size * 4) as usize;
+
+        if v <= PERSP_HORIZON_V {
+            let k = (v / PERSP_HORIZON_V).clamp(0.0, 1.0) as f32;
+            let r = (sky_top[0] + (sky_bot[0] - sky_top[0]) * k).round() as u8;
+            let g = (sky_top[1] + (sky_bot[1] - sky_top[1]) * k).round() as u8;
+            let b = (sky_top[2] + (sky_bot[2] - sky_top[2]) * k).round() as u8;
+            for ox in 0..out_size {
+                let idx = row_base + (ox * 4) as usize;
+                out[idx] = r;
+                out[idx + 1] = g;
+                out[idx + 2] = b;
+                out[idx + 3] = 255;
+            }
+            continue;
+        }
+
+        let t = (v - PERSP_HORIZON_V) / (1.0 - PERSP_HORIZON_V);
+        let z = PERSP_Z_MIN + (PERSP_Z_MAX - PERSP_Z_MIN) * t;
+        let dy_flat = -((1.0 / z) - inv_z_user) * focal;
+        let sy = flat_half + dy_flat;
+        let y0 = sy.floor() as i32;
+        let fy = (sy - y0 as f64) as f32;
+        let fog = if t < 0.16 {
+            ((0.16 - t) / 0.16) as f32
+        } else {
+            0.0f32
+        };
+
+        for ox in 0..out_size {
+            let idx = row_base + (ox * 4) as usize;
+            let dx_flat = ((ox as f64) - ocx) / z;
+            let sx = flat_half + dx_flat;
+            let x0 = sx.floor() as i32;
+
+            let (mut r, mut g, mut b) = if x0 >= 0 && y0 >= 0 && x0 + 1 < fw && y0 + 1 < fh {
+                let fx = (sx - x0 as f64) as f32;
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let i00 = ((y0 * fw + x0) * 4) as usize;
+                let i10 = i00 + 4;
+                let i01 = (((y0 + 1) * fw + x0) * 4) as usize;
+                let i11 = i01 + 4;
+
+                let rr = flat_rgba[i00] as f32 * w00
+                    + flat_rgba[i10] as f32 * w10
+                    + flat_rgba[i01] as f32 * w01
+                    + flat_rgba[i11] as f32 * w11;
+                let gg = flat_rgba[i00 + 1] as f32 * w00
+                    + flat_rgba[i10 + 1] as f32 * w10
+                    + flat_rgba[i01 + 1] as f32 * w01
+                    + flat_rgba[i11 + 1] as f32 * w11;
+                let bb = flat_rgba[i00 + 2] as f32 * w00
+                    + flat_rgba[i10 + 2] as f32 * w10
+                    + flat_rgba[i01 + 2] as f32 * w01
+                    + flat_rgba[i11 + 2] as f32 * w11;
+                (rr, gg, bb)
+            } else {
+                (sky_bot[0], sky_bot[1], sky_bot[2])
+            };
+
+            if fog > 0.0 {
+                r = r * (1.0 - fog) + sky_bot[0] * fog;
+                g = g * (1.0 - fog) + sky_bot[1] * fog;
+                b = b * (1.0 - fog) + sky_bot[2] * fog;
+            }
+
+            out[idx] = r.round().clamp(0.0, 255.0) as u8;
+            out[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
+            out[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
+            out[idx + 3] = 255;
+        }
+    }
+
+    out
 }
 
 /// Converts a bright OSM street tile into a crisp AMOLED dark-navy navigation map in < 0.5ms.

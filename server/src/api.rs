@@ -489,6 +489,7 @@ struct MapQuery {
     user_heading: Option<f64>,
     dest_lat: Option<f64>,
     dest_lng: Option<f64>,
+    tilt: Option<u8>,
     key: Option<String>,
 }
 
@@ -552,6 +553,7 @@ async fn render_nav_map(
             dest,
             user_pos,
             q.user_heading,
+            q.tilt.unwrap_or(0) != 0,
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

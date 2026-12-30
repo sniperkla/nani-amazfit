@@ -237,6 +237,7 @@ AppSideService(
         params && typeof params.user_heading === 'number' ? Math.round(params.user_heading) : null
       const destLat = params && typeof params.dest_lat === 'number' ? params.dest_lat : null
       const destLng = params && typeof params.dest_lng === 'number' ? params.dest_lng : null
+      const tilt = params && params.tilt ? 1 : 0
       const sessionId = (params && params.session_id) || ''
 
       mapTransferSeq = (mapTransferSeq + 1) % 6
@@ -250,6 +251,7 @@ AppSideService(
         `&style=${encodeURIComponent(style)}` +
         `&heading=${encodeURIComponent(heading)}` +
         `&size=${encodeURIComponent(size)}` +
+        (tilt ? '&tilt=1' : '') +
         (userLat !== null && userLng !== null
           ? `&user_lat=${encodeURIComponent(userLat)}&user_lng=${encodeURIComponent(userLng)}`
           : '') +
