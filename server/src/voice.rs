@@ -12,6 +12,10 @@ pub struct VoiceCue {
     pub text: String,
     /// Language code ("th" or "en")
     pub lang: String,
+    /// Bundled watch asset filename (e.g. "th_100_left.mp3") for 0ms offline playback
+    pub clip: Option<String>,
+    /// True when dynamic road-name streaming is preferred over the short bundled clip
+    pub prefer_stream: bool,
 }
 
 pub struct VoiceEngine {
@@ -90,6 +94,40 @@ pub fn normalize_lang(lang: &str) -> &'static str {
     } else {
         "th"
     }
+}
+
+fn bundled_turn_clip(lang: &str, m_type: &str, m_mod: &str, is_100m: bool) -> Option<String> {
+    let t = m_type.to_lowercase();
+    let m = m_mod.to_lowercase();
+
+    if t == "arrive" {
+        return Some(format!("{}_arrived.mp3", lang));
+    }
+    if t == "roundabout" || t == "rotary" {
+        return Some(format!("{}_roundabout.mp3", lang));
+    }
+    if m.contains("uturn") {
+        return Some(if is_100m {
+            format!("{}_100_uturn.mp3", lang)
+        } else {
+            format!("{}_uturn.mp3", lang)
+        });
+    }
+    if m.contains("left") {
+        return Some(if is_100m {
+            format!("{}_100_left.mp3", lang)
+        } else {
+            format!("{}_left.mp3", lang)
+        });
+    }
+    if m.contains("right") {
+        return Some(if is_100m {
+            format!("{}_100_right.mp3", lang)
+        } else {
+            format!("{}_right.mp3", lang)
+        });
+    }
+    Some(format!("{}_straight.mp3", lang))
 }
 
 fn format_thai_road(raw: &str) -> String {
@@ -204,7 +242,6 @@ fn en_maneuver_action(m_type: &str, m_mod: &str) -> &'static str {
     }
 }
 
-/// Build an on-demand phrase in Thai or English describing the current step
 pub fn build_current_voice_phrase(
     lang: &str,
     arrived: bool,
@@ -307,7 +344,9 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
-/// Build an automatic voice cue (Thai or English) at key milestones: 1km, 500m, 300m, 100m, now
+/// Hybrid voice cue:
+/// - Urgent alerts (arrived, reroute, now, 100m): prefer_stream = false -> 0ms bundled watch MP3!
+/// - Advance road-name alerts (300m, 500m, 1km, start): prefer_stream = true -> full road-name MP3 with bundled fallback!
 pub fn build_auto_voice_cue(
     lang: &str,
     arrived: bool,
@@ -334,6 +373,8 @@ pub fn build_auto_voice_cue(
             key: format!("{}_arrived", lang),
             text: text.to_string(),
             lang: lang.to_string(),
+            clip: Some(format!("{}_arrived.mp3", lang)),
+            prefer_stream: false,
         });
     }
 
@@ -362,6 +403,8 @@ pub fn build_auto_voice_cue(
                 key: format!("{}_start_{}_{}", lang, dest_name, raw_name),
                 text,
                 lang: lang.to_string(),
+                clip: Some(format!("{}_straight.mp3", lang)),
+                prefer_stream: true,
             });
         } else {
             let text = if lang == "en" {
@@ -373,139 +416,145 @@ pub fn build_auto_voice_cue(
                 key: format!("{}_reroute_{}_{}", lang, t, raw_name),
                 text: text.to_string(),
                 lang: lang.to_string(),
+                clip: Some(format!("{}_reroute.mp3", lang)),
+                prefer_stream: false,
             });
         }
     }
 
     let step_id = format!("{}_{}_{}_{}", lang, t, m, raw_name);
 
-    if lang == "en" {
-        let action = en_maneuver_action(t, m);
-        let road = format_en_road(raw_name);
-
-        if distance_m <= 40 {
-            let text = if action == "arrive at your destination" {
+    // Urgent NOW (<= 40m): 0ms bundled clip
+    if distance_m <= 40 {
+        let text = if lang == "en" {
+            let action = en_maneuver_action(t, m);
+            if action == "arrive at your destination" {
                 "You have arrived at your destination".to_string()
             } else {
                 format!("{} now", capitalize_first(action))
-            };
-            return Some(VoiceCue {
-                key: format!("{}_now", step_id),
-                text,
-                lang: "en".to_string(),
-            });
-        }
-        if (55..=135).contains(&distance_m) {
-            return Some(VoiceCue {
-                key: format!("{}_100", step_id),
-                text: format!("In 100 meters, {}", action),
-                lang: "en".to_string(),
-            });
-        }
-        if (230..=360).contains(&distance_m) {
-            let text = if action == "continue straight" && !road.is_empty() {
+            }
+        } else {
+            let action = thai_maneuver_action(t, m);
+            if action == "ถึงจุดหมาย" {
+                "ถึงจุดหมายแล้ว".to_string()
+            } else {
+                format!("{}ตอนนี้", action)
+            }
+        };
+        return Some(VoiceCue {
+            key: format!("{}_now", step_id),
+            text,
+            lang: lang.to_string(),
+            clip: bundled_turn_clip(lang, t, m, false),
+            prefer_stream: false,
+        });
+    }
+
+    // Urgent 100m (55..135m): 0ms bundled clip so BLE map transfer never delays it!
+    if (55..=135).contains(&distance_m) {
+        let text = if lang == "en" {
+            format!("In 100 meters, {}", en_maneuver_action(t, m))
+        } else {
+            format!("อีก 100 เมตร {}", thai_maneuver_action(t, m))
+        };
+        return Some(VoiceCue {
+            key: format!("{}_100", step_id),
+            text,
+            lang: lang.to_string(),
+            clip: bundled_turn_clip(lang, t, m, true),
+            prefer_stream: false,
+        });
+    }
+
+    // Advance 300m / 500m / 1km: stream full road name, fall back to bundled clip if offline
+    if (230..=360).contains(&distance_m) {
+        let text = if lang == "en" {
+            let action = en_maneuver_action(t, m);
+            let road = format_en_road(raw_name);
+            if action == "continue straight" && !road.is_empty() {
                 format!("In 300 meters, head toward {}", road)
             } else if !road.is_empty() {
                 format!("In 300 meters, {} onto {}", action, road)
             } else {
                 format!("In 300 meters, {}", action)
-            };
-            return Some(VoiceCue {
-                key: format!("{}_300", step_id),
-                text,
-                lang: "en".to_string(),
-            });
-        }
-        if (430..=570).contains(&distance_m) {
-            let text = if action == "continue straight" && !road.is_empty() {
-                format!("In 500 meters, head toward {}", road)
-            } else if !road.is_empty() {
-                format!("In 500 meters, {} onto {}", action, road)
-            } else {
-                format!("In 500 meters, {}", action)
-            };
-            return Some(VoiceCue {
-                key: format!("{}_500", step_id),
-                text,
-                lang: "en".to_string(),
-            });
-        }
-        if (880..=1120).contains(&distance_m) {
-            let text = if !road.is_empty() {
-                format!("In 1 kilometer, {} onto {}", action, road)
-            } else {
-                format!("In 1 kilometer, {}", action)
-            };
-            return Some(VoiceCue {
-                key: format!("{}_1000", step_id),
-                text,
-                lang: "en".to_string(),
-            });
-        }
-        None
-    } else {
-        let action = thai_maneuver_action(t, m);
-        let road = format_thai_road(raw_name);
-
-        if distance_m <= 40 {
-            let text = if action == "ถึงจุดหมาย" {
-                "ถึงจุดหมายแล้ว".to_string()
-            } else {
-                format!("{}ตอนนี้", action)
-            };
-            return Some(VoiceCue {
-                key: format!("{}_now", step_id),
-                text,
-                lang: "th".to_string(),
-            });
-        }
-        if (55..=135).contains(&distance_m) {
-            return Some(VoiceCue {
-                key: format!("{}_100", step_id),
-                text: format!("อีก 100 เมตร {}", action),
-                lang: "th".to_string(),
-            });
-        }
-        if (230..=360).contains(&distance_m) {
-            let text = if action == "ตรงไป" && !road.is_empty() {
+            }
+        } else {
+            let action = thai_maneuver_action(t, m);
+            let road = format_thai_road(raw_name);
+            if action == "ตรงไป" && !road.is_empty() {
                 format!("อีก 300 เมตร มุ่งหน้าไปยัง {}", road)
             } else if !road.is_empty() {
                 format!("อีก 300 เมตร {} เข้าสู่ {}", action, road)
             } else {
                 format!("อีก 300 เมตร {}", action)
-            };
-            return Some(VoiceCue {
-                key: format!("{}_300", step_id),
-                text,
-                lang: "th".to_string(),
-            });
-        }
-        if (430..=570).contains(&distance_m) {
-            let text = if action == "ตรงไป" && !road.is_empty() {
+            }
+        };
+        return Some(VoiceCue {
+            key: format!("{}_300", step_id),
+            text,
+            lang: lang.to_string(),
+            clip: bundled_turn_clip(lang, t, m, true),
+            prefer_stream: true,
+        });
+    }
+
+    if (430..=570).contains(&distance_m) {
+        let text = if lang == "en" {
+            let action = en_maneuver_action(t, m);
+            let road = format_en_road(raw_name);
+            if action == "continue straight" && !road.is_empty() {
+                format!("In 500 meters, head toward {}", road)
+            } else if !road.is_empty() {
+                format!("In 500 meters, {} onto {}", action, road)
+            } else {
+                format!("In 500 meters, {}", action)
+            }
+        } else {
+            let action = thai_maneuver_action(t, m);
+            let road = format_thai_road(raw_name);
+            if action == "ตรงไป" && !road.is_empty() {
                 format!("อีก 500 เมตร มุ่งหน้าไปยัง {}", road)
             } else if !road.is_empty() {
                 format!("อีก 500 เมตร {} เข้าสู่ {}", action, road)
             } else {
                 format!("อีก 500 เมตร {}", action)
-            };
-            return Some(VoiceCue {
-                key: format!("{}_500", step_id),
-                text,
-                lang: "th".to_string(),
-            });
-        }
-        if (880..=1120).contains(&distance_m) {
-            let text = if !road.is_empty() {
+            }
+        };
+        return Some(VoiceCue {
+            key: format!("{}_500", step_id),
+            text,
+            lang: lang.to_string(),
+            clip: bundled_turn_clip(lang, t, m, true),
+            prefer_stream: true,
+        });
+    }
+
+    if (880..=1120).contains(&distance_m) {
+        let text = if lang == "en" {
+            let action = en_maneuver_action(t, m);
+            let road = format_en_road(raw_name);
+            if !road.is_empty() {
+                format!("In 1 kilometer, {} onto {}", action, road)
+            } else {
+                format!("In 1 kilometer, {}", action)
+            }
+        } else {
+            let action = thai_maneuver_action(t, m);
+            let road = format_thai_road(raw_name);
+            if !road.is_empty() {
                 format!("อีก 1 กิโลเมตร {} เข้าสู่ {}", action, road)
             } else {
                 format!("อีก 1 กิโลเมตร {}", action)
-            };
-            return Some(VoiceCue {
-                key: format!("{}_1000", step_id),
-                text,
-                lang: "th".to_string(),
-            });
-        }
-        None
+            }
+        };
+        return Some(VoiceCue {
+            key: format!("{}_1000", step_id),
+            text,
+            lang: lang.to_string(),
+            clip: bundled_turn_clip(lang, t, m, true),
+            prefer_stream: true,
+        });
     }
+
+    None
 }

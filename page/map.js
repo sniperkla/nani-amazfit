@@ -41,6 +41,11 @@ function tileMetersPerPx(lat, zoom) {
   return (156543.03392 * Math.cos((lat * Math.PI) / 180)) / Math.pow(2, zoom)
 }
 
+function angleDiffDeg(a, b) {
+  const d = Math.abs((((a - b) % 360) + 540) % 360 - 180)
+  return d
+}
+
 Page(
   BasePage({
     state: {
@@ -61,8 +66,11 @@ Page(
       mapFetchInFlight: false,
       lastMapFetchTs: 0,
       lastMapFetchFix: null,
+      lastMapFetchHeading: 0,
       tileCenterFix: null,
       tileZoom: 16,
+      tileHeading: 0,
+      nextStepDistM: 9999,
       routePoints: [],
       traveledIdx: 0,
       isDirect: true,
@@ -74,6 +82,7 @@ Page(
       lastVoiceCueKey: '',
       currentVoicePrompt: '',
       voiceInFlight: false,
+      pendingFallbackClip: '',
       lastDrawTs: 0,
       lastArrowDrawTs: 0,
       widgets: {}
@@ -126,6 +135,18 @@ Page(
       }
     },
 
+    // 0ms offline playback from assets/balance/voice/<clip>
+    playBundledVoice(clipName) {
+      if (!this.player || !clipName || this.state.voiceLang === 'off') return
+      try {
+        try {
+          this.player.stop()
+        } catch (_) {}
+        this.player.setSource(this.player.source.FILE, { file: `voice/${clipName}` })
+        this.player.prepare()
+      } catch (_) {}
+    },
+
     playVoiceFile(rawPath, fileName) {
       if (!this.player || this.state.voiceLang === 'off') return
       const audioPath =
@@ -141,10 +162,11 @@ Page(
       } catch (_) {}
     },
 
-    requestVoiceSpeak(text, lang, force) {
+    requestVoiceSpeak(text, lang, force, fallbackClip) {
       if (!text || this.state.voiceLang === 'off') return
       if (this.state.voiceInFlight && !force) return
       this.state.voiceInFlight = true
+      this.state.pendingFallbackClip = fallbackClip || ''
       const useLang = lang === 'en' || lang === 'th' ? lang : this.state.voiceLang
 
       this.request(
@@ -155,15 +177,23 @@ Page(
             lang: useLang
           }
         },
-        { timeout: 8000 }
+        { timeout: 6000 }
       )
         .then((res) => {
           if (!res || !res.ok) {
             this.state.voiceInFlight = false
+            if (this.state.pendingFallbackClip) {
+              this.playBundledVoice(this.state.pendingFallbackClip)
+              this.state.pendingFallbackClip = ''
+            }
           }
         })
         .catch(() => {
           this.state.voiceInFlight = false
+          if (this.state.pendingFallbackClip) {
+            this.playBundledVoice(this.state.pendingFallbackClip)
+            this.state.pendingFallbackClip = ''
+          }
         })
     },
 
@@ -182,7 +212,7 @@ Page(
         h: SCREEN_H
       })
 
-      // 2. Real Map Image Layer (panned live at 1Hz)
+      // 2. Real Map Image Layer (true Heading-Up or North-Up, panned live at 1Hz)
       this.state.widgets.mapImg = createWidget(widget.IMG, {
         x: 0,
         y: 0,
@@ -258,7 +288,7 @@ Page(
       })
       topHit.addEventListener(event.CLICK_UP, () => {
         if (this.state.voiceLang !== 'off' && this.state.currentVoicePrompt) {
-          this.requestVoiceSpeak(this.state.currentVoicePrompt, this.state.voiceLang, true)
+          this.requestVoiceSpeak(this.state.currentVoicePrompt, this.state.voiceLang, true, '')
         }
         this.syncNavUpdate(true)
         this.requestMapTile(true)
@@ -441,6 +471,7 @@ Page(
         showToast({ content: 'Voice muted' })
       } else {
         showToast({ content: next === 'th' ? 'Voice: ไทย' : 'Voice: English' })
+        this.playBundledVoice(next === 'th' ? 'th_straight.mp3' : 'en_straight.mp3')
         this.syncNavUpdate(false)
       }
     },
@@ -452,6 +483,7 @@ Page(
         if (st === 'transferred') {
           if (params.type === 'voice') {
             this.state.voiceInFlight = false
+            this.state.pendingFallbackClip = ''
             this.playVoiceFile(file.filePath, file.fileName)
             return
           }
@@ -463,6 +495,7 @@ Page(
             if (this.state.lastMapFetchFix) {
               this.state.tileCenterFix = { ...this.state.lastMapFetchFix }
               this.state.tileZoom = parseInt(params.zoom, 10) || TILE_ZOOMS[this.state.zoomIdx]
+              this.state.tileHeading = this.state.lastMapFetchHeading || 0
             }
             if (this.state.widgets.canvas) {
               this.state.widgets.canvas.setProperty(prop.VISIBLE, false)
@@ -486,14 +519,18 @@ Page(
         } else if (st === 'error' || st === 'canceled') {
           if (params.type === 'voice') {
             this.state.voiceInFlight = false
+            if (this.state.pendingFallbackClip) {
+              this.playBundledVoice(this.state.pendingFallbackClip)
+              this.state.pendingFallbackClip = ''
+            }
           } else {
             this.state.mapFetchInFlight = false
-            showToast({ content: `Map tx ${st}` })
           }
         }
       })
     },
 
+    // Live 1Hz panning that respects both Heading-Up (rotated) and North-Up real map tiles
     panRealMapLive() {
       if (
         this.currentStyle() === 'vec' ||
@@ -509,11 +546,19 @@ Page(
       if (!mpp || mpp <= 0) return
 
       const cosLat = Math.cos((this.state.tileCenterFix.lat * Math.PI) / 180)
-      const dxM = (fix.lng - this.state.tileCenterFix.lng) * 111320 * cosLat
-      const dyM = (fix.lat - this.state.tileCenterFix.lat) * 110540
+      // Screen-space delta of user relative to tile center (x right = east, y down = south)
+      const dxPx = ((fix.lng - this.state.tileCenterFix.lng) * 111320 * cosLat) / mpp
+      const dyPx = (-(fix.lat - this.state.tileCenterFix.lat) * 110540) / mpp
 
-      const ox = Math.max(-140, Math.min(140, Math.round(-dxM / mpp)))
-      const oy = Math.max(-140, Math.min(140, Math.round(dyM / mpp)))
+      const rad = ((this.state.tileHeading || 0) * Math.PI) / 180
+      const cosH = Math.cos(rad)
+      const sinH = Math.sin(rad)
+      const rx = dxPx * cosH + dyPx * sinH
+      const ry = -dxPx * sinH + dyPx * cosH
+
+      // Shift map opposite to user movement so user stays centered under live arrow
+      const ox = Math.max(-140, Math.min(140, Math.round(-rx)))
+      const oy = Math.max(-140, Math.min(140, Math.round(-ry)))
       this.state.widgets.mapImg.setProperty(prop.MORE, { x: ox, y: oy })
     },
 
@@ -529,7 +574,9 @@ Page(
       const cy = 28
       ac.drawCircle({ center_x: cx, center_y: cy, radius: 22, color: 0x0f172a })
 
-      const rad = (this.state.headingDeg - 90) * (Math.PI / 180)
+      // Relative to tile rotation: points straight up in HDG mode, smoothly tracks turns between refreshes
+      const relDeg = this.state.headingDeg - (this.state.tileHeading || 0)
+      const rad = (relDeg - 90) * (Math.PI / 180)
       const tipX = Math.round(cx + Math.cos(rad) * 18)
       const tipY = Math.round(cy + Math.sin(rad) * 18)
       const lx = Math.round(cx + Math.cos(rad + 2.45) * 14)
@@ -546,6 +593,41 @@ Page(
         ],
         color: 0x22c55e
       })
+    },
+
+    // Adaptive map tile refresh: fast near turns, battery-saving on long straight roads
+    shouldRefreshMapTile(now, lat, lng, firstFix) {
+      if (this.currentStyle() === 'vec') return false
+      if (this.state.voiceInFlight) return false // Give BLE priority to voice audio!
+      if (firstFix || !this.state.hasRealMapImg) return true
+
+      const elapsed = now - this.state.lastMapFetchTs
+      const movedM = this.state.lastMapFetchFix
+        ? haversineDistance(
+            this.state.lastMapFetchFix.lat,
+            this.state.lastMapFetchFix.lng,
+            lat,
+            lng
+          )
+        : 9999
+
+      // If in Heading-Up mode and rider turned >= 35°, refresh tile quickly so map aligns ahead
+      if (
+        this.state.headingUp &&
+        elapsed >= 2500 &&
+        angleDiffDeg(this.state.headingDeg, this.state.tileHeading) >= 35
+      ) {
+        return true
+      }
+
+      const dTurn = this.state.nextStepDistM
+      if (dTurn <= 300) {
+        return elapsed >= 2500 && movedM >= 15
+      }
+      if (dTurn <= 800) {
+        return elapsed >= 5000 && movedM >= 40
+      }
+      return elapsed >= 9000 && movedM >= 80
     },
 
     initSensors() {
@@ -597,25 +679,14 @@ Page(
               this.panRealMapLive()
               this.drawLiveArrow()
 
-              if (firstFix || now - this.state.lastNavSyncTs >= 1500) {
+              // Adaptive telemetry sync: 1.5s near turns, 3s on long straights
+              const navInterval = this.state.nextStepDistM <= 400 ? 1500 : 3000
+              if (firstFix || now - this.state.lastNavSyncTs >= navInterval) {
                 this.syncNavUpdate(false)
               }
 
-              if (this.currentStyle() !== 'vec') {
-                const distFromLastTile = this.state.lastMapFetchFix
-                  ? haversineDistance(
-                      this.state.lastMapFetchFix.lat,
-                      this.state.lastMapFetchFix.lng,
-                      lat,
-                      lng
-                    )
-                  : 9999
-                if (
-                  firstFix ||
-                  (now - this.state.lastMapFetchTs >= 2500 && distFromLastTile >= 12)
-                ) {
-                  this.requestMapTile(false)
-                }
+              if (this.shouldRefreshMapTile(now, lat, lng, firstFix)) {
+                this.requestMapTile(false)
               }
 
               this.throttledDraw()
@@ -709,6 +780,9 @@ Page(
         this.state.widgets.orientBtn.setProperty(prop.TEXT, this.state.headingUp ? 'HDG' : 'N-UP')
       }
       this.drawMap()
+      if (this.currentStyle() !== 'vec') {
+        this.requestMapTile(true)
+      }
     },
 
     updateBottomSub() {
@@ -726,13 +800,16 @@ Page(
     requestMapTile(force) {
       const style = this.currentStyle()
       if (style === 'vec') return
+      if (this.state.voiceInFlight && !force) return
       const fix = this.state.snappedFix || this.state.gpsFix
       if (!fix) return
       if (this.state.mapFetchInFlight && !force) return
 
+      const reqHeading = this.state.headingUp ? Math.round(this.state.headingDeg || 0) : 0
       this.state.mapFetchInFlight = true
       this.state.lastMapFetchTs = Date.now()
       this.state.lastMapFetchFix = { lat: fix.lat, lng: fix.lng }
+      this.state.lastMapFetchHeading = reqHeading
 
       this.request(
         {
@@ -743,7 +820,7 @@ Page(
             lng: fix.lng,
             zoom: TILE_ZOOMS[this.state.zoomIdx],
             style,
-            heading: Math.round(this.state.headingDeg || 0)
+            heading: reqHeading
           }
         },
         { timeout: 10000 }
@@ -757,7 +834,6 @@ Page(
         })
         .catch(() => {
           this.state.mapFetchInFlight = false
-          showToast({ content: 'Map: phone timeout' })
         })
     },
 
@@ -814,6 +890,7 @@ Page(
           }
 
           if (res.arrived) {
+            this.state.nextStepDistM = 0
             if (!this.state.arrivedNotified) {
               this.state.arrivedNotified = true
               this.pulseVibrate()
@@ -824,6 +901,8 @@ Page(
           } else {
             if (res.next_step) {
               const ns = res.next_step
+              this.state.nextStepDistM =
+                typeof ns.distance_m === 'number' ? ns.distance_m : 9999
               const arrow = maneuverArrow(ns.type, ns.mod)
               const label = maneuverLabel(ns.type, ns.mod, ns.name)
               this.setTopHud(arrow, formatDistance(ns.distance_m), label)
@@ -835,6 +914,10 @@ Page(
                 }
               }
             } else {
+              this.state.nextStepDistM =
+                typeof res.remaining_distance_m === 'number'
+                  ? res.remaining_distance_m
+                  : 9999
               this.setTopHud(
                 '↑',
                 formatDistance(res.remaining_distance_m),
@@ -846,22 +929,32 @@ Page(
             )
           }
 
-          // Automatic Thai / English spoken voice cue at 1km, 500m, 300m, 100m, now, start, reroute, arrived
+          // Hybrid zero-latency voice:
+          // - Urgent cues (now, 100m, reroute, arrived) -> 0ms bundled watch MP3!
+          // - Advance road-name cues (300m, 500m, 1km, start) -> stream full MP3 with bundled fallback!
           if (
             this.state.voiceLang !== 'off' &&
             res.voice_cue &&
             res.voice_cue.key &&
-            res.voice_cue.text &&
             res.voice_cue.key !== this.state.lastVoiceCueKey
           ) {
             this.state.lastVoiceCueKey = res.voice_cue.key
-            this.requestVoiceSpeak(res.voice_cue.text, res.voice_cue.lang, false)
+            const vc = res.voice_cue
+            if (vc.clip && !vc.prefer_stream) {
+              this.playBundledVoice(vc.clip)
+            } else if (vc.text) {
+              this.requestVoiceSpeak(vc.text, vc.lang, false, vc.clip || '')
+            }
           }
 
           this.updateBottomSub()
           this.drawMap()
 
-          if (this.currentStyle() !== 'vec' && (!this.state.hasRealMapImg || res.rerouted)) {
+          if (
+            this.currentStyle() !== 'vec' &&
+            !this.state.voiceInFlight &&
+            (!this.state.hasRealMapImg || res.rerouted)
+          ) {
             this.requestMapTile(true)
           }
         })

@@ -9,6 +9,7 @@ use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke};
 use tokio::task::JoinSet;
 
 const MAP_SIZE: u32 = 480;
+const ROT_BUF_SIZE: u32 = 680; // >= 480 * sqrt(2) so rotated corners never clip
 const TILE_SIZE: i32 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,8 +76,8 @@ impl MapRenderer {
         }
     }
 
-    /// Renders a 480x480 real map PNG (Dark / Street / Satellite) using parallel tile fetches
-    /// and fast PNG encoding for near-realtime watch updates.
+    /// Renders a 480x480 real map PNG (Dark / Street / Satellite) with optional Heading-Up rotation,
+    /// parallel tile fetching, crisp un-rotated vector route overlay, and fast RGB PNG encoding.
     pub async fn render_map_png(
         &self,
         client: &Client,
@@ -84,17 +85,21 @@ impl MapRenderer {
         center_lng: f64,
         zoom: u8,
         style: MapStyle,
-        _heading_deg: f64,
+        heading_deg: f64,
         route_points: &[[f64; 2]],
         traveled_idx: usize,
         dest: Option<[f64; 2]>,
     ) -> Result<Vec<u8>, String> {
         let z = zoom.clamp(11, 18);
+        let norm_hdg = heading_deg.rem_euclid(360.0);
+        let rotate = norm_hdg > 1.0 && norm_hdg < 359.0;
+        let buf_size = if rotate { ROT_BUF_SIZE } else { MAP_SIZE };
+        let half = (buf_size / 2) as f64;
+
         let (cx_tile, cy_tile) = lat_lng_to_tile_xy(center_lat, center_lng, z);
         let center_px_x = cx_tile * TILE_SIZE as f64;
         let center_px_y = cy_tile * TILE_SIZE as f64;
 
-        let half = (MAP_SIZE / 2) as f64;
         let min_tile_x = ((center_px_x - half) / TILE_SIZE as f64).floor() as i32;
         let max_tile_x = ((center_px_x + half) / TILE_SIZE as f64).floor() as i32;
         let min_tile_y = ((center_px_y - half) / TILE_SIZE as f64).floor() as i32;
@@ -104,7 +109,7 @@ impl MapRenderer {
             MapStyle::Street => image::Rgba([226, 232, 240, 255]),
             _ => image::Rgba([6, 11, 22, 255]),
         };
-        let mut base = RgbaImage::from_pixel(MAP_SIZE, MAP_SIZE, bg_pixel);
+        let mut base = RgbaImage::from_pixel(buf_size, buf_size, bg_pixel);
 
         // 1. Collect cached tiles immediately and fetch misses in parallel via JoinSet
         let n = 1i32 << z;
@@ -161,15 +166,38 @@ impl MapRenderer {
             }
         }
 
-        // 2. Render crisp route overlay & destination pin with tiny-skia
+        // 2. If Heading-Up is active, rotate base tiles by -heading so direction of travel points UP
+        let final_base: RgbaImage = if rotate {
+            rotate_crop_center(&base, MAP_SIZE, norm_hdg)
+        } else {
+            base
+        };
+
+        // 3. Render razor-sharp route overlay & destination pin directly on the final 480x480 pixmap
         let mut pixmap = Pixmap::new(MAP_SIZE, MAP_SIZE).ok_or("Pixmap alloc failed")?;
-        pixmap.data_mut().copy_from_slice(base.as_raw());
+        pixmap.data_mut().copy_from_slice(final_base.as_raw());
+
+        let out_half = (MAP_SIZE / 2) as f64;
+        let rad = if rotate {
+            norm_hdg.to_radians()
+        } else {
+            0.0
+        };
+        let cos_h = rad.cos();
+        let sin_h = rad.sin();
 
         let project = |lat: f64, lng: f64| -> (f32, f32) {
             let (tx, ty) = lat_lng_to_tile_xy(lat, lng, z);
-            let sx = (tx * TILE_SIZE as f64 - (center_px_x - half)) as f32;
-            let sy = (ty * TILE_SIZE as f64 - (center_px_y - half)) as f32;
-            (sx, sy)
+            let dx = tx * TILE_SIZE as f64 - center_px_x;
+            let dy = ty * TILE_SIZE as f64 - center_px_y;
+            if rotate {
+                // Rotate vector by -heading in screen coordinates (x right, y down)
+                let rx = dx * cos_h + dy * sin_h;
+                let ry = -dx * sin_h + dy * cos_h;
+                ((out_half + rx) as f32, (out_half + ry) as f32)
+            } else {
+                ((out_half + dx) as f32, (out_half + dy) as f32)
+            }
         };
 
         let mut stroke = Stroke {
@@ -274,7 +302,7 @@ impl MapRenderer {
             }
         }
 
-        // 3. Fast RGB PNG encoding (drops unnecessary alpha channel -> ~25% smaller BLE payload + 8x faster encode)
+        // 4. Fast RGB PNG encoding (no alpha channel -> ~25% smaller BLE payload + 8x faster encode)
         let rgba_bytes = pixmap.take();
         let mut rgb_bytes = Vec::with_capacity((MAP_SIZE * MAP_SIZE * 3) as usize);
         for chunk in rgba_bytes.chunks_exact(4) {
@@ -291,4 +319,66 @@ impl MapRenderer {
             .map_err(|e| e.to_string())?;
         Ok(png_out)
     }
+}
+
+/// Fast bilinear rotation of a centered oversized RGBA buffer into an out_size x out_size image
+/// so that `heading_deg` points straight up.
+fn rotate_crop_center(src: &RgbaImage, out_size: u32, heading_deg: f64) -> RgbaImage {
+    let sw = src.width() as i32;
+    let sh = src.height() as i32;
+    let scx = (sw as f64) * 0.5;
+    let scy = (sh as f64) * 0.5;
+    let ocx = (out_size as f64) * 0.5;
+    let ocy = (out_size as f64) * 0.5;
+
+    let rad = heading_deg.to_radians();
+    let cos_h = rad.cos();
+    let sin_h = rad.sin();
+
+    let src_raw = src.as_raw();
+    let mut out_raw = vec![0u8; (out_size * out_size * 4) as usize];
+
+    for oy in 0..out_size {
+        let dy = oy as f64 - ocy;
+        for ox in 0..out_size {
+            let dx = ox as f64 - ocx;
+            // Inverse mapping: screen (dx, dy) -> source (sx, sy)
+            let sx = scx + dx * cos_h - dy * sin_h;
+            let sy = scy + dx * sin_h + dy * cos_h;
+
+            let x0 = sx.floor() as i32;
+            let y0 = sy.floor() as i32;
+            let dst_idx = ((oy * out_size + ox) * 4) as usize;
+
+            if x0 >= 0 && y0 >= 0 && x0 + 1 < sw && y0 + 1 < sh {
+                let fx = (sx - x0 as f64) as f32;
+                let fy = (sy - y0 as f64) as f32;
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let i00 = ((y0 * sw + x0) * 4) as usize;
+                let i10 = i00 + 4;
+                let i01 = (((y0 + 1) * sw + x0) * 4) as usize;
+                let i11 = i01 + 4;
+
+                for c in 0..3 {
+                    let v = src_raw[i00 + c] as f32 * w00
+                        + src_raw[i10 + c] as f32 * w10
+                        + src_raw[i01 + c] as f32 * w01
+                        + src_raw[i11 + c] as f32 * w11;
+                    out_raw[dst_idx + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+                out_raw[dst_idx + 3] = 255;
+            } else {
+                out_raw[dst_idx] = 6;
+                out_raw[dst_idx + 1] = 11;
+                out_raw[dst_idx + 2] = 22;
+                out_raw[dst_idx + 3] = 255;
+            }
+        }
+    }
+
+    RgbaImage::from_raw(out_size, out_size, out_raw).expect("valid rotated buffer")
 }
