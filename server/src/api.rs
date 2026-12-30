@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::db::{Database, Destination};
 use crate::geo::{bearing_deg, haversine_m, is_valid_coord, snap_to_polyline};
 use crate::map_renderer::MapRenderer;
-use crate::router_engine::{compute_route, ComputedRoute, RouteStep};
+use crate::router_engine::{compute_road_matrix, compute_route, ComputedRoute, RouteStep};
 use crate::voice::{
     build_auto_voice_cue, build_current_voice_phrase, normalize_lang, VoiceCue, VoiceEngine,
 };
@@ -80,19 +80,35 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }))
 }
 
+#[derive(Deserialize)]
+struct ListDestQuery {
+    lat: Option<f64>,
+    lng: Option<f64>,
+    mode: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DestinationWithRoad {
+    #[serde(flatten)]
+    dest: Destination,
+    road_distance_m: Option<i64>,
+    road_duration_s: Option<i64>,
+}
+
 #[derive(Serialize)]
 struct DestinationsResponse {
     ok: bool,
     travel_mode: String,
-    destinations: Vec<Destination>,
+    destinations: Vec<DestinationWithRoad>,
 }
 
 async fn list_destinations(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(q): Query<ListDestQuery>,
 ) -> Result<Json<DestinationsResponse>, StatusCode> {
     check_auth(&state.cfg, &headers, None)?;
-    let destinations = state
+    let raw_destinations = state
         .db
         .list_destinations(25)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -101,7 +117,27 @@ async fn list_destinations(
         .get_kv("travel_mode")
         .ok()
         .flatten()
-        .unwrap_or_else(|| "driving".to_string());
+        .unwrap_or_else(|| "moto".to_string());
+
+    let effective_mode = q.mode.as_deref().unwrap_or(&travel_mode);
+    let matrix = match (q.lat, q.lng) {
+        (Some(lat), Some(lng)) if is_valid_coord(lat, lng) && !raw_destinations.is_empty() => {
+            let coords: Vec<[f64; 2]> = raw_destinations.iter().map(|d| [d.lat, d.lng]).collect();
+            compute_road_matrix(&state.client, &state.cfg, lat, lng, &coords, effective_mode).await
+        }
+        _ => vec![None; raw_destinations.len()],
+    };
+
+    let destinations = raw_destinations
+        .into_iter()
+        .zip(matrix)
+        .map(|(dest, road)| DestinationWithRoad {
+            dest,
+            road_distance_m: road.map(|(d, _)| d.round() as i64),
+            road_duration_s: road.map(|(_, t)| t.round() as i64),
+        })
+        .collect();
+
     Ok(Json(DestinationsResponse {
         ok: true,
         travel_mode,

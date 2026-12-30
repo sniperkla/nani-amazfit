@@ -93,12 +93,17 @@ async function rustFetch(path, method, bodyObj) {
   return data
 }
 
-async function handleGetDestinations() {
+async function handleGetDestinations(params) {
   const cfg = getRustConfig()
   const voiceLang = getVoiceLang()
   if (cfg.enabled) {
     try {
-      const data = await rustFetch('/v1/destinations', 'GET')
+      let path = '/v1/destinations'
+      if (params && typeof params.lat === 'number' && typeof params.lng === 'number') {
+        const mode = params.mode || getTravelMode()
+        path += `?lat=${encodeURIComponent(params.lat)}&lng=${encodeURIComponent(params.lng)}&mode=${encodeURIComponent(mode)}`
+      }
+      const data = await rustFetch(path, 'GET')
       const list = Array.isArray(data && data.destinations) ? data.destinations : []
       saveStoredDestinations(list)
       const mode = (data && data.travel_mode) || getTravelMode()
@@ -431,7 +436,7 @@ AppSideService(
       const method = req && req.method
 
       if (method === 'GET_DESTINATIONS' || method === 'SYNC_TELEGRAM') {
-        handleGetDestinations()
+        handleGetDestinations(req.params)
           .then((result) => res(null, result))
           .catch((err) =>
             res(null, {

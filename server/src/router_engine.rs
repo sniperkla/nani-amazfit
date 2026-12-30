@@ -412,3 +412,191 @@ fn decode_google_polyline(encoded: &str) -> Vec<[f64; 2]> {
     }
     coords
 }
+
+#[derive(Deserialize)]
+struct OsrmTableResponse {
+    code: String,
+    distances: Option<Vec<Vec<Option<f64>>>>,
+    durations: Option<Vec<Vec<Option<f64>>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GoogleMatrixElement {
+    destination_index: Option<usize>,
+    distance_meters: Option<f64>,
+    duration: Option<String>,
+    condition: Option<String>,
+}
+
+/// Computes real road distances & durations from `(from_lat, from_lng)` to all destinations
+/// in a single batch HTTP call (Google Routes Matrix v2 if key is set, else OSRM Table API).
+pub async fn compute_road_matrix(
+    client: &Client,
+    cfg: &Config,
+    from_lat: f64,
+    from_lng: f64,
+    destinations: &[[f64; 2]],
+    mode: &str,
+) -> Vec<Option<(f64, f64)>> {
+    if destinations.is_empty() {
+        return Vec::new();
+    }
+
+    if let Some(api_key) = cfg.google_maps_api_key.as_deref() {
+        if let Ok(res) =
+            fetch_google_matrix(client, api_key, from_lat, from_lng, destinations, mode).await
+        {
+            return res;
+        }
+    }
+
+    if let Ok(res) = fetch_osrm_matrix(
+        client,
+        &cfg.osrm_base_url,
+        from_lat,
+        from_lng,
+        destinations,
+        mode,
+    )
+    .await
+    {
+        return res;
+    }
+
+    vec![None; destinations.len()]
+}
+
+async fn fetch_google_matrix(
+    client: &Client,
+    api_key: &str,
+    from_lat: f64,
+    from_lng: f64,
+    destinations: &[[f64; 2]],
+    mode: &str,
+) -> Result<Vec<Option<(f64, f64)>>, String> {
+    let travel_mode = match mode {
+        "foot" | "walk" => "WALK",
+        "moto" | "motorbike" | "two_wheeler" => "TWO_WHEELER",
+        _ => "DRIVE",
+    };
+
+    let dest_entries: Vec<serde_json::Value> = destinations
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "waypoint": {
+                    "location": {
+                        "latLng": { "latitude": d[0], "longitude": d[1] }
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let body = serde_json::json!({
+        "origins": [{
+            "waypoint": {
+                "location": {
+                    "latLng": { "latitude": from_lat, "longitude": from_lng }
+                }
+            }
+        }],
+        "destinations": dest_entries,
+        "travelMode": travel_mode,
+        "routingPreference": if travel_mode == "WALK" { "ROUTING_PREFERENCE_UNSPECIFIED" } else { "TRAFFIC_AWARE" }
+    });
+
+    let resp = client
+        .post("https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix")
+        .timeout(std::time::Duration::from_secs(4))
+        .header("X-Goog-Api-Key", api_key)
+        .header(
+            "X-Goog-FieldMask",
+            "originIndex,destinationIndex,distanceMeters,duration,condition",
+        )
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Google Matrix HTTP {}", resp.status()));
+    }
+
+    let items: Vec<GoogleMatrixElement> = resp.json().await.map_err(|e| e.to_string())?;
+    let mut out = vec![None; destinations.len()];
+    for el in items {
+        if el.condition.as_deref() == Some("ROUTE_EXISTS") {
+            if let (Some(idx), Some(dist_m)) = (el.destination_index, el.distance_meters) {
+                if idx < out.len() {
+                    let dur_s = el
+                        .duration
+                        .as_deref()
+                        .and_then(|s| s.strip_suffix('s'))
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    out[idx] = Some((dist_m, dur_s));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn fetch_osrm_matrix(
+    client: &Client,
+    base_url: &str,
+    from_lat: f64,
+    from_lng: f64,
+    destinations: &[[f64; 2]],
+    mode: &str,
+) -> Result<Vec<Option<(f64, f64)>>, String> {
+    let profile = if mode == "foot" { "foot" } else { "driving" };
+    let mut coords = Vec::with_capacity(destinations.len() + 1);
+    coords.push(format!("{:.6},{:.6}", from_lng, from_lat));
+    for d in destinations {
+        coords.push(format!("{:.6},{:.6}", d[1], d[0]));
+    }
+    let url = format!(
+        "{}/table/v1/{}/{}?sources=0&annotations=distance,duration",
+        base_url,
+        profile,
+        coords.join(";")
+    );
+
+    let resp = client
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(4))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("OSRM Table HTTP {}", resp.status()));
+    }
+
+    let data: OsrmTableResponse = resp.json().await.map_err(|e| e.to_string())?;
+    if data.code != "Ok" {
+        return Err(format!("OSRM Table code {}", data.code));
+    }
+
+    let dist_row = data
+        .distances
+        .and_then(|mut rows| if rows.is_empty() { None } else { Some(rows.remove(0)) })
+        .unwrap_or_default();
+    let dur_row = data
+        .durations
+        .and_then(|mut rows| if rows.is_empty() { None } else { Some(rows.remove(0)) })
+        .unwrap_or_default();
+
+    let mut out = vec![None; destinations.len()];
+    for i in 0..destinations.len() {
+        let col = i + 1;
+        if let Some(Some(dist_m)) = dist_row.get(col) {
+            let dur_s = dur_row.get(col).and_then(|v| *v).unwrap_or(0.0);
+            out[i] = Some((*dist_m, dur_s));
+        }
+    }
+    Ok(out)
+}

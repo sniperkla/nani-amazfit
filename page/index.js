@@ -4,7 +4,7 @@ import { showToast } from '@zos/interaction'
 import { Geolocation } from '@zos/sensor'
 import { LocalStorage } from '@zos/storage'
 import { BasePage } from '@zeppos/zml/base-page'
-import { haversineDistance, formatDistance } from '../utils/geo'
+import { haversineDistance, formatDistance, formatEta } from '../utils/geo'
 
 const SCREEN_W = 480
 const MODES = ['moto', 'driving', 'foot']
@@ -150,7 +150,10 @@ Page(
                   color: 0x22c55e
                 })
               }
-              if (firstFix) this.renderList()
+              if (firstFix) {
+                this.renderList()
+                this.syncNow(false)
+              }
             }
           }
         }
@@ -173,7 +176,12 @@ Page(
         this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Syncing...')
       }
 
-      this.request({ method: 'SYNC_TELEGRAM' }, { timeout: 10000 })
+      const syncParams = { mode: this.state.travelMode }
+      if (this.state.gpsFix) {
+        syncParams.lat = this.state.gpsFix.lat
+        syncParams.lng = this.state.gpsFix.lng
+      }
+      this.request({ method: 'SYNC_TELEGRAM', params: syncParams }, { timeout: 10000 })
         .then((res) => {
           this.state.syncing = false
           if (this.state.widgets.syncBtn) {
@@ -223,7 +231,9 @@ Page(
       this.request({
         method: 'SET_MODE',
         params: { mode: this.state.travelMode }
-      }).catch(() => {})
+      })
+        .then(() => this.syncNow(false))
+        .catch(() => {})
     },
 
     updateModeButton() {
@@ -299,14 +309,20 @@ Page(
         const y = startY + i * (cardH + gap)
 
         let subText = `${dest.lat.toFixed(4)}, ${dest.lng.toFixed(4)}`
-        if (this.state.gpsFix) {
+        if (typeof dest.road_distance_m === 'number' && dest.road_distance_m >= 0) {
+          const etaPart =
+            typeof dest.road_duration_s === 'number' && dest.road_duration_s > 0
+              ? ` · ${formatEta(dest.road_duration_s)}`
+              : ''
+          subText = `${formatDistance(dest.road_distance_m)}${etaPart}`
+        } else if (this.state.gpsFix) {
           const dist = haversineDistance(
             this.state.gpsFix.lat,
             this.state.gpsFix.lng,
             dest.lat,
             dest.lng
           )
-          subText = `${formatDistance(dist)} · ${dest.source || 'TG'}`
+          subText = `~${formatDistance(dist)} air · ${dest.source || 'TG'}`
         }
 
         const displayName = dest.favorite ? `★ ${dest.name}` : dest.name
