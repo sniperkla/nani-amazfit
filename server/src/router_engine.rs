@@ -1,0 +1,414 @@
+use crate::config::Config;
+use crate::geo::{downsample_polyline, haversine_m};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteStep {
+    pub r#type: String,
+    pub r#mod: String,
+    pub name: String,
+    pub dist: i64,
+    pub lat: f64,
+    pub lng: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputedRoute {
+    pub provider: String,
+    pub is_direct: bool,
+    pub distance_m: f64,
+    pub duration_s: f64,
+    /// Full high-res polyline for server-side snapping & map tile rendering
+    pub full_points: Vec<[f64; 2]>,
+    /// Compact polyline (<= 110 points) for fast watch BLE transfer
+    pub watch_points: Vec<[f64; 2]>,
+    pub steps: Vec<RouteStep>,
+}
+
+pub async fn compute_route(
+    client: &Client,
+    cfg: &Config,
+    from_lat: f64,
+    from_lng: f64,
+    to_lat: f64,
+    to_lng: f64,
+    mode: &str,
+) -> ComputedRoute {
+    // 1. Prefer Google Routes API v2 if API key is configured (supports TWO_WHEELER motorbike in Thailand)
+    if let Some(api_key) = cfg.google_maps_api_key.as_deref() {
+        match fetch_google_route(client, api_key, from_lat, from_lng, to_lat, to_lng, mode).await {
+            Ok(route) => return route,
+            Err(err) => warn!(error = %err, "Google Routes API failed; falling back to OSRM"),
+        }
+    }
+
+    // 2. Free OSRM routing fallback
+    match fetch_osrm_route(client, &cfg.osrm_base_url, from_lat, from_lng, to_lat, to_lng, mode).await {
+        Ok(route) => return route,
+        Err(err) => warn!(error = %err, "OSRM routing failed; falling back to direct line"),
+    }
+
+    // 3. Direct-line emergency fallback
+    let direct_dist = haversine_m(from_lat, from_lng, to_lat, to_lng);
+    let speed = if mode == "foot" { 1.35 } else { 10.5 };
+    let pts = vec![[from_lat, from_lng], [to_lat, to_lng]];
+    ComputedRoute {
+        provider: "direct".to_string(),
+        is_direct: true,
+        distance_m: direct_dist,
+        duration_s: direct_dist / speed,
+        full_points: pts.clone(),
+        watch_points: pts,
+        steps: vec![RouteStep {
+            r#type: "arrive".to_string(),
+            r#mod: String::new(),
+            name: "Direct line".to_string(),
+            dist: direct_dist.round() as i64,
+            lat: to_lat,
+            lng: to_lng,
+        }],
+    }
+}
+
+#[derive(Deserialize)]
+struct OsrmResponse {
+    code: String,
+    routes: Option<Vec<OsrmRoute>>,
+}
+
+#[derive(Deserialize)]
+struct OsrmRoute {
+    distance: f64,
+    duration: f64,
+    geometry: OsrmGeometry,
+    legs: Vec<OsrmLeg>,
+}
+
+#[derive(Deserialize)]
+struct OsrmGeometry {
+    coordinates: Vec<[f64; 2]>,
+}
+
+#[derive(Deserialize)]
+struct OsrmLeg {
+    steps: Vec<OsrmStep>,
+}
+
+#[derive(Deserialize)]
+struct OsrmStep {
+    name: Option<String>,
+    distance: f64,
+    maneuver: OsrmManeuver,
+}
+
+#[derive(Deserialize)]
+struct OsrmManeuver {
+    r#type: Option<String>,
+    modifier: Option<String>,
+    location: [f64; 2],
+}
+
+async fn fetch_osrm_route(
+    client: &Client,
+    base_url: &str,
+    from_lat: f64,
+    from_lng: f64,
+    to_lat: f64,
+    to_lng: f64,
+    mode: &str,
+) -> Result<ComputedRoute, String> {
+    let profile = if mode == "foot" { "foot" } else { "driving" };
+    let url = format!(
+        "{}/route/v1/{}/{},{};{},{}?overview=full&geometries=geojson&steps=true",
+        base_url, profile, from_lng, from_lat, to_lng, to_lat
+    );
+
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("OSRM HTTP {}", resp.status()));
+    }
+
+    let data: OsrmResponse = resp.json().await.map_err(|e| e.to_string())?;
+    if data.code != "Ok" {
+        return Err(format!("OSRM code {}", data.code));
+    }
+
+    let route = data
+        .routes
+        .and_then(|mut r| if r.is_empty() { None } else { Some(r.remove(0)) })
+        .ok_or_else(|| "OSRM returned empty routes".to_string())?;
+
+    let full_points: Vec<[f64; 2]> = route
+        .geometry
+        .coordinates
+        .into_iter()
+        .map(|c| [c[1], c[0]])
+        .collect();
+
+    let watch_points: Vec<[f64; 2]> = downsample_polyline(&full_points, 110)
+        .into_iter()
+        .map(|p| [(p[0] * 1e5).round() / 1e5, (p[1] * 1e5).round() / 1e5])
+        .collect();
+
+    let mut steps = Vec::new();
+    for leg in route.legs {
+        for st in leg.steps {
+            steps.push(RouteStep {
+                r#type: st.maneuver.r#type.unwrap_or_default(),
+                r#mod: st.maneuver.modifier.unwrap_or_default(),
+                name: st
+                    .name
+                    .unwrap_or_default()
+                    .chars()
+                    .take(28)
+                    .collect(),
+                dist: st.distance.round() as i64,
+                lat: (st.maneuver.location[1] * 1e5).round() / 1e5,
+                lng: (st.maneuver.location[0] * 1e5).round() / 1e5,
+            });
+        }
+    }
+
+    Ok(ComputedRoute {
+        provider: format!("osrm:{}", profile),
+        is_direct: false,
+        distance_m: route.distance,
+        duration_s: route.duration,
+        full_points,
+        watch_points,
+        steps,
+    })
+}
+
+#[derive(Deserialize)]
+struct GoogleRoutesResponse {
+    routes: Option<Vec<GoogleRoute>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GoogleRoute {
+    distance_meters: Option<f64>,
+    duration: Option<String>,
+    polyline: Option<GooglePolyline>,
+    legs: Option<Vec<GoogleLeg>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GooglePolyline {
+    encoded_polyline: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GoogleLeg {
+    steps: Option<Vec<GoogleStep>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GoogleStep {
+    distance_meters: Option<f64>,
+    start_location: Option<GoogleLocationWrapper>,
+    navigation_instruction: Option<GoogleNavInstruction>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GoogleLocationWrapper {
+    lat_lng: Option<GoogleLatLng>,
+}
+
+#[derive(Deserialize)]
+struct GoogleLatLng {
+    latitude: f64,
+    longitude: f64,
+}
+
+#[derive(Deserialize)]
+struct GoogleNavInstruction {
+    maneuver: Option<String>,
+    instructions: Option<String>,
+}
+
+async fn fetch_google_route(
+    client: &Client,
+    api_key: &str,
+    from_lat: f64,
+    from_lng: f64,
+    to_lat: f64,
+    to_lng: f64,
+    mode: &str,
+) -> Result<ComputedRoute, String> {
+    let travel_mode = match mode {
+        "foot" | "walk" => "WALK",
+        "moto" | "motorbike" | "two_wheeler" => "TWO_WHEELER",
+        _ => "DRIVE",
+    };
+
+    let body = serde_json::json!({
+        "origin": { "location": { "latLng": { "latitude": from_lat, "longitude": from_lng } } },
+        "destination": { "location": { "latLng": { "latitude": to_lat, "longitude": to_lng } } },
+        "travelMode": travel_mode,
+        "routingPreference": if travel_mode == "WALK" { "ROUTING_PREFERENCE_UNSPECIFIED" } else { "TRAFFIC_AWARE" },
+        "computeAlternativeRoutes": false,
+        "languageCode": "en-US",
+        "units": "METRIC"
+    });
+
+    let resp = client
+        .post("https://routes.googleapis.com/directions/v2:computeRoutes")
+        .header("X-Goog-Api-Key", api_key)
+        .header(
+            "X-Goog-FieldMask",
+            "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.steps.distanceMeters,routes.legs.steps.startLocation,routes.legs.steps.navigationInstruction",
+        )
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Google Routes HTTP {}", resp.status()));
+    }
+
+    let data: GoogleRoutesResponse = resp.json().await.map_err(|e| e.to_string())?;
+    let route = data
+        .routes
+        .and_then(|mut r| if r.is_empty() { None } else { Some(r.remove(0)) })
+        .ok_or_else(|| "Google Routes returned empty routes".to_string())?;
+
+    let encoded = route
+        .polyline
+        .and_then(|p| p.encoded_polyline)
+        .ok_or_else(|| "Missing encoded polyline".to_string())?;
+    let full_points = decode_google_polyline(&encoded);
+    if full_points.len() < 2 {
+        return Err("Decoded polyline too short".to_string());
+    }
+
+    let watch_points: Vec<[f64; 2]> = downsample_polyline(&full_points, 110)
+        .into_iter()
+        .map(|p| [(p[0] * 1e5).round() / 1e5, (p[1] * 1e5).round() / 1e5])
+        .collect();
+
+    let duration_s = route
+        .duration
+        .as_deref()
+        .and_then(|s| s.strip_suffix('s'))
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    let mut steps = Vec::new();
+    if let Some(legs) = route.legs {
+        for leg in legs {
+            if let Some(leg_steps) = leg.steps {
+                for st in leg_steps {
+                    let (lat, lng) = st
+                        .start_location
+                        .and_then(|w| w.lat_lng)
+                        .map(|ll| (ll.latitude, ll.longitude))
+                        .unwrap_or((to_lat, to_lng));
+                    let (m_type, m_mod) = map_google_maneuver(
+                        st.navigation_instruction
+                            .as_ref()
+                            .and_then(|n| n.maneuver.as_deref())
+                            .unwrap_or(""),
+                    );
+                    let instr = st
+                        .navigation_instruction
+                        .and_then(|n| n.instructions)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(32)
+                        .collect();
+                    steps.push(RouteStep {
+                        r#type: m_type.to_string(),
+                        r#mod: m_mod.to_string(),
+                        name: instr,
+                        dist: st.distance_meters.unwrap_or(0.0).round() as i64,
+                        lat: (lat * 1e5).round() / 1e5,
+                        lng: (lng * 1e5).round() / 1e5,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(ComputedRoute {
+        provider: format!("google:{}", travel_mode.to_lowercase()),
+        is_direct: false,
+        distance_m: route.distance_meters.unwrap_or(0.0),
+        duration_s,
+        full_points,
+        watch_points,
+        steps,
+    })
+}
+
+fn map_google_maneuver(m: &str) -> (&'static str, &'static str) {
+    match m {
+        "TURN_LEFT" => ("turn", "left"),
+        "TURN_RIGHT" => ("turn", "right"),
+        "TURN_SLIGHT_LEFT" | "FORK_LEFT" | "RAMP_LEFT" => ("turn", "slight left"),
+        "TURN_SLIGHT_RIGHT" | "FORK_RIGHT" | "RAMP_RIGHT" => ("turn", "slight right"),
+        "TURN_SHARP_LEFT" => ("turn", "sharp left"),
+        "TURN_SHARP_RIGHT" => ("turn", "sharp right"),
+        "UTURN_LEFT" | "UTURN_RIGHT" => ("turn", "uturn"),
+        "ROUNDABOUT_LEFT" | "ROUNDABOUT_RIGHT" => ("roundabout", ""),
+        "DEPART" => ("depart", ""),
+        "DESTINATION" | "DESTINATION_LEFT" | "DESTINATION_RIGHT" => ("arrive", ""),
+        _ => ("continue", "straight"),
+    }
+}
+
+fn decode_google_polyline(encoded: &str) -> Vec<[f64; 2]> {
+    let bytes = encoded.as_bytes();
+    let mut index = 0usize;
+    let mut lat = 0i64;
+    let mut lng = 0i64;
+    let mut coords = Vec::new();
+
+    while index < bytes.len() {
+        let mut shift = 0;
+        let mut result = 0i64;
+        loop {
+            if index >= bytes.len() {
+                return coords;
+            }
+            let b = (bytes[index] as i64) - 63;
+            index += 1;
+            result |= (b & 0x1f) << shift;
+            shift += 5;
+            if b < 0x20 {
+                break;
+            }
+        }
+        lat += if (result & 1) != 0 { !(result >> 1) } else { result >> 1 };
+
+        shift = 0;
+        result = 0;
+        loop {
+            if index >= bytes.len() {
+                return coords;
+            }
+            let b = (bytes[index] as i64) - 63;
+            index += 1;
+            result |= (b & 0x1f) << shift;
+            shift += 5;
+            if b < 0x20 {
+                break;
+            }
+        }
+        lng += if (result & 1) != 0 { !(result >> 1) } else { result >> 1 };
+
+        coords.push([lat as f64 / 1e5, lng as f64 / 1e5]);
+    }
+    coords
+}

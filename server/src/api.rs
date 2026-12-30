@@ -1,0 +1,498 @@
+use crate::config::Config;
+use crate::db::{Database, Destination};
+use crate::geo::{bearing_deg, haversine_m, is_valid_coord, snap_to_polyline};
+use crate::map_renderer::MapRenderer;
+use crate::router_engine::{compute_route, ComputedRoute, RouteStep};
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use chrono::Utc;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use uuid::Uuid;
+
+pub struct NavSession {
+    pub id: String,
+    pub dest_id: String,
+    pub dest_name: String,
+    pub dest_lat: f64,
+    pub dest_lng: f64,
+    pub mode: String,
+    pub route: ComputedRoute,
+    pub last_traveled_idx: usize,
+    pub last_updated_ms: i64,
+}
+
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub db: Arc<Database>,
+    pub client: Client,
+    pub renderer: Arc<MapRenderer>,
+    pub sessions: RwLock<HashMap<String, NavSession>>,
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/destinations", get(list_destinations).post(create_destination))
+        .route("/v1/destinations/{id}", delete(delete_destination))
+        .route("/v1/destinations/{id}/favorite", post(toggle_favorite))
+        .route("/v1/mode", post(set_mode))
+        .route("/v1/nav/update", post(nav_update))
+        .route("/v1/nav/map.png", get(render_nav_map))
+        .with_state(state)
+}
+
+fn check_auth(cfg: &Config, headers: &HeaderMap, query_key: Option<&str>) -> Result<(), StatusCode> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(token) = auth.strip_prefix("Bearer ") {
+            if token.trim() == cfg.api_key {
+                return Ok(());
+            }
+        }
+    }
+    if let Some(k) = query_key {
+        if k.trim() == cfg.api_key {
+            return Ok(());
+        }
+    }
+    Err(StatusCode::UNAUTHORIZED)
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "tg-nav-server",
+        "routing": if state.cfg.google_maps_api_key.is_some() { "google_routes_v2+osrm" } else { "osrm" },
+        "telegram": state.cfg.telegram_bot_token.is_some()
+    }))
+}
+
+#[derive(Serialize)]
+struct DestinationsResponse {
+    ok: bool,
+    travel_mode: String,
+    destinations: Vec<Destination>,
+}
+
+async fn list_destinations(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<DestinationsResponse>, StatusCode> {
+    check_auth(&state.cfg, &headers, None)?;
+    let destinations = state
+        .db
+        .list_destinations(25)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let travel_mode = state
+        .db
+        .get_kv("travel_mode")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "driving".to_string());
+    Ok(Json(DestinationsResponse {
+        ok: true,
+        travel_mode,
+        destinations,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateDestRequest {
+    name: String,
+    lat: f64,
+    lng: f64,
+    source: Option<String>,
+}
+
+async fn create_destination(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateDestRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    check_auth(&state.cfg, &headers, None)?;
+    if !is_valid_coord(payload.lat, payload.lng) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let name = if payload.name.trim().is_empty() {
+        format!("{:.4}, {:.4}", payload.lat, payload.lng)
+    } else {
+        payload.name.trim().to_string()
+    };
+    let dest = state
+        .db
+        .add_destination(
+            &name,
+            payload.lat,
+            payload.lng,
+            payload.source.as_deref().unwrap_or("APP"),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "destination": dest })))
+}
+
+async fn delete_destination(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    check_auth(&state.cfg, &headers, None)?;
+    let deleted = state
+        .db
+        .delete_destination(&id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
+}
+
+async fn toggle_favorite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    check_auth(&state.cfg, &headers, None)?;
+    let fav = state
+        .db
+        .toggle_favorite(&id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "favorite": fav })))
+}
+
+#[derive(Deserialize)]
+struct SetModeRequest {
+    mode: String,
+}
+
+async fn set_mode(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<SetModeRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    check_auth(&state.cfg, &headers, None)?;
+    let mode = match payload.mode.as_str() {
+        "foot" | "walk" => "foot",
+        "moto" | "motorbike" => "moto",
+        _ => "driving",
+    };
+    state
+        .db
+        .set_kv("travel_mode", mode)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "travel_mode": mode })))
+}
+
+#[derive(Deserialize)]
+struct NavUpdateRequest {
+    session_id: Option<String>,
+    dest_id: Option<String>,
+    to_lat: Option<f64>,
+    to_lng: Option<f64>,
+    to_name: Option<String>,
+    lat: f64,
+    lng: f64,
+    mode: Option<String>,
+    force_reroute: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct NavUpdateResponse {
+    ok: bool,
+    session_id: String,
+    provider: String,
+    rerouted: bool,
+    arrived: bool,
+    is_direct: bool,
+    snapped_lat: f64,
+    snapped_lng: f64,
+    off_route_m: f64,
+    remaining_distance_m: i64,
+    remaining_duration_s: i64,
+    bearing_deg: i64,
+    traveled_idx: usize,
+    next_step: Option<NextTurnInfo>,
+    /// Sent on initial route or after a reroute to save BLE bandwidth
+    points: Option<Vec<[f64; 2]>>,
+}
+
+#[derive(Serialize)]
+struct NextTurnInfo {
+    r#type: String,
+    r#mod: String,
+    name: String,
+    distance_m: i64,
+}
+
+async fn nav_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<NavUpdateRequest>,
+) -> Result<Json<NavUpdateResponse>, StatusCode> {
+    check_auth(&state.cfg, &headers, None)?;
+    if !is_valid_coord(req.lat, req.lng) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    // Resolve destination from DB or inline coords
+    let (dest_id, dest_name, dest_lat, dest_lng) = if let Some(ref did) = req.dest_id {
+        if let Ok(Some(d)) = state.db.get_destination(did) {
+            (d.id, d.name, d.lat, d.lng)
+        } else if let (Some(tl), Some(tg)) = (req.to_lat, req.to_lng) {
+            (
+                did.clone(),
+                req.to_name.clone().unwrap_or_else(|| "Destination".to_string()),
+                tl,
+                tg,
+            )
+        } else {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    } else if let (Some(tl), Some(tg)) = (req.to_lat, req.to_lng) {
+        (
+            "inline".to_string(),
+            req.to_name.clone().unwrap_or_else(|| "Destination".to_string()),
+            tl,
+            tg,
+        )
+    } else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+
+    if !is_valid_coord(dest_lat, dest_lng) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let mode = req
+        .mode
+        .clone()
+        .or_else(|| state.db.get_kv("travel_mode").ok().flatten())
+        .unwrap_or_else(|| "driving".to_string());
+
+    let session_id = req
+        .session_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let force = req.force_reroute.unwrap_or(false);
+
+    // Check existing session and whether we drifted off-route
+    let mut need_route = force;
+    let existing_route = {
+        let map = state.sessions.read().unwrap();
+        map.get(&session_id).and_then(|s| {
+            if s.dest_id == dest_id && s.mode == mode {
+                Some(s.route.clone())
+            } else {
+                None
+            }
+        })
+    };
+
+    if existing_route.is_none() {
+        need_route = true;
+    } else if let Some(ref r) = existing_route {
+        if let Some(snap) = snap_to_polyline(req.lat, req.lng, &r.full_points) {
+            if snap.distance_to_route_m > state.cfg.off_route_threshold_m {
+                need_route = true;
+            }
+        }
+    }
+
+    let (route, rerouted) = if need_route {
+        let computed = compute_route(
+            &state.client,
+            &state.cfg,
+            req.lat,
+            req.lng,
+            dest_lat,
+            dest_lng,
+            &mode,
+        )
+        .await;
+        (computed, true)
+    } else {
+        (existing_route.unwrap(), false)
+    };
+
+    // Road-snap onto watch polyline & full polyline
+    let full_snap = snap_to_polyline(req.lat, req.lng, &route.full_points);
+    let watch_snap = snap_to_polyline(req.lat, req.lng, &route.watch_points);
+
+    let (snapped_lat, snapped_lng, off_route_m, rem_dist_m) = match full_snap {
+        Some(s) => (
+            s.snapped_lat,
+            s.snapped_lng,
+            s.distance_to_route_m,
+            s.remaining_distance_m,
+        ),
+        None => (
+            req.lat,
+            req.lng,
+            0.0,
+            haversine_m(req.lat, req.lng, dest_lat, dest_lng),
+        ),
+    };
+
+    let traveled_idx = watch_snap.map(|s| s.segment_index).unwrap_or(0);
+    let dist_to_dest = haversine_m(req.lat, req.lng, dest_lat, dest_lng);
+    let arrived = dist_to_dest <= state.cfg.arrival_threshold_m;
+
+    let rem_dur_s = if route.distance_m > 1.0 && route.duration_s > 0.0 {
+        (rem_dist_m / route.distance_m) * route.duration_s
+    } else {
+        let speed = if mode == "foot" { 1.35 } else { 10.5 };
+        rem_dist_m / speed
+    };
+
+    let next_step = pick_next_step(snapped_lat, snapped_lng, &route.steps);
+    let bearing = bearing_deg(snapped_lat, snapped_lng, dest_lat, dest_lng).round() as i64;
+
+    // Save/refresh session (evict stale sessions older than 2 hours)
+    {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut map = state.sessions.write().unwrap();
+        map.retain(|_, v| now_ms - v.last_updated_ms < 7_200_000);
+        map.insert(
+            session_id.clone(),
+            NavSession {
+                id: session_id.clone(),
+                dest_id,
+                dest_name,
+                dest_lat,
+                dest_lng,
+                mode,
+                route: route.clone(),
+                last_traveled_idx: full_snap.map(|s| s.segment_index).unwrap_or(0),
+                last_updated_ms: now_ms,
+            },
+        );
+    }
+
+    Ok(Json(NavUpdateResponse {
+        ok: true,
+        session_id,
+        provider: route.provider,
+        rerouted,
+        arrived,
+        is_direct: route.is_direct,
+        snapped_lat: (snapped_lat * 1e5).round() / 1e5,
+        snapped_lng: (snapped_lng * 1e5).round() / 1e5,
+        off_route_m: off_route_m.round(),
+        remaining_distance_m: rem_dist_m.round() as i64,
+        remaining_duration_s: rem_dur_s.round() as i64,
+        bearing_deg: bearing,
+        traveled_idx,
+        next_step,
+        points: if rerouted {
+            Some(route.watch_points)
+        } else {
+            None
+        },
+    }))
+}
+
+fn pick_next_step(lat: f64, lng: f64, steps: &[RouteStep]) -> Option<NextTurnInfo> {
+    if steps.is_empty() {
+        return None;
+    }
+    if steps.len() == 1 {
+        let s = &steps[0];
+        return Some(NextTurnInfo {
+            r#type: s.r#type.clone(),
+            r#mod: s.r#mod.clone(),
+            name: s.name.clone(),
+            distance_m: haversine_m(lat, lng, s.lat, s.lng).round() as i64,
+        });
+    }
+
+    let mut best_idx = 1usize;
+    let mut best_dist = f64::INFINITY;
+    for (i, st) in steps.iter().enumerate().skip(1) {
+        let d = haversine_m(lat, lng, st.lat, st.lng);
+        if d < best_dist {
+            best_dist = d;
+            best_idx = i;
+        }
+    }
+    if best_dist < 22.0 && best_idx + 1 < steps.len() {
+        best_idx += 1;
+        best_dist = haversine_m(lat, lng, steps[best_idx].lat, steps[best_idx].lng);
+    }
+    let st = &steps[best_idx];
+    Some(NextTurnInfo {
+        r#type: st.r#type.clone(),
+        r#mod: st.r#mod.clone(),
+        name: st.name.clone(),
+        distance_m: best_dist.round() as i64,
+    })
+}
+
+#[derive(Deserialize)]
+struct MapQuery {
+    session_id: Option<String>,
+    lat: f64,
+    lng: f64,
+    zoom: Option<u8>,
+    style: Option<String>,
+    heading: Option<f64>,
+    key: Option<String>,
+}
+
+async fn render_nav_map(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MapQuery>,
+) -> Result<Response, StatusCode> {
+    check_auth(&state.cfg, &headers, q.key.as_deref())?;
+    if !is_valid_coord(q.lat, q.lng) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let (points, traveled_idx, dest) = if let Some(ref sid) = q.session_id {
+        let map = state.sessions.read().unwrap();
+        if let Some(s) = map.get(sid) {
+            (
+                s.route.full_points.clone(),
+                s.last_traveled_idx,
+                Some([s.dest_lat, s.dest_lng]),
+            )
+        } else {
+            (Vec::new(), 0, None)
+        }
+    } else {
+        (Vec::new(), 0, None)
+    };
+
+    let map_style = crate::map_renderer::MapStyle::from_str(q.style.as_deref().unwrap_or("dark"));
+
+    let png = state
+        .renderer
+        .render_map_png(
+            &state.client,
+            q.lat,
+            q.lng,
+            q.zoom.unwrap_or(16),
+            map_style,
+            q.heading.unwrap_or(0.0),
+            &points,
+            traveled_idx,
+            dest,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        png,
+    )
+        .into_response())
+}

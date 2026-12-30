@@ -1,0 +1,327 @@
+use crate::config::Config;
+use crate::db::Database;
+use crate::geo::is_valid_coord;
+use crate::parser::parse_user_text;
+use reqwest::Client;
+use serde::Deserialize;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tracing::{error, info, warn};
+
+#[derive(Deserialize)]
+struct TgUpdatesResponse {
+    ok: bool,
+    result: Option<Vec<TgUpdate>>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TgUpdate {
+    update_id: i64,
+    message: Option<TgMessage>,
+    edited_message: Option<TgMessage>,
+}
+
+#[derive(Deserialize)]
+struct TgMessage {
+    chat: TgChat,
+    text: Option<String>,
+    caption: Option<String>,
+    location: Option<TgLocation>,
+    venue: Option<TgVenue>,
+}
+
+#[derive(Deserialize)]
+struct TgChat {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct TgLocation {
+    latitude: f64,
+    longitude: f64,
+}
+
+#[derive(Deserialize)]
+struct TgVenue {
+    title: Option<String>,
+}
+
+pub async fn run_telegram_worker(
+    cfg: Arc<Config>,
+    db: Arc<Database>,
+    client: Client,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let Some(token) = cfg.telegram_bot_token.clone() else {
+        info!("TELEGRAM_BOT_TOKEN not set; Telegram worker disabled");
+        return;
+    };
+
+    let mut offset: i64 = db
+        .get_kv("tg_last_offset")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    let mut backoff_secs = 2u64;
+    info!(offset, "Telegram 24/7 long-polling worker started");
+
+    loop {
+        if *shutdown.borrow() {
+            info!("Telegram worker shutting down");
+            break;
+        }
+
+        let url = format!(
+            "https://api.telegram.org/bot{}/getUpdates?offset={}&timeout=25&limit=50",
+            token, offset
+        );
+
+        let req_fut = client.get(&url).timeout(Duration::from_secs(35)).send();
+        let resp = tokio::select! {
+            _ = shutdown.changed() => {
+                info!("Telegram worker received shutdown signal");
+                break;
+            }
+            r = req_fut => r,
+        };
+
+        match resp {
+            Ok(http_resp) => match http_resp.json::<TgUpdatesResponse>().await {
+                Ok(parsed) if parsed.ok => {
+                    backoff_secs = 2;
+                    let updates = parsed.result.unwrap_or_default();
+                    let mut max_id = offset - 1;
+
+                    for upd in updates {
+                        if upd.update_id > max_id {
+                            max_id = upd.update_id;
+                        }
+                        if let Some(msg) = upd.message.or(upd.edited_message) {
+                            handle_message(&cfg, &db, &client, &token, msg).await;
+                        }
+                    }
+
+                    if max_id >= offset {
+                        offset = max_id + 1;
+                        let _ = db.set_kv("tg_last_offset", &offset.to_string());
+                    }
+                }
+                Ok(parsed) => {
+                    warn!(
+                        desc = ?parsed.description,
+                        "Telegram getUpdates returned ok=false"
+                    );
+                    sleep_or_shutdown(&mut shutdown, backoff_secs).await;
+                    backoff_secs = (backoff_secs * 2).min(60);
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to decode Telegram updates");
+                    sleep_or_shutdown(&mut shutdown, backoff_secs).await;
+                    backoff_secs = (backoff_secs * 2).min(60);
+                }
+            },
+            Err(err) => {
+                error!(error = %err, "Telegram polling network error");
+                sleep_or_shutdown(&mut shutdown, backoff_secs).await;
+                backoff_secs = (backoff_secs * 2).min(60);
+            }
+        }
+    }
+}
+
+async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, secs: u64) {
+    tokio::select! {
+        _ = shutdown.changed() => {}
+        _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+    }
+}
+
+async fn send_reply(client: &Client, token: &str, chat_id: i64, text: &str) {
+    let url = format!("https://api.telegram.org/bot{}/sendMessage", token);
+    let _ = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "chat_id": chat_id,
+            "text": text
+        }))
+        .send()
+        .await;
+}
+
+async fn handle_message(
+    cfg: &Config,
+    db: &Database,
+    client: &Client,
+    token: &str,
+    msg: TgMessage,
+) {
+    let chat_id = msg.chat.id;
+    if !cfg.telegram_allowed_chat_ids.is_empty() && !cfg.telegram_allowed_chat_ids.contains(&chat_id)
+    {
+        warn!(chat_id, "Ignoring Telegram message from unauthorized chat");
+        return;
+    }
+
+    // 1. Telegram Location / Venue pin
+    if let Some(loc) = msg.location {
+        if is_valid_coord(loc.latitude, loc.longitude) {
+            let venue_title = msg
+                .venue
+                .and_then(|v| v.title)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let name = venue_title
+                .unwrap_or_else(|| format!("Pin ({:.4}, {:.4})", loc.latitude, loc.longitude));
+            match db.add_destination(&name, loc.latitude, loc.longitude, "PIN") {
+                Ok(dest) => {
+                    send_reply(
+                        client,
+                        token,
+                        chat_id,
+                        &format!(
+                            "Added to TG Nav: {}\n({:.5}, {:.5})\nReady on your Amazfit Balance.",
+                            dest.name, dest.lat, dest.lng
+                        ),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    error!(error = %err, "DB insert failed");
+                }
+            }
+        }
+        return;
+    }
+
+    let text = msg.text.or(msg.caption).unwrap_or_default();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    // 2. Commands
+    if trimmed.starts_with("/start") || trimmed.starts_with("/help") {
+        let reply = format!(
+            "TG Nav Rust Engine (Chat ID: {})\n\nSend any of:\n• Location pin (paperclip -> Location)\n• Lat, Lng (e.g. 7.9519, 98.3381 Home)\n• Google Maps / Apple Maps link\n• Place name (e.g. Central Phuket)\n\nCommands:\n/list - saved places\n/fav <#> - pin/unpin favorite\n/del <#> - delete place\n/clear - clear non-favorites\n/mode <moto|car|walk> - default mode",
+            chat_id
+        );
+        send_reply(client, token, chat_id, &reply).await;
+        return;
+    }
+
+    if trimmed.starts_with("/list") {
+        let list = db.list_destinations(15).unwrap_or_default();
+        if list.is_empty() {
+            send_reply(client, token, chat_id, "No saved destinations yet.").await;
+        } else {
+            let lines: Vec<String> = list
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let star = if d.favorite { "★ " } else { "" };
+                    format!("{}. {}{} ({:.4}, {:.4})", i + 1, star, d.name, d.lat, d.lng)
+                })
+                .collect();
+            send_reply(client, token, chat_id, &lines.join("\n")).await;
+        }
+        return;
+    }
+
+    if let Some(arg) = trimmed.strip_prefix("/fav") {
+        if let Ok(idx) = arg.trim().parse::<usize>() {
+            let list = db.list_destinations(30).unwrap_or_default();
+            if idx >= 1 && idx <= list.len() {
+                let d = &list[idx - 1];
+                if let Ok(Some(fav)) = db.toggle_favorite(&d.id) {
+                    let msg = if fav {
+                        format!("Pinned favorite: ★ {}", d.name)
+                    } else {
+                        format!("Unpinned: {}", d.name)
+                    };
+                    send_reply(client, token, chat_id, &msg).await;
+                    return;
+                }
+            }
+        }
+        send_reply(client, token, chat_id, "Usage: /fav <number from /list>").await;
+        return;
+    }
+
+    if let Some(arg) = trimmed.strip_prefix("/del") {
+        if let Ok(idx) = arg.trim().parse::<usize>() {
+            let list = db.list_destinations(30).unwrap_or_default();
+            if idx >= 1 && idx <= list.len() {
+                let d = &list[idx - 1];
+                let _ = db.delete_destination(&d.id);
+                send_reply(client, token, chat_id, &format!("Deleted: {}", d.name)).await;
+                return;
+            }
+        }
+        send_reply(client, token, chat_id, "Usage: /del <number from /list>").await;
+        return;
+    }
+
+    if trimmed.starts_with("/clear") {
+        let count = if trimmed.contains("all") {
+            db.clear_all().unwrap_or(0)
+        } else {
+            db.clear_non_favorites().unwrap_or(0)
+        };
+        send_reply(
+            client,
+            token,
+            chat_id,
+            &format!("Cleared {} destination(s).", count),
+        )
+        .await;
+        return;
+    }
+
+    if let Some(arg) = trimmed.strip_prefix("/mode") {
+        let mode = match arg.trim().to_lowercase().as_str() {
+            "walk" | "foot" => "foot",
+            "moto" | "motorbike" | "bike" => "moto",
+            "car" | "drive" | "driving" => "driving",
+            _ => {
+                send_reply(client, token, chat_id, "Usage: /mode moto | car | walk").await;
+                return;
+            }
+        };
+        let _ = db.set_kv("travel_mode", mode);
+        send_reply(client, token, chat_id, &format!("Default travel mode set to: {}", mode)).await;
+        return;
+    }
+
+    // 3. Parse URL / coords / place name
+    match parse_user_text(client, trimmed).await {
+        Some(loc) => match db.add_destination(&loc.name, loc.lat, loc.lng, loc.source) {
+            Ok(dest) => {
+                send_reply(
+                    client,
+                    token,
+                    chat_id,
+                    &format!(
+                        "Added to TG Nav: {}\n({:.5}, {:.5}) [{}]\nReady on your Amazfit Balance.",
+                        dest.name, dest.lat, dest.lng, dest.source
+                    ),
+                )
+                .await;
+            }
+            Err(err) => error!(error = %err, "Failed to save destination"),
+        },
+        None if !trimmed.starts_with('/') => {
+            send_reply(
+                client,
+                token,
+                chat_id,
+                "Could not find coordinates. Send a Location pin, Google Maps link, or \"lat, lng\".",
+            )
+            .await;
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,21 @@
+# Node / Zepp OS build artifacts
+node_modules/
+dist/
+.zeus/
+*.zab
+*.zpk
+
+# Rust build artifacts & local data
+server/target/
+server/data/
+server/*.db
+server/*.db-shm
+server/*.db-wal
+
+# Secrets & environment files
+.env
+server/.env
+*.local
+
+# macOS
+.DS_Store

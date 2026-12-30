@@ -1,0 +1,103 @@
+mod api;
+mod config;
+mod db;
+mod geo;
+mod map_renderer;
+mod parser;
+mod router_engine;
+mod telegram;
+
+use api::{build_router, AppState};
+use config::Config;
+use db::Database;
+use map_renderer::MapRenderer;
+use reqwest::Client;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tower_http::{cors::CorsLayer, timeout::TimeoutLayer, trace::TraceLayer};
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() {
+    let _ = dotenvy::dotenv();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("tg_nav_server=info,tower_http=info")),
+        )
+        .init();
+
+    let cfg = match Config::from_env() {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            error!(error = %e, "Invalid configuration");
+            std::process::exit(1);
+        }
+    };
+
+    let db = match Database::open(&cfg.database_path) {
+        Ok(d) => Arc::new(d),
+        Err(e) => {
+            error!(error = %e, path = %cfg.database_path, "Failed to open SQLite database");
+            std::process::exit(1);
+        }
+    };
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("AmazfitTGNavRust/1.0")
+        .build()
+        .expect("Failed to build HTTP client");
+
+    let renderer = Arc::new(MapRenderer::new(cfg.tile_url_template.clone(), 256));
+
+    let state = Arc::new(AppState {
+        cfg: cfg.clone(),
+        db: db.clone(),
+        client: client.clone(),
+        renderer,
+        sessions: RwLock::new(HashMap::new()),
+    });
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Spawn 24/7 Telegram long-polling worker
+    let tg_handle = tokio::spawn(telegram::run_telegram_worker(
+        cfg.clone(),
+        db.clone(),
+        client.clone(),
+        shutdown_rx,
+    ));
+
+    let app = build_router(state)
+        .layer(TraceLayer::new_for_http())
+        .layer(CorsLayer::permissive())
+        .layer(TimeoutLayer::new(Duration::from_secs(20)));
+
+    let listener = TcpListener::bind(&cfg.bind_addr)
+        .await
+        .expect("Failed to bind TCP listener");
+
+    info!(
+        addr = %cfg.bind_addr,
+        routing = if cfg.google_maps_api_key.is_some() { "google_routes_v2+osrm" } else { "osrm" },
+        "TG Nav Rust server listening"
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("Shutdown signal received");
+            let _ = shutdown_tx.send(true);
+        })
+        .await
+        .expect("Server error");
+
+    let _ = tg_handle.await;
+    info!("TG Nav Rust server stopped cleanly");
+}

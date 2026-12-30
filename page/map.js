@@ -1,0 +1,796 @@
+import { createWidget, widget, prop, align, text_style } from '@zos/ui'
+import { back } from '@zos/router'
+import { showToast } from '@zos/interaction'
+import { Geolocation, Compass, Vibrator } from '@zos/sensor'
+import {
+  setPageBrightTime,
+  resetPageBrightTime,
+  pauseDropWristScreenOff,
+  resetDropWristScreenOff
+} from '@zos/display'
+import { BasePage } from '@zeppos/zml/base-page'
+import {
+  haversineDistance,
+  bearingDegrees,
+  formatDistance,
+  formatEta,
+  projectToScreen,
+  maneuverArrow,
+  maneuverLabel
+} from '../utils/geo'
+
+const SCREEN_W = 480
+const SCREEN_H = 480
+const MAP_CX = 240
+const MAP_CY = 252
+const ZOOM_SCALES = [150, 350, 800, 2000, 5000, 15000]
+const TILE_ZOOMS = [17, 16, 15, 14, 13, 12]
+const RING_RADIUS_PX = 180
+
+const MAP_STYLES = ['dark', 'street', 'sat', 'vec']
+const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC' }
+
+Page(
+  BasePage({
+    state: {
+      dest: null,
+      travelMode: 'moto',
+      sessionId: '',
+      gpsFix: null,
+      prevGpsFix: null,
+      prevGpsTs: 0,
+      speedKmh: 0,
+      snappedFix: null,
+      headingDeg: 0,
+      compassReady: false,
+      headingUp: true,
+      zoomIdx: 1, // Z16 default for real map
+      mapStyleIdx: 0, // default 'dark' real street map
+      hasRealMapImg: false,
+      mapFetchInFlight: false,
+      lastMapFetchTs: 0,
+      lastMapFetchFix: null,
+      routePoints: [],
+      traveledIdx: 0,
+      isDirect: true,
+      provider: '',
+      syncInFlight: false,
+      lastNavSyncTs: 0,
+      arrivedNotified: false,
+      lastTurnAlertKey: '',
+      lastDrawTs: 0,
+      widgets: {}
+    },
+
+    onInit() {
+      const app = getApp()
+      const gd = (app && app.globalData) || {}
+      this.state.dest = gd.selectedDestination || null
+      this.state.travelMode = gd.travelMode || 'moto'
+      if (gd.lastFix) {
+        this.state.gpsFix = gd.lastFix
+        this.state.snappedFix = gd.lastFix
+      }
+
+      try {
+        setPageBrightTime({ brightTime: 300000 })
+        pauseDropWristScreenOff({ duration: 300000 })
+      } catch (_) {}
+
+      this.initSensors()
+    },
+
+    build() {
+      if (!this.state.dest) {
+        showToast({ content: 'No destination selected' })
+        back()
+        return
+      }
+
+      // 1. Vector Canvas Layer (always ready immediately + used in VEC mode)
+      this.state.widgets.canvas = createWidget(widget.CANVAS, {
+        x: 0,
+        y: 0,
+        w: SCREEN_W,
+        h: SCREEN_H
+      })
+
+      // 2. Real Map Image Layer (480x480 PNG rendered by Rust server & transferred via ZML)
+      this.state.widgets.mapImg = createWidget(widget.IMG, {
+        x: 0,
+        y: 0,
+        w: SCREEN_W,
+        h: SCREEN_H,
+        src: ''
+      })
+      this.state.widgets.mapImg.setProperty(prop.VISIBLE, false)
+
+      // 3. Top Turn-by-Turn HUD
+      createWidget(widget.FILL_RECT, {
+        x: 74,
+        y: 18,
+        w: 332,
+        h: 90,
+        radius: 26,
+        color: 0x0f172a
+      })
+
+      this.state.widgets.turnArrow = createWidget(widget.TEXT, {
+        x: 86,
+        y: 26,
+        w: 62,
+        h: 74,
+        color: 0x00e5ff,
+        text_size: 46,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: '↑'
+      })
+
+      this.state.widgets.turnDist = createWidget(widget.TEXT, {
+        x: 152,
+        y: 26,
+        w: 238,
+        h: 40,
+        color: 0xffffff,
+        text_size: 30,
+        align_h: align.LEFT,
+        align_v: align.CENTER_V,
+        text_style: text_style.ELLIPSIS,
+        text: this.state.gpsFix ? 'Routing...' : 'Waiting GPS'
+      })
+
+      this.state.widgets.turnRoad = createWidget(widget.TEXT, {
+        x: 152,
+        y: 66,
+        w: 238,
+        h: 32,
+        color: 0x94a3b8,
+        text_size: 20,
+        align_h: align.LEFT,
+        align_v: align.CENTER_V,
+        text_style: text_style.ELLIPSIS,
+        text: this.state.dest.name || 'Destination'
+      })
+
+      // 4. Left Controls: Zoom + / - and Live Speedometer
+      createWidget(widget.BUTTON, {
+        x: 14,
+        y: 148,
+        w: 56,
+        h: 56,
+        radius: 28,
+        normal_color: 0x0f172a,
+        press_color: 0x334155,
+        color: 0xffffff,
+        text_size: 32,
+        text: '+',
+        click_func: () => this.changeZoom(-1)
+      })
+
+      createWidget(widget.BUTTON, {
+        x: 14,
+        y: 214,
+        w: 56,
+        h: 56,
+        radius: 28,
+        normal_color: 0x0f172a,
+        press_color: 0x334155,
+        color: 0xffffff,
+        text_size: 32,
+        text: '-',
+        click_func: () => this.changeZoom(1)
+      })
+
+      // Live Speedometer Badge (km/h)
+      createWidget(widget.FILL_RECT, {
+        x: 12,
+        y: 284,
+        w: 84,
+        h: 78,
+        radius: 22,
+        color: 0x0f172a
+      })
+
+      this.state.widgets.speedVal = createWidget(widget.TEXT, {
+        x: 14,
+        y: 288,
+        w: 80,
+        h: 44,
+        color: 0xffffff,
+        text_size: 34,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: '0'
+      })
+
+      createWidget(widget.TEXT, {
+        x: 14,
+        y: 332,
+        w: 80,
+        h: 22,
+        color: 0x38bdf8,
+        text_size: 16,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: 'km/h'
+      })
+
+      // 5. Right Controls: Map Type Toggle (DARK/DAY/SAT/VEC), Reroute, Orientation
+      this.state.widgets.styleBtn = createWidget(widget.BUTTON, {
+        x: 398,
+        y: 148,
+        w: 68,
+        h: 56,
+        radius: 28,
+        normal_color: 0x0284c7,
+        press_color: 0x0369a1,
+        color: 0xffffff,
+        text_size: 18,
+        text: STYLE_LABELS[this.currentStyle()],
+        click_func: () => this.cycleMapStyle()
+      })
+
+      createWidget(widget.BUTTON, {
+        x: 398,
+        y: 214,
+        w: 68,
+        h: 56,
+        radius: 28,
+        normal_color: 0x0f172a,
+        press_color: 0x334155,
+        color: 0xf59e0b,
+        text_size: 24,
+        text: '↻',
+        click_func: () => {
+          this.syncNavUpdate(true)
+          this.requestMapTile(true)
+        }
+      })
+
+      this.state.widgets.orientBtn = createWidget(widget.BUTTON, {
+        x: 398,
+        y: 280,
+        w: 68,
+        h: 56,
+        radius: 28,
+        normal_color: 0x0f172a,
+        press_color: 0x334155,
+        color: 0x38bdf8,
+        text_size: 18,
+        text: 'HDG',
+        click_func: () => this.toggleOrientation()
+      })
+
+      // 6. Bottom Telemetry Pill
+      createWidget(widget.FILL_RECT, {
+        x: 92,
+        y: 388,
+        w: 296,
+        h: 70,
+        radius: 35,
+        color: 0x0f172a
+      })
+
+      this.state.widgets.bottomMain = createWidget(widget.TEXT, {
+        x: 106,
+        y: 393,
+        w: 268,
+        h: 34,
+        color: 0xffffff,
+        text_size: 24,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: '-- km · -- min'
+      })
+
+      this.state.widgets.bottomSub = createWidget(widget.TEXT, {
+        x: 106,
+        y: 427,
+        w: 268,
+        h: 24,
+        color: 0x94a3b8,
+        text_size: 16,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: `${STYLE_LABELS[this.currentStyle()]} · Z${TILE_ZOOMS[this.state.zoomIdx]} · ${this.state.travelMode.toUpperCase()}`
+      })
+
+      this.drawMap()
+      if (this.state.gpsFix) {
+        this.syncNavUpdate(true)
+      }
+    },
+
+    currentStyle() {
+      return MAP_STYLES[this.state.mapStyleIdx] || 'dark'
+    },
+
+    onReceivedFile(file) {
+      file.on('change', (ev) => {
+        if (ev && ev.data && ev.data.readyState === 'transferred') {
+          this.state.mapFetchInFlight = false
+          const params = file.params || {}
+          if (params.type === 'map' && this.currentStyle() !== 'vec') {
+            this.state.hasRealMapImg = true
+            if (this.state.widgets.mapImg) {
+              this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
+              this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+            }
+          }
+        }
+      })
+    },
+
+    initSensors() {
+      try {
+        this.vibrator = new Vibrator()
+      } catch (_) {}
+
+      try {
+        this.geo = new Geolocation()
+        this.geoCallback = () => {
+          if (this.geo.getStatus() === 'A') {
+            const lat = this.geo.getLatitude()
+            const lng = this.geo.getLongitude()
+            if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng)) {
+              const now = Date.now()
+              const firstFix = !this.state.gpsFix
+
+              if (this.state.gpsFix && this.state.prevGpsTs > 0) {
+                const dtSec = (now - this.state.prevGpsTs) / 1000
+                const movedM = haversineDistance(
+                  this.state.gpsFix.lat,
+                  this.state.gpsFix.lng,
+                  lat,
+                  lng
+                )
+                if (dtSec >= 0.5 && dtSec <= 15) {
+                  const instKmh = (movedM / dtSec) * 3.6
+                  // Filter GPS spikes > 180 km/h and stationary jitter < 1.8 km/h
+                  if (instKmh <= 180) {
+                    const smoothed =
+                      instKmh < 1.8 ? 0 : this.state.speedKmh * 0.45 + instKmh * 0.55
+                    this.state.speedKmh = Math.round(smoothed)
+                    this.updateSpeedBadge()
+                  }
+                }
+                if (movedM > 3 && !this.state.compassReady) {
+                  this.state.headingDeg = bearingDegrees(
+                    this.state.gpsFix.lat,
+                    this.state.gpsFix.lng,
+                    lat,
+                    lng
+                  )
+                }
+              }
+
+              this.state.prevGpsFix = this.state.gpsFix
+              this.state.prevGpsTs = now
+              this.state.gpsFix = { lat, lng }
+              if (!this.state.snappedFix) this.state.snappedFix = { lat, lng }
+
+              if (firstFix || now - this.state.lastNavSyncTs >= 3000) {
+                this.syncNavUpdate(false)
+              }
+
+              // Refresh real map tile every 6s or when moved > 30m
+              if (this.currentStyle() !== 'vec') {
+                const distFromLastTile = this.state.lastMapFetchFix
+                  ? haversineDistance(
+                      this.state.lastMapFetchFix.lat,
+                      this.state.lastMapFetchFix.lng,
+                      lat,
+                      lng
+                    )
+                  : 9999
+                if (
+                  firstFix ||
+                  (now - this.state.lastMapFetchTs >= 6000 && distFromLastTile >= 25)
+                ) {
+                  this.requestMapTile(false)
+                }
+              }
+
+              this.throttledDraw()
+            }
+          }
+        }
+        this.geo.start()
+        this.geo.onChange(this.geoCallback)
+      } catch (_) {}
+
+      try {
+        this.compass = new Compass()
+        this.compassCallback = () => {
+          if (this.compass.getStatus()) {
+            const angle = this.compass.getDirectionAngle()
+            if (typeof angle === 'number' && !isNaN(angle)) {
+              this.state.compassReady = true
+              this.state.headingDeg = angle
+              this.throttledDraw()
+            }
+          }
+        }
+        this.compass.start()
+        this.compass.onChange(this.compassCallback)
+      } catch (_) {}
+    },
+
+    updateSpeedBadge() {
+      if (!this.state.widgets.speedVal) return
+      const spd = this.state.speedKmh
+      let color = 0xffffff
+      if (spd >= 100) color = 0xef4444
+      else if (spd >= 80) color = 0xf59e0b
+      this.state.widgets.speedVal.setProperty(prop.MORE, {
+        text: String(spd),
+        color
+      })
+    },
+
+    pulseVibrate() {
+      try {
+        if (this.vibrator) {
+          this.vibrator.stop()
+          this.vibrator.start()
+        }
+      } catch (_) {}
+    },
+
+    cycleMapStyle() {
+      this.state.mapStyleIdx = (this.state.mapStyleIdx + 1) % MAP_STYLES.length
+      const style = this.currentStyle()
+      if (this.state.widgets.styleBtn) {
+        this.state.widgets.styleBtn.setProperty(prop.TEXT, STYLE_LABELS[style])
+      }
+      this.updateBottomSub()
+
+      if (style === 'vec') {
+        if (this.state.widgets.mapImg) {
+          this.state.widgets.mapImg.setProperty(prop.VISIBLE, false)
+        }
+        this.drawMap()
+        showToast({ content: 'Vector map' })
+      } else {
+        showToast({ content: `Loading ${STYLE_LABELS[style]} map...` })
+        this.requestMapTile(true)
+      }
+    },
+
+    changeZoom(delta) {
+      const next = Math.max(0, Math.min(ZOOM_SCALES.length - 1, this.state.zoomIdx + delta))
+      if (next !== this.state.zoomIdx) {
+        this.state.zoomIdx = next
+        this.updateBottomSub()
+        this.drawMap()
+        if (this.currentStyle() !== 'vec') {
+          this.requestMapTile(true)
+        }
+      }
+    },
+
+    toggleOrientation() {
+      this.state.headingUp = !this.state.headingUp
+      if (this.state.widgets.orientBtn) {
+        this.state.widgets.orientBtn.setProperty(prop.TEXT, this.state.headingUp ? 'HDG' : 'N-UP')
+      }
+      this.drawMap()
+    },
+
+    updateBottomSub() {
+      if (this.state.widgets.bottomSub) {
+        const styleLbl = STYLE_LABELS[this.currentStyle()]
+        const zLbl =
+          this.currentStyle() === 'vec'
+            ? formatDistance(ZOOM_SCALES[this.state.zoomIdx])
+            : `Z${TILE_ZOOMS[this.state.zoomIdx]}`
+        const tag = this.state.provider || this.state.travelMode.toUpperCase()
+        this.state.widgets.bottomSub.setProperty(prop.TEXT, `${styleLbl} · ${zLbl} · ${tag}`)
+      }
+    },
+
+    requestMapTile(force) {
+      const style = this.currentStyle()
+      if (style === 'vec') return
+      const fix = this.state.snappedFix || this.state.gpsFix
+      if (!fix) return
+      if (this.state.mapFetchInFlight && !force) return
+
+      this.state.mapFetchInFlight = true
+      this.state.lastMapFetchTs = Date.now()
+      this.state.lastMapFetchFix = { lat: fix.lat, lng: fix.lng }
+
+      this.request(
+        {
+          method: 'FETCH_MAP_TILE',
+          params: {
+            session_id: this.state.sessionId || '',
+            lat: fix.lat,
+            lng: fix.lng,
+            zoom: TILE_ZOOMS[this.state.zoomIdx],
+            style,
+            heading: Math.round(this.state.headingDeg || 0)
+          }
+        },
+        { timeout: 12000 }
+      )
+        .then((res) => {
+          if (!res || !res.ok) {
+            this.state.mapFetchInFlight = false
+          }
+        })
+        .catch(() => {
+          this.state.mapFetchInFlight = false
+        })
+    },
+
+    syncNavUpdate(forceReroute) {
+      if (!this.state.gpsFix || !this.state.dest || this.state.syncInFlight) return
+      this.state.syncInFlight = true
+      this.state.lastNavSyncTs = Date.now()
+
+      this.request(
+        {
+          method: 'NAV_UPDATE',
+          params: {
+            session_id: this.state.sessionId || undefined,
+            dest_id: this.state.dest.id,
+            to_lat: this.state.dest.lat,
+            to_lng: this.state.dest.lng,
+            to_name: this.state.dest.name,
+            lat: this.state.gpsFix.lat,
+            lng: this.state.gpsFix.lng,
+            mode: this.state.travelMode,
+            force_reroute: Boolean(forceReroute)
+          }
+        },
+        { timeout: 10000 }
+      )
+        .then((res) => {
+          this.state.syncInFlight = false
+          if (!res || !res.ok) return
+
+          const hadSession = Boolean(this.state.sessionId)
+          if (res.session_id) this.state.sessionId = res.session_id
+          if (res.provider) this.state.provider = res.provider
+          this.state.isDirect = Boolean(res.is_direct)
+
+          if (typeof res.snapped_lat === 'number' && typeof res.snapped_lng === 'number') {
+            this.state.snappedFix = { lat: res.snapped_lat, lng: res.snapped_lng }
+          }
+
+          if (Array.isArray(res.points) && res.points.length >= 2) {
+            this.state.routePoints = res.points
+            if (res.rerouted && hadSession && !forceReroute) {
+              this.pulseVibrate()
+              showToast({ content: 'Auto-rerouted' })
+            }
+          }
+          if (typeof res.traveled_idx === 'number') {
+            this.state.traveledIdx = res.traveled_idx
+          }
+
+          if (res.arrived) {
+            if (!this.state.arrivedNotified) {
+              this.state.arrivedNotified = true
+              this.pulseVibrate()
+              showToast({ content: `Arrived: ${this.state.dest.name}` })
+            }
+            this.setTopHud('★', 'Arrived!', this.state.dest.name)
+            this.setBottomMain('0 m · Arrived')
+          } else {
+            if (res.next_step) {
+              const ns = res.next_step
+              const arrow = maneuverArrow(ns.type, ns.mod)
+              const label = maneuverLabel(ns.type, ns.mod, ns.name)
+              this.setTopHud(arrow, formatDistance(ns.distance_m), label)
+              if (ns.distance_m <= 50) {
+                const key = `${ns.type}_${ns.mod}_${ns.name}`
+                if (key !== this.state.lastTurnAlertKey) {
+                  this.state.lastTurnAlertKey = key
+                  this.pulseVibrate()
+                }
+              }
+            } else {
+              this.setTopHud(
+                '↑',
+                formatDistance(res.remaining_distance_m),
+                `${this.state.dest.name} (${res.bearing_deg || 0}°)`
+              )
+            }
+            this.setBottomMain(
+              `${formatDistance(res.remaining_distance_m)} · ${formatEta(res.remaining_duration_s)}`
+            )
+          }
+
+          this.updateBottomSub()
+          this.drawMap()
+
+          // Fetch real map tile immediately after initial route or reroute
+          if (this.currentStyle() !== 'vec' && (!this.state.hasRealMapImg || res.rerouted)) {
+            this.requestMapTile(true)
+          }
+        })
+        .catch(() => {
+          this.state.syncInFlight = false
+        })
+    },
+
+    setTopHud(arrow, distText, roadText) {
+      if (this.state.widgets.turnArrow) this.state.widgets.turnArrow.setProperty(prop.TEXT, arrow)
+      if (this.state.widgets.turnDist) this.state.widgets.turnDist.setProperty(prop.TEXT, distText)
+      if (this.state.widgets.turnRoad) this.state.widgets.turnRoad.setProperty(prop.TEXT, roadText)
+    },
+
+    setBottomMain(text) {
+      if (this.state.widgets.bottomMain) this.state.widgets.bottomMain.setProperty(prop.TEXT, text)
+    },
+
+    throttledDraw() {
+      // Skip vector canvas redraws when real map image is covering it
+      if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) return
+      const now = Date.now()
+      if (now - this.state.lastDrawTs < 250) return
+      this.state.lastDrawTs = now
+      this.drawMap()
+    },
+
+    drawMap() {
+      const canvas = this.state.widgets.canvas
+      if (!canvas) return
+
+      canvas.clear({ x: 0, y: 0, w: SCREEN_W, h: SCREEN_H })
+      canvas.drawRect({ x1: 0, y1: 0, x2: SCREEN_W, y2: SCREEN_H, color: 0x060b16 })
+
+      canvas.setPaint({ color: 0x1e293b, line_width: 2 })
+      canvas.strokeCircle({ center_x: MAP_CX, center_y: MAP_CY, radius: RING_RADIUS_PX })
+      canvas.strokeCircle({
+        center_x: MAP_CX,
+        center_y: MAP_CY,
+        radius: Math.round(RING_RADIUS_PX / 2)
+      })
+
+      const mapHeading = this.state.headingUp ? this.state.headingDeg : 0
+
+      const northRad = (-mapHeading - 90) * (Math.PI / 180)
+      const nx = Math.round(MAP_CX + Math.cos(northRad) * (RING_RADIUS_PX - 12))
+      const ny = Math.round(MAP_CY + Math.sin(northRad) * (RING_RADIUS_PX - 12))
+      canvas.drawCircle({ center_x: nx, center_y: ny, radius: 10, color: 0xef4444 })
+
+      const fix = this.state.snappedFix || this.state.gpsFix
+      if (!fix || !this.state.dest) {
+        canvas.drawCircle({ center_x: MAP_CX, center_y: MAP_CY, radius: 12, color: 0xf59e0b })
+        return
+      }
+
+      const centerLat = fix.lat
+      const centerLng = fix.lng
+      const metersPerPx = ZOOM_SCALES[this.state.zoomIdx] / RING_RADIUS_PX
+
+      const pts =
+        this.state.routePoints.length >= 2
+          ? this.state.routePoints
+          : [
+              [centerLat, centerLng],
+              [this.state.dest.lat, this.state.dest.lng]
+            ]
+
+      const splitIdx = Math.min(this.state.traveledIdx || 0, pts.length - 1)
+
+      if (splitIdx > 0) {
+        canvas.setPaint({ color: 0x475569, line_width: 5 })
+        let prev = null
+        for (let i = 0; i <= splitIdx; i++) {
+          const sp = projectToScreen(
+            pts[i][0],
+            pts[i][1],
+            centerLat,
+            centerLng,
+            metersPerPx,
+            mapHeading,
+            MAP_CX,
+            MAP_CY
+          )
+          if (prev) {
+            canvas.drawLine({ x1: prev.x, y1: prev.y, x2: sp.x, y2: sp.y, color: 0x475569 })
+          }
+          prev = sp
+        }
+      }
+
+      canvas.setPaint({ color: 0x00e5ff, line_width: 7 })
+      let prevRem = null
+      for (let i = splitIdx; i < pts.length; i++) {
+        const sp = projectToScreen(
+          pts[i][0],
+          pts[i][1],
+          centerLat,
+          centerLng,
+          metersPerPx,
+          mapHeading,
+          MAP_CX,
+          MAP_CY
+        )
+        if (prevRem) {
+          const inBounds =
+            (prevRem.x >= -140 && prevRem.x <= SCREEN_W + 140 && prevRem.y >= -140 && prevRem.y <= SCREEN_H + 140) ||
+            (sp.x >= -140 && sp.x <= SCREEN_W + 140 && sp.y >= -140 && sp.y <= SCREEN_H + 140)
+          if (inBounds) {
+            canvas.drawLine({ x1: prevRem.x, y1: prevRem.y, x2: sp.x, y2: sp.y, color: 0x00e5ff })
+          }
+        }
+        prevRem = sp
+      }
+
+      const destScreen = projectToScreen(
+        this.state.dest.lat,
+        this.state.dest.lng,
+        centerLat,
+        centerLng,
+        metersPerPx,
+        mapHeading,
+        MAP_CX,
+        MAP_CY
+      )
+      if (
+        destScreen.x >= -30 &&
+        destScreen.x <= SCREEN_W + 30 &&
+        destScreen.y >= -30 &&
+        destScreen.y <= SCREEN_H + 30
+      ) {
+        canvas.drawCircle({ center_x: destScreen.x, center_y: destScreen.y, radius: 14, color: 0xef4444 })
+        canvas.drawCircle({ center_x: destScreen.x, center_y: destScreen.y, radius: 6, color: 0xffffff })
+      } else {
+        const dx = destScreen.x - MAP_CX
+        const dy = destScreen.y - MAP_CY
+        const len = Math.sqrt(dx * dx + dy * dy) || 1
+        const ex = Math.round(MAP_CX + (dx / len) * RING_RADIUS_PX)
+        const ey = Math.round(MAP_CY + (dy / len) * RING_RADIUS_PX)
+        canvas.drawCircle({ center_x: ex, center_y: ey, radius: 9, color: 0xef4444 })
+      }
+
+      const arrowDeg = this.state.headingUp ? 0 : this.state.headingDeg
+      const rad = (arrowDeg - 90) * (Math.PI / 180)
+      const tipX = Math.round(MAP_CX + Math.cos(rad) * 20)
+      const tipY = Math.round(MAP_CY + Math.sin(rad) * 20)
+      const lx = Math.round(MAP_CX + Math.cos(rad + 2.45) * 16)
+      const ly = Math.round(MAP_CY + Math.sin(rad + 2.45) * 16)
+      const rx = Math.round(MAP_CX + Math.cos(rad - 2.45) * 16)
+      const ry = Math.round(MAP_CY + Math.sin(rad - 2.45) * 16)
+
+      canvas.drawCircle({ center_x: MAP_CX, center_y: MAP_CY, radius: 22, color: 0x0c4a6e })
+      canvas.drawPoly({
+        data_array: [
+          { x: tipX, y: tipY },
+          { x: lx, y: ly },
+          { x: MAP_CX, y: MAP_CY },
+          { x: rx, y: ry }
+        ],
+        color: 0x22c55e
+      })
+    },
+
+    onDestroy() {
+      try {
+        resetPageBrightTime()
+        resetDropWristScreenOff()
+      } catch (_) {}
+      try {
+        if (this.geo && this.geoCallback) {
+          this.geo.offChange(this.geoCallback)
+          this.geo.stop()
+        }
+      } catch (_) {}
+      try {
+        if (this.compass && this.compassCallback) {
+          this.compass.offChange(this.compassCallback)
+          this.compass.stop()
+        }
+      } catch (_) {}
+      try {
+        if (this.vibrator) this.vibrator.stop()
+      } catch (_) {}
+    }
+  })
+)

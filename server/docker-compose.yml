@@ -1,0 +1,18 @@
+services:
+  tg-nav-server:
+    build: .
+    container_name: tg-nav-server
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - tg_nav_data:/app/data
+    networks:
+      - proxy-net
+
+volumes:
+  tg_nav_data:
+
+networks:
+  proxy-net:
+    external: true

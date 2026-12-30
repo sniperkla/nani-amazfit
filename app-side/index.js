@@ -1,0 +1,315 @@
+import { BaseSideService } from '@zeppos/zml/base-side'
+
+const MAX_DESTINATIONS = 25
+let mapTransferSeq = 0
+
+function cleanSetting(raw) {
+  if (raw == null) return ''
+  let s = String(raw).trim()
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    try {
+      const parsed = JSON.parse(s)
+      if (typeof parsed === 'string') s = parsed.trim()
+    } catch (_) {
+      s = s.slice(1, -1).trim()
+    }
+  }
+  return s
+}
+
+function getRustConfig() {
+  const url = cleanSetting(settings.settingsStorage.getItem('rust_server_url')).replace(/\/+$/, '')
+  const apiKey = cleanSetting(settings.settingsStorage.getItem('rust_api_key'))
+  return { url, apiKey, enabled: Boolean(url) }
+}
+
+function getTravelMode() {
+  const mode = cleanSetting(settings.settingsStorage.getItem('travel_mode'))
+  if (mode === 'foot' || mode === 'moto' || mode === 'driving') return mode
+  return 'moto'
+}
+
+function getStoredDestinations() {
+  try {
+    const raw = settings.settingsStorage.getItem('destinations')
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch (_) {
+    return []
+  }
+}
+
+function saveStoredDestinations(list) {
+  const trimmed = list.slice(0, MAX_DESTINATIONS)
+  settings.settingsStorage.setItem('destinations', JSON.stringify(trimmed))
+  return trimmed
+}
+
+function parseJsonBody(res) {
+  if (!res) return null
+  if (typeof res.body === 'string') {
+    try {
+      return JSON.parse(res.body)
+    } catch (_) {
+      return null
+    }
+  }
+  return res.body || null
+}
+
+async function rustFetch(path, method, bodyObj) {
+  const cfg = getRustConfig()
+  if (!cfg.enabled) throw new Error('RUST_NOT_CONFIGURED')
+
+  const headers = { 'Content-Type': 'application/json' }
+  if (cfg.apiKey) {
+    headers.Authorization = `Bearer ${cfg.apiKey}`
+  }
+
+  const opts = {
+    url: `${cfg.url}${path}`,
+    method: method || 'GET',
+    headers
+  }
+  if (bodyObj !== undefined) {
+    opts.body = JSON.stringify(bodyObj)
+  }
+
+  const resp = await fetch(opts)
+  const data = parseJsonBody(resp)
+  if (!resp || (resp.status && resp.status >= 400)) {
+    const msg = (data && data.error) || `HTTP ${resp ? resp.status : 'ERR'}`
+    throw new Error(msg)
+  }
+  return data
+}
+
+async function handleGetDestinations() {
+  const cfg = getRustConfig()
+  if (cfg.enabled) {
+    try {
+      const data = await rustFetch('/v1/destinations', 'GET')
+      const list = Array.isArray(data && data.destinations) ? data.destinations : []
+      saveStoredDestinations(list)
+      const mode = (data && data.travel_mode) || getTravelMode()
+      settings.settingsStorage.setItem('travel_mode', mode)
+      return {
+        ok: true,
+        backend: 'rust',
+        hasConfig: true,
+        destinations: list,
+        travelMode: mode
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        backend: 'rust',
+        hasConfig: true,
+        message: `Server error: ${err.message}`,
+        destinations: getStoredDestinations(),
+        travelMode: getTravelMode()
+      }
+    }
+  }
+
+  const hasToken = Boolean(cleanSetting(settings.settingsStorage.getItem('tg_bot_token')))
+  return {
+    ok: true,
+    backend: 'standalone',
+    hasConfig: hasToken,
+    destinations: getStoredDestinations(),
+    travelMode: getTravelMode()
+  }
+}
+
+async function handleNavUpdate(params) {
+  const cfg = getRustConfig()
+  if (cfg.enabled) {
+    const data = await rustFetch('/v1/nav/update', 'POST', params)
+    return data
+  }
+
+  // Standalone OSRM fallback when Rust server URL is not configured
+  const { lat, lng, to_lat, to_lng, mode } = params || {}
+  const profile = mode === 'foot' ? 'foot' : 'driving'
+  const url = `https://router.project-osrm.org/route/v1/${profile}/${lng},${lat};${to_lng},${to_lat}?overview=simplified&geometries=geojson&steps=true`
+  try {
+    const resp = await fetch({ url, method: 'GET' })
+    const data = parseJsonBody(resp)
+    if (data && data.code === 'Ok' && data.routes && data.routes.length > 0) {
+      const r = data.routes[0]
+      const raw = (r.geometry && r.geometry.coordinates) || []
+      const pts = raw.map((c) => [Math.round(c[1] * 1e5) / 1e5, Math.round(c[0] * 1e5) / 1e5])
+      const legSteps = (r.legs && r.legs[0] && r.legs[0].steps) || []
+      const next = legSteps.length > 1 ? legSteps[1] : legSteps[0]
+      return {
+        ok: true,
+        session_id: (params && params.session_id) || 'standalone',
+        provider: `osrm:${profile}`,
+        rerouted: true,
+        arrived: false,
+        is_direct: false,
+        snapped_lat: lat,
+        snapped_lng: lng,
+        off_route_m: 0,
+        remaining_distance_m: Math.round(r.distance || 0),
+        remaining_duration_s: Math.round(r.duration || 0),
+        bearing_deg: 0,
+        traveled_idx: 0,
+        next_step: next
+          ? {
+              type: (next.maneuver && next.maneuver.type) || '',
+              mod: (next.maneuver && next.maneuver.modifier) || '',
+              name: (next.name || '').slice(0, 28),
+              distance_m: Math.round(next.distance || 0)
+            }
+          : null,
+        points: pts.slice(0, 110)
+      }
+    }
+  } catch (_) {}
+
+  return {
+    ok: true,
+    session_id: (params && params.session_id) || 'standalone',
+    provider: 'direct',
+    rerouted: true,
+    arrived: false,
+    is_direct: true,
+    snapped_lat: lat,
+    snapped_lng: lng,
+    off_route_m: 0,
+    remaining_distance_m: 0,
+    remaining_duration_s: 0,
+    bearing_deg: 0,
+    traveled_idx: 0,
+    next_step: null,
+    points: [
+      [lat, lng],
+      [to_lat, to_lng]
+    ]
+  }
+}
+
+AppSideService(
+  BaseSideService({
+    onInit() {},
+
+    fetchAndTransferMapTile(params, res) {
+      const cfg = getRustConfig()
+      if (!cfg.enabled) {
+        res(null, { ok: false, error: 'RUST_NOT_CONFIGURED' })
+        return
+      }
+
+      const lat = params && params.lat
+      const lng = params && params.lng
+      const zoom = (params && params.zoom) || 16
+      const style = (params && params.style) || 'dark'
+      const heading = Math.round((params && params.heading) || 0)
+      const sessionId = (params && params.session_id) || ''
+
+      // Alternate between two filenames so Zepp OS IMG widget always reloads fresh pixels
+      mapTransferSeq = (mapTransferSeq + 1) % 2
+      const rawName = `nav_map_${mapTransferSeq}.png`
+      const convName = `nav_map_c_${mapTransferSeq}.png`
+
+      const qs =
+        `lat=${encodeURIComponent(lat)}` +
+        `&lng=${encodeURIComponent(lng)}` +
+        `&zoom=${encodeURIComponent(zoom)}` +
+        `&style=${encodeURIComponent(style)}` +
+        `&heading=${encodeURIComponent(heading)}` +
+        (sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : '') +
+        (cfg.apiKey ? `&key=${encodeURIComponent(cfg.apiKey)}` : '')
+
+      const url = `${cfg.url}/v1/nav/map.png?${qs}`
+
+      try {
+        const dlTask = this.download(url, {
+          filePath: rawName,
+          timeout: 10000
+        })
+
+        dlTask.onSuccess = async () => {
+          try {
+            await this.convert({
+              filePath: `data://download/${rawName}`,
+              targetFilePath: `data://download/${convName}`
+            })
+            this.sendFile(`data://download/${convName}`, {
+              type: 'map',
+              style: String(style),
+              zoom: String(zoom)
+            })
+            res(null, { ok: true, queued: true })
+          } catch (err) {
+            res(null, { ok: false, error: `convert_err: ${err && err.message ? err.message : err}` })
+          }
+        }
+
+        dlTask.onFail = () => {
+          res(null, { ok: false, error: 'download_failed' })
+        }
+      } catch (err) {
+        res(null, { ok: false, error: String(err && err.message ? err.message : err) })
+      }
+    },
+
+    onRequest(req, res) {
+      const method = req && req.method
+
+      if (method === 'GET_DESTINATIONS' || method === 'SYNC_TELEGRAM') {
+        handleGetDestinations()
+          .then((result) => res(null, result))
+          .catch((err) =>
+            res(null, {
+              ok: false,
+              message: String(err && err.message ? err.message : err),
+              destinations: getStoredDestinations(),
+              travelMode: getTravelMode()
+            })
+          )
+        return
+      }
+
+      if (method === 'NAV_UPDATE') {
+        handleNavUpdate(req.params)
+          .then((result) => res(null, result))
+          .catch((err) =>
+            res(null, {
+              ok: false,
+              error: String(err && err.message ? err.message : err)
+            })
+          )
+        return
+      }
+
+      if (method === 'FETCH_MAP_TILE') {
+        this.fetchAndTransferMapTile(req.params, res)
+        return
+      }
+
+      if (method === 'SET_MODE') {
+        const rawMode = (req.params && req.params.mode) || 'moto'
+        const mode = rawMode === 'foot' || rawMode === 'driving' || rawMode === 'moto' ? rawMode : 'moto'
+        settings.settingsStorage.setItem('travel_mode', mode)
+        const cfg = getRustConfig()
+        if (cfg.enabled) {
+          rustFetch('/v1/mode', 'POST', { mode })
+            .then(() => res(null, { ok: true, travelMode: mode }))
+            .catch(() => res(null, { ok: true, travelMode: mode }))
+        } else {
+          res(null, { ok: true, travelMode: mode })
+        }
+        return
+      }
+
+      res(null, { ok: false, error: 'UNKNOWN_METHOD' })
+    },
+
+    onRun() {},
+    onDestroy() {}
+  })
+)

@@ -1,0 +1,16 @@
+{
+  "name": "amazfit-tg-nav",
+  "version": "1.0.0",
+  "description": "Telegram-powered Navigator Map for Amazfit Balance (Zepp OS)",
+  "private": true,
+  "scripts": {
+    "build": "zeus build --target \"Amazfit Balance\"",
+    "preview": "zeus preview"
+  },
+  "dependencies": {
+    "@zeppos/zml": "^0.0.29"
+  },
+  "browserslist": [
+    "defaults"
+  ]
+}

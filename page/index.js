@@ -1,0 +1,379 @@
+import { createWidget, deleteWidget, widget, prop, align, text_style, event } from '@zos/ui'
+import { push } from '@zos/router'
+import { showToast } from '@zos/interaction'
+import { Geolocation } from '@zos/sensor'
+import { LocalStorage } from '@zos/storage'
+import { BasePage } from '@zeppos/zml/base-page'
+import { haversineDistance, formatDistance } from '../utils/geo'
+
+const SCREEN_W = 480
+const MODES = ['moto', 'driving', 'foot']
+const MODE_LABELS = { moto: 'MOTO', driving: 'DRIVE', foot: 'WALK' }
+const storage = new LocalStorage()
+
+Page(
+  BasePage({
+    state: {
+      destinations: [],
+      travelMode: 'moto',
+      syncing: false,
+      gpsFix: null,
+      statusText: 'Syncing with Rust server...',
+      widgets: {
+        gpsBadge: null,
+        syncBtn: null,
+        modeBtn: null,
+        statusLabel: null,
+        listWidgets: []
+      }
+    },
+
+    onInit() {
+      this.loadCachedDestinations()
+      this.initGps()
+    },
+
+    build() {
+      createWidget(widget.TEXT, {
+        x: 90,
+        y: 28,
+        w: 300,
+        h: 42,
+        color: 0xffffff,
+        text_size: 32,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: 'TG NAV'
+      })
+
+      this.state.widgets.gpsBadge = createWidget(widget.TEXT, {
+        x: 90,
+        y: 68,
+        w: 300,
+        h: 26,
+        color: 0xf59e0b,
+        text_size: 18,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: 'GPS: Searching...'
+      })
+
+      this.state.widgets.syncBtn = createWidget(widget.BUTTON, {
+        x: 56,
+        y: 104,
+        w: 224,
+        h: 58,
+        radius: 29,
+        normal_color: 0x0284c7,
+        press_color: 0x0369a1,
+        color: 0xffffff,
+        text_size: 22,
+        text: 'Refresh List',
+        click_func: () => this.syncNow(true)
+      })
+
+      this.state.widgets.modeBtn = createWidget(widget.BUTTON, {
+        x: 292,
+        y: 104,
+        w: 132,
+        h: 58,
+        radius: 29,
+        normal_color: 0x1e293b,
+        press_color: 0x334155,
+        color: 0x38bdf8,
+        text_size: 22,
+        text: MODE_LABELS[this.state.travelMode] || 'MOTO',
+        click_func: () => this.cycleTravelMode()
+      })
+
+      this.state.widgets.statusLabel = createWidget(widget.TEXT, {
+        x: 48,
+        y: 170,
+        w: 384,
+        h: 28,
+        color: 0x94a3b8,
+        text_size: 18,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text_style: text_style.ELLIPSIS,
+        text: this.state.statusText
+      })
+
+      this.renderList()
+      this.syncNow(false)
+    },
+
+    loadCachedDestinations() {
+      try {
+        const cached = storage.getItem('tg_nav_destinations')
+        if (Array.isArray(cached)) this.state.destinations = cached
+        const mode = storage.getItem('tg_nav_mode')
+        if (MODES.includes(mode)) this.state.travelMode = mode
+      } catch (_) {}
+    },
+
+    saveCachedDestinations() {
+      try {
+        storage.setItem('tg_nav_destinations', this.state.destinations)
+        storage.setItem('tg_nav_mode', this.state.travelMode)
+      } catch (_) {}
+    },
+
+    initGps() {
+      try {
+        this.geo = new Geolocation()
+        this.geoCallback = () => {
+          if (this.geo.getStatus() === 'A') {
+            const lat = this.geo.getLatitude()
+            const lng = this.geo.getLongitude()
+            if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng)) {
+              const firstFix = !this.state.gpsFix
+              this.state.gpsFix = { lat, lng }
+              const app = getApp()
+              if (app && app.globalData) app.globalData.lastFix = this.state.gpsFix
+              if (this.state.widgets.gpsBadge) {
+                this.state.widgets.gpsBadge.setProperty(prop.MORE, {
+                  text: 'GPS: Locked',
+                  color: 0x22c55e
+                })
+              }
+              if (firstFix) this.renderList()
+            }
+          }
+        }
+        this.geo.start()
+        this.geo.onChange(this.geoCallback)
+      } catch (_) {}
+    },
+
+    setStatus(msg) {
+      this.state.statusText = msg
+      if (this.state.widgets.statusLabel) {
+        this.state.widgets.statusLabel.setProperty(prop.TEXT, msg)
+      }
+    },
+
+    syncNow(showFeedback) {
+      if (this.state.syncing) return
+      this.state.syncing = true
+      if (this.state.widgets.syncBtn) {
+        this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Syncing...')
+      }
+
+      this.request({ method: 'SYNC_TELEGRAM' }, { timeout: 10000 })
+        .then((res) => {
+          this.state.syncing = false
+          if (this.state.widgets.syncBtn) {
+            this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Refresh List')
+          }
+
+          if (!res || !res.ok) {
+            const msg = (res && res.message) || 'Check Rust Server URL in Settings'
+            this.setStatus(msg)
+            if (showFeedback) showToast({ content: msg })
+            return
+          }
+
+          this.state.destinations = Array.isArray(res.destinations) ? res.destinations : []
+          if (res.travelMode && MODES.includes(res.travelMode)) {
+            this.state.travelMode = res.travelMode
+            this.updateModeButton()
+          }
+          this.saveCachedDestinations()
+
+          const tag = res.backend === 'rust' ? 'Rust OK' : 'Local'
+          const msg = `${tag} · ${this.state.destinations.length} places`
+          this.setStatus(msg)
+          if (showFeedback) showToast({ content: msg })
+          this.renderList()
+        })
+        .catch(() => {
+          this.state.syncing = false
+          if (this.state.widgets.syncBtn) {
+            this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Refresh List')
+          }
+          this.setStatus(`Offline cache (${this.state.destinations.length})`)
+          if (showFeedback) showToast({ content: 'Open Zepp app on phone' })
+        })
+    },
+
+    cycleTravelMode() {
+      const idx = MODES.indexOf(this.state.travelMode)
+      this.state.travelMode = MODES[(idx + 1) % MODES.length]
+      this.updateModeButton()
+      this.saveCachedDestinations()
+      const app = getApp()
+      if (app && app.globalData) app.globalData.travelMode = this.state.travelMode
+      this.request({
+        method: 'SET_MODE',
+        params: { mode: this.state.travelMode }
+      }).catch(() => {})
+    },
+
+    updateModeButton() {
+      if (this.state.widgets.modeBtn) {
+        this.state.widgets.modeBtn.setProperty(
+          prop.TEXT,
+          MODE_LABELS[this.state.travelMode] || 'MOTO'
+        )
+      }
+    },
+
+    openDestination(dest) {
+      const app = getApp()
+      if (app && app.globalData) {
+        app.globalData.selectedDestination = dest
+        app.globalData.travelMode = this.state.travelMode
+        if (this.state.gpsFix) app.globalData.lastFix = this.state.gpsFix
+      }
+      push({ url: 'page/map' })
+    },
+
+    clearListWidgets() {
+      const list = this.state.widgets.listWidgets
+      for (let i = 0; i < list.length; i++) {
+        try {
+          deleteWidget(list[i])
+        } catch (_) {}
+      }
+      this.state.widgets.listWidgets = []
+    },
+
+    renderList() {
+      this.clearListWidgets()
+      const list = this.state.destinations
+      const added = []
+
+      if (!list || list.length === 0) {
+        added.push(
+          createWidget(widget.FILL_RECT, {
+            x: 48,
+            y: 212,
+            w: 384,
+            h: 150,
+            radius: 20,
+            color: 0x111827
+          })
+        )
+        added.push(
+          createWidget(widget.TEXT, {
+            x: 68,
+            y: 230,
+            w: 344,
+            h: 114,
+            color: 0x94a3b8,
+            text_size: 20,
+            align_h: align.CENTER_H,
+            align_v: align.CENTER_V,
+            text_style: text_style.WRAP,
+            text: 'Send a pin, Google Maps link, or "lat, lng" to your Telegram bot, then tap Refresh.'
+          })
+        )
+        this.state.widgets.listWidgets = added
+        return
+      }
+
+      const startY = 208
+      const cardH = 94
+      const gap = 12
+
+      for (let i = 0; i < list.length; i++) {
+        const dest = list[i]
+        const y = startY + i * (cardH + gap)
+
+        let subText = `${dest.lat.toFixed(4)}, ${dest.lng.toFixed(4)}`
+        if (this.state.gpsFix) {
+          const dist = haversineDistance(
+            this.state.gpsFix.lat,
+            this.state.gpsFix.lng,
+            dest.lat,
+            dest.lng
+          )
+          subText = `${formatDistance(dist)} · ${dest.source || 'TG'}`
+        }
+
+        const displayName = dest.favorite ? `★ ${dest.name}` : dest.name
+
+        const bg = createWidget(widget.FILL_RECT, {
+          x: 44,
+          y,
+          w: SCREEN_W - 88,
+          h: cardH,
+          radius: 22,
+          color: 0x1e293b
+        })
+
+        const title = createWidget(widget.TEXT, {
+          x: 66,
+          y: y + 14,
+          w: SCREEN_W - 156,
+          h: 36,
+          color: dest.favorite ? 0xfbbf24 : 0xffffff,
+          text_size: 26,
+          align_h: align.LEFT,
+          align_v: align.CENTER_V,
+          text_style: text_style.ELLIPSIS,
+          text: displayName || 'Destination'
+        })
+
+        const subtitle = createWidget(widget.TEXT, {
+          x: 66,
+          y: y + 54,
+          w: SCREEN_W - 156,
+          h: 28,
+          color: 0x38bdf8,
+          text_size: 20,
+          align_h: align.LEFT,
+          align_v: align.CENTER_V,
+          text_style: text_style.ELLIPSIS,
+          text: subText
+        })
+
+        const arrow = createWidget(widget.TEXT, {
+          x: SCREEN_W - 88,
+          y: y + 26,
+          w: 32,
+          h: 42,
+          color: 0x64748b,
+          text_size: 30,
+          align_h: align.CENTER_H,
+          align_v: align.CENTER_V,
+          text: '>'
+        })
+
+        const hit = createWidget(widget.IMG, {
+          x: 44,
+          y,
+          w: SCREEN_W - 88,
+          h: cardH,
+          src: ''
+        })
+        hit.addEventListener(event.CLICK_UP, () => this.openDestination(dest))
+
+        added.push(bg, title, subtitle, arrow, hit)
+      }
+
+      const bottomY = startY + list.length * (cardH + gap) + 12
+      added.push(
+        createWidget(widget.FILL_RECT, {
+          x: 0,
+          y: bottomY,
+          w: SCREEN_W,
+          h: 72,
+          color: 0x000000
+        })
+      )
+
+      this.state.widgets.listWidgets = added
+    },
+
+    onDestroy() {
+      try {
+        if (this.geo && this.geoCallback) {
+          this.geo.offChange(this.geoCallback)
+          this.geo.stop()
+        }
+      } catch (_) {}
+    }
+  })
+)
