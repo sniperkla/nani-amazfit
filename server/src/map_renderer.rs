@@ -9,7 +9,7 @@ use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke};
 use tokio::task::JoinSet;
 
 const DEFAULT_MAP_SIZE: u32 = 480;
-const MAX_MAP_SIZE: u32 = 640;
+const MAX_MAP_SIZE: u32 = 480;
 const TILE_SIZE: i32 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -363,11 +363,17 @@ impl MapRenderer {
             }
         }
 
-        // 4. Standard 32-bit RGBA PNG (fast compression) for 100% compatibility with Zepp image.convert()
-        let rgba_bytes = pixmap.take();
-        let mut png_out = Vec::with_capacity(96 * 1024);
+        // 4. Align to RGB565 precision (matches watch AMOLED) + compact RGBA8 PNG for fast Zepp image.convert() & BLE transfer
+        let mut rgba_bytes = pixmap.take();
+        for px in rgba_bytes.chunks_exact_mut(4) {
+            px[0] &= 0xF8;
+            px[1] &= 0xFC;
+            px[2] &= 0xF8;
+            px[3] = 255;
+        }
+        let mut png_out = Vec::with_capacity(64 * 1024);
         let encoder =
-            PngEncoder::new_with_quality(&mut png_out, CompressionType::Fast, FilterType::Sub);
+            PngEncoder::new_with_quality(&mut png_out, CompressionType::Default, FilterType::Paeth);
         encoder
             .write_image(&rgba_bytes, map_size, map_size, ColorType::Rgba8.into())
             .map_err(|e| e.to_string())?;

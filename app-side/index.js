@@ -234,7 +234,7 @@ AppSideService(
       const userLng = params && typeof params.user_lng === 'number' ? params.user_lng : null
       const sessionId = (params && params.session_id) || ''
 
-      mapTransferSeq = (mapTransferSeq + 1) % 2
+      mapTransferSeq = (mapTransferSeq + 1) % 6
       const rawName = `nav_map_${mapTransferSeq}.png`
       const convName = `nav_map_c_${mapTransferSeq}.png`
 
@@ -276,12 +276,25 @@ AppSideService(
                 ? dlData.filePath
                 : expectedDlPath
 
-            await this.convert({
-              filePath: downloadedPath,
-              targetFilePath: targetPath
-            })
+            let sendPath = targetPath
+            try {
+              const convRes = await this.convert({
+                filePath: downloadedPath
+              })
+              if (convRes && convRes.targetFilePath) {
+                sendPath = convRes.targetFilePath
+              } else {
+                sendPath = `${downloadedPath}_converted`
+              }
+            } catch (_) {
+              await this.convert({
+                filePath: downloadedPath,
+                targetFilePath: targetPath
+              })
+              sendPath = targetPath
+            }
 
-            const txTask = this.sendFile(targetPath, {
+            const txTask = this.sendFile(sendPath, {
               type: 'map',
               style: String(style),
               zoom: String(zoom)
