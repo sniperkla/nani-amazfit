@@ -225,6 +225,105 @@ struct NominatimResult {
     display_name: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct NominatimReverseResult {
+    name: Option<String>,
+    display_name: Option<String>,
+    address: Option<NominatimAddress>,
+}
+
+#[derive(Deserialize)]
+struct NominatimAddress {
+    amenity: Option<String>,
+    shop: Option<String>,
+    tourism: Option<String>,
+    building: Option<String>,
+    road: Option<String>,
+    suburb: Option<String>,
+    neighbourhood: Option<String>,
+    village: Option<String>,
+    town: Option<String>,
+    city_district: Option<String>,
+    city: Option<String>,
+}
+
+/// Reverse-geocodes (lat, lng) to a concise human-readable place/road name via Nominatim.
+pub async fn reverse_geocode_name(client: &Client, lat: f64, lng: f64) -> Option<String> {
+    let lat_s = format!("{:.6}", lat);
+    let lon_s = format!("{:.6}", lng);
+    let resp = client
+        .get("https://nominatim.openstreetmap.org/reverse")
+        .query(&[
+            ("format", "jsonv2"),
+            ("lat", lat_s.as_str()),
+            ("lon", lon_s.as_str()),
+            ("zoom", "18"),
+            ("addressdetails", "1"),
+        ])
+        .timeout(std::time::Duration::from_secs(3))
+        .header("User-Agent", "AmazfitTGNavRust/1.0 (personal-watch-nav)")
+        .header("Accept-Language", "en,th;q=0.8")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed: NominatimReverseResult = resp.json().await.ok()?;
+
+    let primary = parsed
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(addr) = parsed.address.as_ref() {
+        let poi = primary
+            .or_else(|| addr.amenity.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| addr.shop.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| addr.tourism.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| addr.building.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| addr.road.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+
+        let area = addr
+            .suburb
+            .as_deref()
+            .or(addr.neighbourhood.as_deref())
+            .or(addr.village.as_deref())
+            .or(addr.town.as_deref())
+            .or(addr.city_district.as_deref())
+            .or(addr.city.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match (poi, area) {
+            (Some(p), Some(a)) if !p.eq_ignore_ascii_case(a) => {
+                let combined = format!("{}, {}", p, a);
+                return Some(combined.chars().take(48).collect());
+            }
+            (Some(p), _) => return Some(p.chars().take(48).collect()),
+            (None, Some(a)) => return Some(a.chars().take(48).collect()),
+            (None, None) => {}
+        }
+    } else if let Some(p) = primary {
+        return Some(p.chars().take(48).collect());
+    }
+
+    parsed.display_name.as_deref().and_then(|dn| {
+        let parts: Vec<&str> = dn
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(2)
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", ").chars().take(48).collect())
+        }
+    })
+}
+
 async fn geocode_nominatim(client: &Client, query: &str) -> Option<ParsedLocation> {
     let resp = client
         .get("https://nominatim.openstreetmap.org/search")
@@ -278,12 +377,21 @@ pub async fn parse_user_text(client: &Client, text: &str) -> Option<ParsedLocati
             let label = trimmed.replace(link, "").trim().to_string();
             if !label.is_empty() {
                 loc.name = label;
+            } else if loc.name == "Map Pin" || plain_coord_regex().is_match(&loc.name) {
+                if let Some(resolved) = reverse_geocode_name(client, loc.lat, loc.lng).await {
+                    loc.name = resolved;
+                }
             }
             return Some(loc);
         }
     }
 
-    if let Some(loc) = extract_coords_from_text(trimmed) {
+    if let Some(mut loc) = extract_coords_from_text(trimmed) {
+        if plain_coord_regex().is_match(&loc.name) {
+            if let Some(resolved) = reverse_geocode_name(client, loc.lat, loc.lng).await {
+                loc.name = resolved;
+            }
+        }
         return Some(loc);
     }
 

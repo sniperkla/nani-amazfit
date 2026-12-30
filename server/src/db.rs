@@ -146,6 +146,19 @@ impl Database {
         Ok(changed > 0)
     }
 
+    pub fn rename_destination(&self, id: &str, new_name: &str) -> Result<bool, rusqlite::Error> {
+        let clean: String = new_name.trim().chars().take(48).collect();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE destinations SET name = ?1 WHERE id = ?2",
+            params![clean, id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn toggle_favorite(&self, id: &str) -> Result<Option<bool>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let current: Option<i32> = conn

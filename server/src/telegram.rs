@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::db::Database;
 use crate::geo::is_valid_coord;
-use crate::parser::parse_user_text;
+use crate::parser::{parse_user_text, reverse_geocode_name};
 use reqwest::Client;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -197,8 +197,8 @@ async fn send_destination_summary(
         .unwrap_or(1);
 
     let summary = format!(
-        "✅ Destination Set — TG Nav\n\n📍 Place: {}\n🧭 Coords: {:.5}, {:.5}\n{} Mode: {}\n🏷 Source: {}\n📋 Saved: #{} of {} places\n\nQuick: /fav {} · /del {} · /mode moto|car|walk\nReady on your Amazfit Balance (tap Refresh List).",
-        name, lat, lng, mode_icon, mode_label, source, slot, total, slot, slot
+        "✅ Destination Set — TG Nav\n\n📍 Place: {}\n🧭 Coords: {:.5}, {:.5}\n{} Mode: {}\n🏷 Source: {}\n📋 Saved: #{} of {} places\n\nQuick: /name {} <label> · /fav {} · /del {} · /mode moto|car|walk\nReady on your Amazfit Balance (tap Refresh List).",
+        name, lat, lng, mode_icon, mode_label, source, slot, total, slot, slot, slot
     );
 
     send_reply(client, token, chat_id, &summary).await;
@@ -229,8 +229,12 @@ async fn handle_message(
                 .and_then(|v| v.title)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let name = venue_title
-                .unwrap_or_else(|| format!("Pin ({:.4}, {:.4})", loc.latitude, loc.longitude));
+            let name = match venue_title {
+                Some(t) => t,
+                None => reverse_geocode_name(client, loc.latitude, loc.longitude)
+                    .await
+                    .unwrap_or_else(|| format!("Pin ({:.4}, {:.4})", loc.latitude, loc.longitude)),
+            };
             match db.add_destination(&name, loc.latitude, loc.longitude, "PIN") {
                 Ok(dest) => {
                     send_destination_summary(
@@ -264,7 +268,7 @@ async fn handle_message(
     // 2. Commands
     if trimmed.starts_with("/start") || trimmed.starts_with("/help") {
         let reply = format!(
-            "TG Nav Rust Engine (Chat ID: {})\n\nSend any of:\n• Location pin (paperclip -> Location)\n• Lat, Lng (e.g. 7.9519, 98.3381 Home)\n• Google Maps / Apple Maps link\n• Place name (e.g. Central Phuket)\n\nCommands:\n/list - saved places\n/fav <#> - pin/unpin favorite\n/del <#> - delete place\n/clear - clear non-favorites\n/mode <moto|car|walk> - default mode",
+            "TG Nav Rust Engine (Chat ID: {})\n\nSend any of:\n• Location pin (paperclip -> Location)\n• Lat, Lng (e.g. 7.9519, 98.3381 Home)\n• Google Maps / Apple Maps link\n• Place name (e.g. Central Phuket)\n\nCommands:\n/list - saved places\n/name <#> <new name> - rename place (or /name <label> for #1)\n/fav <#> - pin/unpin favorite\n/del <#> - delete place\n/clear - clear non-favorites\n/mode <moto|car|walk> - default mode",
             chat_id
         );
         send_reply(client, token, chat_id, &reply).await;
@@ -286,6 +290,45 @@ async fn handle_message(
                 .collect();
             send_reply(client, token, chat_id, &lines.join("\n")).await;
         }
+        return;
+    }
+
+    if let Some(arg) = trimmed
+        .strip_prefix("/rename")
+        .or_else(|| trimmed.strip_prefix("/name"))
+    {
+        let rest = arg.trim();
+        let list = db.list_destinations(30).unwrap_or_default();
+        if !rest.is_empty() && !list.is_empty() {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or("");
+            let second = parts.next().map(str::trim).unwrap_or("");
+            let (idx, new_name) = if let (Ok(n), false) = (first.parse::<usize>(), second.is_empty()) {
+                (n, second)
+            } else {
+                (1usize, rest)
+            };
+            if idx >= 1 && idx <= list.len() {
+                let d = &list[idx - 1];
+                if db.rename_destination(&d.id, new_name).unwrap_or(false) {
+                    send_reply(
+                        client,
+                        token,
+                        chat_id,
+                        &format!("✏️ Renamed #{} to: {}", idx, new_name.trim()),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        send_reply(
+            client,
+            token,
+            chat_id,
+            "Usage: /name <#> <new name> (or /name <new name> to rename #1)",
+        )
+        .await;
         return;
     }
 
