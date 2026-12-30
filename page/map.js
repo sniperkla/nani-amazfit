@@ -1285,7 +1285,12 @@ Page(
       )
         .then((res) => {
           this.state.syncInFlight = false
-          if (!res || !res.ok) return
+          if (!res || !res.ok) {
+            if (!this.state.hasRealMapImg && this.currentStyle() !== 'vec') {
+              this.requestMapTile(true)
+            }
+            return
+          }
 
           const hadSession = Boolean(this.state.sessionId)
           if (res.session_id) this.state.sessionId = res.session_id
@@ -1360,9 +1365,10 @@ Page(
           ) {
             this.state.lastVoiceCueKey = res.voice_cue.key
             const vc = res.voice_cue
-            if (vc.clip && !vc.prefer_stream) {
+            if (vc.clip && (!vc.prefer_stream || !this.state.hasRealMapImg)) {
+              // On initial load, use 0ms bundled clip so BLE stays 100% free for the first map
               this.playBundledVoice(vc.clip)
-            } else if (vc.text) {
+            } else if (vc.text && this.state.hasRealMapImg) {
               this.requestVoiceSpeak(vc.text, vc.lang, false, vc.clip || '')
             }
           }
@@ -1381,6 +1387,9 @@ Page(
         })
         .catch(() => {
           this.state.syncInFlight = false
+          if (!this.state.hasRealMapImg && this.currentStyle() !== 'vec') {
+            this.requestMapTile(true)
+          }
         })
     },
 

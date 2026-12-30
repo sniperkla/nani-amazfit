@@ -399,7 +399,7 @@ impl MapRenderer {
         }
         let mut png_out = Vec::with_capacity(48 * 1024);
         let encoder =
-            PngEncoder::new_with_quality(&mut png_out, CompressionType::Best, FilterType::Paeth);
+            PngEncoder::new_with_quality(&mut png_out, CompressionType::Fast, FilterType::Sub);
         encoder
             .write_image(&rgba_bytes, map_size, map_size, ColorType::Rgba8.into())
             .map_err(|e| e.to_string())?;
