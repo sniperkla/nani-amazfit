@@ -229,6 +229,9 @@ AppSideService(
       const zoom = (params && params.zoom) || 16
       const style = (params && params.style) || 'dark'
       const heading = Math.round((params && params.heading) || 0)
+      const size = (params && params.size) || 640
+      const userLat = params && typeof params.user_lat === 'number' ? params.user_lat : null
+      const userLng = params && typeof params.user_lng === 'number' ? params.user_lng : null
       const sessionId = (params && params.session_id) || ''
 
       mapTransferSeq = (mapTransferSeq + 1) % 2
@@ -241,6 +244,10 @@ AppSideService(
         `&zoom=${encodeURIComponent(zoom)}` +
         `&style=${encodeURIComponent(style)}` +
         `&heading=${encodeURIComponent(heading)}` +
+        `&size=${encodeURIComponent(size)}` +
+        (userLat !== null && userLng !== null
+          ? `&user_lat=${encodeURIComponent(userLat)}&user_lng=${encodeURIComponent(userLng)}`
+          : '') +
         (sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : '') +
         (cfg.apiKey ? `&key=${encodeURIComponent(cfg.apiKey)}` : '')
 

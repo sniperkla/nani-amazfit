@@ -8,8 +8,8 @@ use std::sync::Mutex;
 use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke};
 use tokio::task::JoinSet;
 
-const MAP_SIZE: u32 = 480;
-const ROT_BUF_SIZE: u32 = 680; // >= 480 * sqrt(2) so rotated corners never clip
+const DEFAULT_MAP_SIZE: u32 = 480;
+const MAX_MAP_SIZE: u32 = 640;
 const TILE_SIZE: i32 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,8 +95,9 @@ impl MapRenderer {
         }
     }
 
-    /// Renders a 480x480 real map PNG (Dark / Street / Satellite) with optional Heading-Up rotation,
-    /// parallel tile fetching, crisp un-rotated vector route overlay, and fast RGB PNG encoding.
+    /// Renders a real map PNG (480..=640px, Dark / Street / Satellite) with optional Heading-Up
+    /// rotation, parallel tile fetching, crisp vector route overlay, optional user GPS pin, and fast RGBA PNG encoding.
+    #[allow(clippy::too_many_arguments)]
     pub async fn render_map_png(
         &self,
         client: &Client,
@@ -105,14 +106,18 @@ impl MapRenderer {
         zoom: u8,
         style: MapStyle,
         heading_deg: f64,
+        out_size_req: u32,
         route_points: &[[f64; 2]],
         traveled_idx: usize,
         dest: Option<[f64; 2]>,
+        user_pos: Option<[f64; 2]>,
     ) -> Result<Vec<u8>, String> {
-        let z = zoom.clamp(11, 18);
+        let z = zoom.clamp(3, 18);
+        let map_size = out_size_req.clamp(DEFAULT_MAP_SIZE, MAX_MAP_SIZE);
         let norm_hdg = heading_deg.rem_euclid(360.0);
         let rotate = norm_hdg > 1.0 && norm_hdg < 359.0;
-        let buf_size = if rotate { ROT_BUF_SIZE } else { MAP_SIZE };
+        let rot_buf_size = ((map_size as f64) * std::f64::consts::SQRT_2).ceil() as u32 + 4;
+        let buf_size = if rotate { rot_buf_size } else { map_size };
         let half = (buf_size / 2) as f64;
 
         let (cx_tile, cy_tile) = lat_lng_to_tile_xy(center_lat, center_lng, z);
@@ -190,16 +195,16 @@ impl MapRenderer {
 
         // 2. If Heading-Up is active, rotate base tiles by -heading so direction of travel points UP
         let final_base: RgbaImage = if rotate {
-            rotate_crop_center(&base, MAP_SIZE, norm_hdg)
+            rotate_crop_center(&base, map_size, norm_hdg)
         } else {
             base
         };
 
-        // 3. Render razor-sharp route overlay & destination pin directly on the final 480x480 pixmap
-        let mut pixmap = Pixmap::new(MAP_SIZE, MAP_SIZE).ok_or("Pixmap alloc failed")?;
+        // 3. Render razor-sharp route overlay & pins directly on the final pixmap
+        let mut pixmap = Pixmap::new(map_size, map_size).ok_or("Pixmap alloc failed")?;
         pixmap.data_mut().copy_from_slice(final_base.as_raw());
 
-        let out_half = (MAP_SIZE / 2) as f64;
+        let out_half = (map_size / 2) as f64;
         let rad = if rotate {
             norm_hdg.to_radians()
         } else {
@@ -290,12 +295,46 @@ impl MapRenderer {
             }
         }
 
+        if let Some([ulat, ulng]) = user_pos {
+            let (ux, uy) = project(ulat, ulng);
+            if ux >= -20.0
+                && ux <= (map_size as f32 + 20.0)
+                && uy >= -20.0
+                && uy <= (map_size as f32 + 20.0)
+            {
+                if let Some(ring) = PathBuilder::from_circle(ux, uy, 12.0) {
+                    let mut p = Paint::default();
+                    p.set_color(Color::from_rgba8(255, 255, 255, 255));
+                    p.anti_alias = true;
+                    pixmap.fill_path(
+                        &ring,
+                        &p,
+                        tiny_skia::FillRule::Winding,
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                }
+                if let Some(dot) = PathBuilder::from_circle(ux, uy, 8.0) {
+                    let mut p = Paint::default();
+                    p.set_color(Color::from_rgba8(34, 197, 94, 255));
+                    p.anti_alias = true;
+                    pixmap.fill_path(
+                        &dot,
+                        &p,
+                        tiny_skia::FillRule::Winding,
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        }
+
         if let Some([dlat, dlng]) = dest {
             let (dx, dy) = project(dlat, dlng);
             if dx >= -20.0
-                && dx <= (MAP_SIZE as f32 + 20.0)
+                && dx <= (map_size as f32 + 20.0)
                 && dy >= -20.0
-                && dy <= (MAP_SIZE as f32 + 20.0)
+                && dy <= (map_size as f32 + 20.0)
             {
                 if let Some(outer) = PathBuilder::from_circle(dx, dy, 13.0) {
                     let mut p = Paint::default();
@@ -326,11 +365,11 @@ impl MapRenderer {
 
         // 4. Standard 32-bit RGBA PNG (fast compression) for 100% compatibility with Zepp image.convert()
         let rgba_bytes = pixmap.take();
-        let mut png_out = Vec::with_capacity(64 * 1024);
+        let mut png_out = Vec::with_capacity(96 * 1024);
         let encoder =
             PngEncoder::new_with_quality(&mut png_out, CompressionType::Fast, FilterType::Sub);
         encoder
-            .write_image(&rgba_bytes, MAP_SIZE, MAP_SIZE, ColorType::Rgba8.into())
+            .write_image(&rgba_bytes, map_size, map_size, ColorType::Rgba8.into())
             .map_err(|e| e.to_string())?;
         Ok(png_out)
     }

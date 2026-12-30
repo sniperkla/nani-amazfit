@@ -483,6 +483,9 @@ struct MapQuery {
     zoom: Option<u8>,
     style: Option<String>,
     heading: Option<f64>,
+    size: Option<u32>,
+    user_lat: Option<f64>,
+    user_lng: Option<f64>,
     key: Option<String>,
 }
 
@@ -511,6 +514,11 @@ async fn render_nav_map(
         (Vec::new(), 0, None)
     };
 
+    let user_pos = match (q.user_lat, q.user_lng) {
+        (Some(ul), Some(ug)) if is_valid_coord(ul, ug) => Some([ul, ug]),
+        _ => None,
+    };
+
     let map_style = crate::map_renderer::MapStyle::from_str(q.style.as_deref().unwrap_or("dark"));
 
     let png = state
@@ -522,9 +530,11 @@ async fn render_nav_map(
             q.zoom.unwrap_or(16),
             map_style,
             q.heading.unwrap_or(0.0),
+            q.size.unwrap_or(480),
             &points,
             traveled_idx,
             dest,
+            user_pos,
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

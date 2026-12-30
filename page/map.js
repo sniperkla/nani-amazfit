@@ -1,6 +1,13 @@
 import { createWidget, widget, prop, align, text_style, event } from '@zos/ui'
 import { back } from '@zos/router'
-import { showToast, onDigitalCrown, offDigitalCrown } from '@zos/interaction'
+import {
+  showToast,
+  onDigitalCrown,
+  offDigitalCrown,
+  onGesture,
+  offGesture,
+  GESTURE_RIGHT
+} from '@zos/interaction'
 import { Geolocation, Compass, Vibrator } from '@zos/sensor'
 import { create as createMedia, id as mediaId } from '@zos/media'
 import { LocalStorage } from '@zos/storage'
@@ -23,6 +30,8 @@ import {
 
 const SCREEN_W = 480
 const SCREEN_H = 480
+const MAP_IMG_SIZE = 640
+const MAP_BASE_OFFSET = -80 // (480 - 640) / 2 -> 80px off-screen pan buffer on every side
 const MAP_CX = 240
 const MAP_CY = 240
 const ZOOM_SCALES = [150, 350, 800, 2000, 5000, 15000]
@@ -61,6 +70,7 @@ Page(
       compassReady: false,
       headingUp: true,
       zoomIdx: 1,
+      customZoom: null, // used in Whole-Route Overview or free-pan zoom
       mapStyleIdx: 0,
       hasRealMapImg: false,
       mapFetchInFlight: false,
@@ -71,6 +81,19 @@ Page(
       tileCenterFix: null,
       tileZoom: 16,
       tileHeading: 0,
+      // Free-pan / Whole-route explore state
+      freePan: false,
+      overviewMode: false,
+      panCenter: null,
+      mapImgX: MAP_BASE_OFFSET,
+      mapImgY: MAP_BASE_OFFSET,
+      isDragging: false,
+      dragMoved: false,
+      dragStartX: 0,
+      dragStartY: 0,
+      dragBaseImgX: MAP_BASE_OFFSET,
+      dragBaseImgY: MAP_BASE_OFFSET,
+      suppressSwipeBack: false,
       nextStepDistM: 9999,
       routePoints: [],
       traveledIdx: 0,
@@ -213,17 +236,17 @@ Page(
         h: SCREEN_H
       })
 
-      // 2. Real Map Image Layer (true Heading-Up or North-Up, panned live at 1Hz)
+      // 2. Real Map Image Layer (640x640 centered at -80,-80 for smooth drag & 1Hz panning)
       this.state.widgets.mapImg = createWidget(widget.IMG, {
-        x: 0,
-        y: 0,
-        w: SCREEN_W,
-        h: SCREEN_H,
+        x: MAP_BASE_OFFSET,
+        y: MAP_BASE_OFFSET,
+        w: MAP_IMG_SIZE,
+        h: MAP_IMG_SIZE,
         src: ''
       })
       this.state.widgets.mapImg.setProperty(prop.VISIBLE, false)
 
-      // 3. Live 4Hz Compass Arrow Overlay
+      // 3. Live 4Hz Compass Arrow Overlay (shown when centered on live GPS)
       this.state.widgets.arrowCanvas = createWidget(widget.CANVAS, {
         x: MAP_CX - 28,
         y: MAP_CY - 28,
@@ -231,6 +254,58 @@ Page(
         h: 56
       })
       this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, false)
+
+      // 3b. Full-screen transparent map drag layer (sits below all HUD buttons)
+      const touchLayer = createWidget(widget.IMG, {
+        x: 0,
+        y: 0,
+        w: SCREEN_W,
+        h: SCREEN_H,
+        src: ''
+      })
+      touchLayer.addEventListener(event.CLICK_DOWN, (info) => {
+        if (!info || typeof info.x !== 'number') return
+        this.state.isDragging = true
+        this.state.dragMoved = false
+        this.state.dragStartX = info.x
+        this.state.dragStartY = info.y
+        this.state.dragBaseImgX = this.state.mapImgX
+        this.state.dragBaseImgY = this.state.mapImgY
+        // Keep left-bezel swipe-right-to-exit working; block it when dragging inside the map
+        this.state.suppressSwipeBack = info.x >= 44
+      })
+      touchLayer.addEventListener(event.MOVE, (info) => {
+        if (!this.state.isDragging || !info || typeof info.x !== 'number') return
+        const dx = info.x - this.state.dragStartX
+        const dy = info.y - this.state.dragStartY
+        if (!this.state.dragMoved && Math.abs(dx) < 8 && Math.abs(dy) < 8) return
+        this.state.dragMoved = true
+
+        if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg && this.state.widgets.mapImg) {
+          const nx = Math.max(-320, Math.min(160, Math.round(this.state.dragBaseImgX + dx)))
+          const ny = Math.max(-320, Math.min(160, Math.round(this.state.dragBaseImgY + dy)))
+          this.state.mapImgX = nx
+          this.state.mapImgY = ny
+          this.state.widgets.mapImg.setProperty(prop.MORE, { x: nx, y: ny })
+          if (this.state.widgets.arrowCanvas) {
+            this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, false)
+          }
+        }
+      })
+      touchLayer.addEventListener(event.CLICK_UP, (info) => {
+        if (!this.state.isDragging) return
+        const moved = this.state.dragMoved
+        const endX = info && typeof info.x === 'number' ? info.x : this.state.dragStartX
+        const endY = info && typeof info.y === 'number' ? info.y : this.state.dragStartY
+        const dx = endX - this.state.dragStartX
+        const dy = endY - this.state.dragStartY
+        this.state.isDragging = false
+        this.state.dragMoved = false
+        this.state.suppressSwipeBack = false
+        if (moved && (Math.abs(dx) >= 8 || Math.abs(dy) >= 8)) {
+          this.commitMapDrag(dx, dy)
+        }
+      })
 
       // 4. Top Turn-by-Turn HUD (tap to speak current instruction + refresh)
       createWidget(widget.FILL_RECT, {
@@ -400,6 +475,21 @@ Page(
         click_func: () => this.toggleOrientation()
       })
 
+      // 6b. Whole-Route Overview (ALL) / Recenter (LIVE) pill button
+      this.state.widgets.exploreBtn = createWidget(widget.BUTTON, {
+        x: 184,
+        y: 336,
+        w: 112,
+        h: 42,
+        radius: 21,
+        normal_color: 0x1e293b,
+        press_color: 0x0284c7,
+        color: 0x38bdf8,
+        text_size: 18,
+        text: 'ALL',
+        click_func: () => this.toggleOverviewOrRecenter()
+      })
+
       // 7. Bottom Telemetry Pill
       createWidget(widget.FILL_RECT, {
         x: 92,
@@ -431,7 +521,7 @@ Page(
         text_size: 16,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
-        text: `${STYLE_LABELS[this.currentStyle()]} · Z${TILE_ZOOMS[this.state.zoomIdx]} · ${this.state.travelMode.toUpperCase()}`
+        text: `${STYLE_LABELS[this.currentStyle()]} · Z${this.activeTileZoom()} · ${this.state.travelMode.toUpperCase()}`
       })
 
       try {
@@ -442,6 +532,17 @@ Page(
         onDigitalCrown({ callback: this.crownCb })
       } catch (_) {}
 
+      try {
+        onGesture({
+          callback: (ev) => {
+            if (ev === GESTURE_RIGHT && this.state.suppressSwipeBack) {
+              return true
+            }
+            return false
+          }
+        })
+      } catch (_) {}
+
       this.drawMap()
       if (this.state.gpsFix) {
         this.syncNavUpdate(true)
@@ -450,6 +551,180 @@ Page(
 
     currentStyle() {
       return MAP_STYLES[this.state.mapStyleIdx] || 'dark'
+    },
+
+    activeTileZoom() {
+      if (typeof this.state.customZoom === 'number') {
+        return Math.max(3, Math.min(18, this.state.customZoom))
+      }
+      return TILE_ZOOMS[this.state.zoomIdx] || 16
+    },
+
+    updateExploreBtn() {
+      if (!this.state.widgets.exploreBtn) return
+      if (this.state.freePan || this.state.overviewMode) {
+        this.state.widgets.exploreBtn.setProperty(prop.MORE, {
+          text: 'RECENTER',
+          normal_color: 0xd97706,
+          color: 0xffffff
+        })
+      } else {
+        this.state.widgets.exploreBtn.setProperty(prop.MORE, {
+          text: 'ALL',
+          normal_color: 0x1e293b,
+          color: 0x38bdf8
+        })
+      }
+    },
+
+    commitMapDrag(dx, dy) {
+      const baseCenter =
+        this.state.panCenter ||
+        this.state.tileCenterFix ||
+        this.state.snappedFix ||
+        this.state.gpsFix
+      if (!baseCenter) return
+
+      const z = this.activeTileZoom()
+      const mpp =
+        this.currentStyle() === 'vec'
+          ? ZOOM_SCALES[this.state.zoomIdx] / RING_RADIUS_PX
+          : tileMetersPerPx(baseCenter.lat, z)
+      if (!mpp || mpp <= 0) return
+
+      const hdg =
+        this.currentStyle() === 'vec'
+          ? this.state.headingUp && !this.state.freePan && !this.state.overviewMode
+            ? this.state.headingDeg
+            : 0
+          : this.state.tileHeading || 0
+
+      // Dragging the map image by (+dx, +dy) moves the viewport center by (-dx, -dy) in screen space
+      const rad = (hdg * Math.PI) / 180
+      const cosH = Math.cos(rad)
+      const sinH = Math.sin(rad)
+      const rx = -dx
+      const ry = -dy
+      const worldDxPx = rx * cosH - ry * sinH
+      const worldDyPx = rx * sinH + ry * cosH
+
+      const cosLat = Math.max(0.1, Math.cos((baseCenter.lat * Math.PI) / 180))
+      const newLng = Math.max(
+        -180,
+        Math.min(180, baseCenter.lng + (worldDxPx * mpp) / (111320 * cosLat))
+      )
+      const newLat = Math.max(
+        -85,
+        Math.min(85, baseCenter.lat + (-worldDyPx * mpp) / 110540)
+      )
+
+      this.state.freePan = true
+      this.state.overviewMode = false
+      this.state.panCenter = { lat: newLat, lng: newLng }
+      if (this.state.widgets.arrowCanvas) {
+        this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, false)
+      }
+      this.updateExploreBtn()
+      this.updateBottomSub()
+
+      if (this.currentStyle() === 'vec') {
+        this.drawMap()
+      } else {
+        this.requestMapTile(true)
+      }
+    },
+
+    toggleOverviewOrRecenter() {
+      if (this.state.freePan || this.state.overviewMode) {
+        // Snap back to live GPS navigation
+        this.state.freePan = false
+        this.state.overviewMode = false
+        this.state.panCenter = null
+        this.state.customZoom = null
+        this.updateExploreBtn()
+        this.updateBottomSub()
+        showToast({ content: 'Live GPS' })
+
+        if (this.currentStyle() === 'vec') {
+          this.drawMap()
+        } else {
+          if (this.state.hasRealMapImg && this.state.widgets.arrowCanvas) {
+            this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, true)
+            this.drawLiveArrow()
+          }
+          this.requestMapTile(true)
+        }
+        return
+      }
+
+      // Fit entire route (GPS -> Destination) in 1 tap
+      const fix = this.state.snappedFix || this.state.gpsFix
+      const dest = this.state.dest
+      if (!fix && !dest) return
+
+      const pts =
+        this.state.routePoints.length >= 2
+          ? this.state.routePoints
+          : fix && dest
+            ? [
+                [fix.lat, fix.lng],
+                [dest.lat, dest.lng]
+              ]
+            : dest
+              ? [[dest.lat, dest.lng]]
+              : [[fix.lat, fix.lng]]
+
+      let minLat = 90
+      let maxLat = -90
+      let minLng = 180
+      let maxLng = -180
+      for (let i = 0; i < pts.length; i++) {
+        const la = pts[i][0]
+        const ln = pts[i][1]
+        if (la < minLat) minLat = la
+        if (la > maxLat) maxLat = la
+        if (ln < minLng) minLng = ln
+        if (ln > maxLng) maxLng = ln
+      }
+      if (fix) {
+        if (fix.lat < minLat) minLat = fix.lat
+        if (fix.lat > maxLat) maxLat = fix.lat
+        if (fix.lng < minLng) minLng = fix.lng
+        if (fix.lng > maxLng) maxLng = fix.lng
+      }
+      if (dest) {
+        if (dest.lat < minLat) minLat = dest.lat
+        if (dest.lat > maxLat) maxLat = dest.lat
+        if (dest.lng < minLng) minLng = dest.lng
+        if (dest.lng > maxLng) maxLng = dest.lng
+      }
+
+      const midLat = (minLat + maxLat) / 2
+      const midLng = (minLng + maxLng) / 2
+      const cosLat = Math.max(0.1, Math.cos((midLat * Math.PI) / 180))
+      const spanLatM = Math.max(150, (maxLat - minLat) * 110540)
+      const spanLngM = Math.max(150, (maxLng - minLng) * 111320 * cosLat)
+      const neededMpp = Math.max(spanLatM, spanLngM) / 250
+      const rawZ = Math.floor(Math.log2((156543.03392 * cosLat) / neededMpp))
+      const fitZoom = Math.max(3, Math.min(17, rawZ))
+
+      this.state.overviewMode = true
+      this.state.freePan = true
+      this.state.panCenter = { lat: midLat, lng: midLng }
+      this.state.customZoom = fitZoom
+
+      if (this.state.widgets.arrowCanvas) {
+        this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, false)
+      }
+      this.updateExploreBtn()
+      this.updateBottomSub()
+      showToast({ content: `Whole route (Z${fitZoom})` })
+
+      if (this.currentStyle() === 'vec') {
+        this.drawMap()
+      } else {
+        this.requestMapTile(true)
+      }
     },
 
     cycleVoiceLang() {
@@ -510,26 +785,33 @@ Page(
           if (params.type === 'map' && this.currentStyle() !== 'vec') {
             const firstLoad = !this.state.hasRealMapImg
             this.state.hasRealMapImg = true
-            this.state.mapStatusTag = 'LIVE'
+            this.state.mapStatusTag = this.state.overviewMode
+              ? 'ALL'
+              : this.state.freePan
+                ? 'PAN'
+                : 'LIVE'
             if (this.state.lastMapFetchFix) {
               this.state.tileCenterFix = { ...this.state.lastMapFetchFix }
-              this.state.tileZoom = parseInt(params.zoom, 10) || TILE_ZOOMS[this.state.zoomIdx]
+              this.state.tileZoom = parseInt(params.zoom, 10) || this.activeTileZoom()
               this.state.tileHeading = this.state.lastMapFetchHeading || 0
             }
             if (this.state.widgets.canvas) {
               this.state.widgets.canvas.setProperty(prop.VISIBLE, false)
             }
             if (this.state.widgets.mapImg) {
+              this.state.mapImgX = MAP_BASE_OFFSET
+              this.state.mapImgY = MAP_BASE_OFFSET
               this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
               this.state.widgets.mapImg.setProperty(prop.MORE, {
-                x: 0,
-                y: 0,
+                x: MAP_BASE_OFFSET,
+                y: MAP_BASE_OFFSET,
                 src: file.filePath
               })
             }
             if (this.state.widgets.arrowCanvas) {
-              this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, true)
-              this.drawLiveArrow()
+              const showLiveArrow = !this.state.freePan && !this.state.overviewMode
+              this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, showLiveArrow)
+              if (showLiveArrow) this.drawLiveArrow()
             }
             this.updateBottomSub()
             if (firstLoad) {
@@ -558,7 +840,10 @@ Page(
         this.currentStyle() === 'vec' ||
         !this.state.hasRealMapImg ||
         !this.state.tileCenterFix ||
-        !this.state.widgets.mapImg
+        !this.state.widgets.mapImg ||
+        this.state.freePan ||
+        this.state.overviewMode ||
+        this.state.isDragging
       ) {
         return
       }
@@ -568,7 +853,6 @@ Page(
       if (!mpp || mpp <= 0) return
 
       const cosLat = Math.cos((this.state.tileCenterFix.lat * Math.PI) / 180)
-      // Screen-space delta of user relative to tile center (x right = east, y down = south)
       const dxPx = ((fix.lng - this.state.tileCenterFix.lng) * 111320 * cosLat) / mpp
       const dyPx = (-(fix.lat - this.state.tileCenterFix.lat) * 110540) / mpp
 
@@ -578,15 +862,25 @@ Page(
       const rx = dxPx * cosH + dyPx * sinH
       const ry = -dxPx * sinH + dyPx * cosH
 
-      // Shift map opposite to user movement so user stays centered under live arrow
-      const ox = Math.max(-140, Math.min(140, Math.round(-rx)))
-      const oy = Math.max(-140, Math.min(140, Math.round(-ry)))
+      // Shift inside 80px off-screen margin so black borders never appear while riding
+      const ox = MAP_BASE_OFFSET + Math.max(-80, Math.min(80, Math.round(-rx)))
+      const oy = MAP_BASE_OFFSET + Math.max(-80, Math.min(80, Math.round(-ry)))
+      this.state.mapImgX = ox
+      this.state.mapImgY = oy
       this.state.widgets.mapImg.setProperty(prop.MORE, { x: ox, y: oy })
     },
 
     drawLiveArrow() {
       const ac = this.state.widgets.arrowCanvas
-      if (!ac || this.currentStyle() === 'vec' || !this.state.hasRealMapImg) return
+      if (
+        !ac ||
+        this.currentStyle() === 'vec' ||
+        !this.state.hasRealMapImg ||
+        this.state.freePan ||
+        this.state.overviewMode
+      ) {
+        return
+      }
       const now = Date.now()
       if (now - this.state.lastArrowDrawTs < 200) return
       this.state.lastArrowDrawTs = now
@@ -596,7 +890,6 @@ Page(
       const cy = 28
       ac.drawCircle({ center_x: cx, center_y: cy, radius: 22, color: 0x0f172a })
 
-      // Relative to tile rotation: points straight up in HDG mode, smoothly tracks turns between refreshes
       const relDeg = this.state.headingDeg - (this.state.tileHeading || 0)
       const rad = (relDeg - 90) * (Math.PI / 180)
       const tipX = Math.round(cx + Math.cos(rad) * 18)
@@ -617,10 +910,11 @@ Page(
       })
     },
 
-    // Adaptive map tile refresh: fast near turns, battery-saving on long straight roads
+    // Adaptive map tile refresh: fast near turns, paused while user is dragging/exploring
     shouldRefreshMapTile(now, lat, lng, firstFix) {
       if (this.currentStyle() === 'vec') return false
-      if (this.state.voiceInFlight) return false // Give BLE priority to voice audio!
+      if (this.state.voiceInFlight) return false
+      if (this.state.freePan || this.state.overviewMode || this.state.isDragging) return false
       if (firstFix || !this.state.hasRealMapImg) return true
 
       const elapsed = now - this.state.lastMapFetchTs
@@ -633,7 +927,6 @@ Page(
           )
         : 9999
 
-      // If in Heading-Up mode and rider turned >= 35°, refresh tile quickly so map aligns ahead
       if (
         this.state.headingUp &&
         elapsed >= 2500 &&
@@ -701,7 +994,6 @@ Page(
               this.panRealMapLive()
               this.drawLiveArrow()
 
-              // Adaptive telemetry sync: 1.5s near turns, 3s on long straights
               const navInterval = this.state.nextStepDistM <= 400 ? 1500 : 3000
               if (firstFix || now - this.state.lastNavSyncTs >= navInterval) {
                 this.syncNavUpdate(false)
@@ -785,6 +1077,20 @@ Page(
     },
 
     changeZoom(delta) {
+      if (typeof this.state.customZoom === 'number') {
+        const nextZ = Math.max(3, Math.min(18, this.state.customZoom - delta))
+        if (nextZ !== this.state.customZoom) {
+          this.state.customZoom = nextZ
+          this.updateBottomSub()
+          this.drawMap()
+          showToast({ content: `Zoom Z${nextZ}` })
+          if (this.currentStyle() !== 'vec') {
+            this.requestMapTile(true)
+          }
+        }
+        return
+      }
+
       const next = Math.max(0, Math.min(ZOOM_SCALES.length - 1, this.state.zoomIdx + delta))
       if (next !== this.state.zoomIdx) {
         this.state.zoomIdx = next
@@ -814,7 +1120,7 @@ Page(
         const zLbl =
           this.currentStyle() === 'vec'
             ? formatDistance(ZOOM_SCALES[this.state.zoomIdx])
-            : `Z${TILE_ZOOMS[this.state.zoomIdx]}`
+            : `Z${this.activeTileZoom()}`
         const tag =
           this.currentStyle() === 'vec'
             ? this.state.provider || this.state.travelMode.toUpperCase()
@@ -827,8 +1133,13 @@ Page(
       const style = this.currentStyle()
       if (style === 'vec') return
       if (this.state.voiceInFlight && !force) return
-      const fix = this.state.snappedFix || this.state.gpsFix
-      if (!fix) return
+
+      const liveFix = this.state.snappedFix || this.state.gpsFix
+      const centerFix =
+        (this.state.freePan || this.state.overviewMode) && this.state.panCenter
+          ? this.state.panCenter
+          : liveFix
+      if (!centerFix) return
 
       const now = Date.now()
       if (this.state.mapFetchInFlight && now - this.state.lastMapFetchTs > 12000) {
@@ -836,25 +1147,39 @@ Page(
       }
       if (this.state.mapFetchInFlight && !force) return
 
-      const reqHeading = this.state.headingUp ? Math.round(this.state.headingDeg || 0) : 0
+      // North-Up in overview / free-pan for natural phone-like browsing; Heading-Up in live nav
+      const reqHeading =
+        !this.state.freePan && !this.state.overviewMode && this.state.headingUp
+          ? Math.round(this.state.headingDeg || 0)
+          : 0
+      const reqZoom = this.activeTileZoom()
+
       this.state.mapFetchInFlight = true
       this.state.mapStatusTag = 'DL...'
       this.state.lastMapFetchTs = now
-      this.state.lastMapFetchFix = { lat: fix.lat, lng: fix.lng }
+      this.state.lastMapFetchFix = { lat: centerFix.lat, lng: centerFix.lng }
       this.state.lastMapFetchHeading = reqHeading
       this.updateBottomSub()
+
+      const reqParams = {
+        session_id: this.state.sessionId || '',
+        lat: centerFix.lat,
+        lng: centerFix.lng,
+        zoom: reqZoom,
+        style,
+        heading: reqHeading,
+        size: MAP_IMG_SIZE
+      }
+      // Show live green GPS pin on the server-rendered map whenever panned away or in overview
+      if ((this.state.freePan || this.state.overviewMode) && liveFix) {
+        reqParams.user_lat = liveFix.lat
+        reqParams.user_lng = liveFix.lng
+      }
 
       this.request(
         {
           method: 'FETCH_MAP_TILE',
-          params: {
-            session_id: this.state.sessionId || '',
-            lat: fix.lat,
-            lng: fix.lng,
-            zoom: TILE_ZOOMS[this.state.zoomIdx],
-            style,
-            heading: reqHeading
-          }
+          params: reqParams
         },
         { timeout: 12000 }
       )
@@ -969,9 +1294,6 @@ Page(
             )
           }
 
-          // Hybrid zero-latency voice:
-          // - Urgent cues (now, 100m, reroute, arrived) -> 0ms bundled watch MP3!
-          // - Advance road-name cues (300m, 500m, 1km, start) -> stream full MP3 with bundled fallback!
           if (
             this.state.voiceLang !== 'off' &&
             res.voice_cue &&
@@ -993,6 +1315,8 @@ Page(
           if (
             this.currentStyle() !== 'vec' &&
             !this.state.voiceInFlight &&
+            !this.state.freePan &&
+            !this.state.overviewMode &&
             (!this.state.hasRealMapImg || res.rerouted)
           ) {
             this.requestMapTile(true)
@@ -1036,7 +1360,10 @@ Page(
         radius: Math.round(RING_RADIUS_PX / 2)
       })
 
-      const mapHeading = this.state.headingUp ? this.state.headingDeg : 0
+      const mapHeading =
+        this.state.headingUp && !this.state.freePan && !this.state.overviewMode
+          ? this.state.headingDeg
+          : 0
 
       const northRad = (-mapHeading - 90) * (Math.PI / 180)
       const nx = Math.round(MAP_CX + Math.cos(northRad) * (RING_RADIUS_PX - 12))
@@ -1049,15 +1376,22 @@ Page(
         return
       }
 
-      const centerLat = fix.lat
-      const centerLng = fix.lng
-      const metersPerPx = ZOOM_SCALES[this.state.zoomIdx] / RING_RADIUS_PX
+      const centerObj =
+        (this.state.freePan || this.state.overviewMode) && this.state.panCenter
+          ? this.state.panCenter
+          : fix
+      const centerLat = centerObj.lat
+      const centerLng = centerObj.lng
+      const metersPerPx =
+        typeof this.state.customZoom === 'number'
+          ? tileMetersPerPx(centerLat, this.state.customZoom)
+          : ZOOM_SCALES[this.state.zoomIdx] / RING_RADIUS_PX
 
       const pts =
         this.state.routePoints.length >= 2
           ? this.state.routePoints
           : [
-              [centerLat, centerLng],
+              [fix.lat, fix.lng],
               [this.state.dest.lat, this.state.dest.lng]
             ]
 
@@ -1135,21 +1469,34 @@ Page(
         canvas.drawCircle({ center_x: ex, center_y: ey, radius: 9, color: 0xef4444 })
       }
 
-      const arrowDeg = this.state.headingUp ? 0 : this.state.headingDeg
+      const userScreen = projectToScreen(
+        fix.lat,
+        fix.lng,
+        centerLat,
+        centerLng,
+        metersPerPx,
+        mapHeading,
+        MAP_CX,
+        MAP_CY
+      )
+      const arrowDeg =
+        this.state.headingUp && !this.state.freePan && !this.state.overviewMode
+          ? 0
+          : this.state.headingDeg
       const rad = (arrowDeg - 90) * (Math.PI / 180)
-      const tipX = Math.round(MAP_CX + Math.cos(rad) * 20)
-      const tipY = Math.round(MAP_CY + Math.sin(rad) * 20)
-      const lx = Math.round(MAP_CX + Math.cos(rad + 2.45) * 16)
-      const ly = Math.round(MAP_CY + Math.sin(rad + 2.45) * 16)
-      const rx = Math.round(MAP_CX + Math.cos(rad - 2.45) * 16)
-      const ry = Math.round(MAP_CY + Math.sin(rad - 2.45) * 16)
+      const tipX = Math.round(userScreen.x + Math.cos(rad) * 20)
+      const tipY = Math.round(userScreen.y + Math.sin(rad) * 20)
+      const lx = Math.round(userScreen.x + Math.cos(rad + 2.45) * 16)
+      const ly = Math.round(userScreen.y + Math.sin(rad + 2.45) * 16)
+      const rx = Math.round(userScreen.x + Math.cos(rad - 2.45) * 16)
+      const ry = Math.round(userScreen.y + Math.sin(rad - 2.45) * 16)
 
-      canvas.drawCircle({ center_x: MAP_CX, center_y: MAP_CY, radius: 22, color: 0x0c4a6e })
+      canvas.drawCircle({ center_x: userScreen.x, center_y: userScreen.y, radius: 22, color: 0x0c4a6e })
       canvas.drawPoly({
         data_array: [
           { x: tipX, y: tipY },
           { x: lx, y: ly },
-          { x: MAP_CX, y: MAP_CY },
+          { x: userScreen.x, y: userScreen.y },
           { x: rx, y: ry }
         ],
         color: 0x22c55e
@@ -1157,6 +1504,12 @@ Page(
     },
 
     onDestroy() {
+      try {
+        offDigitalCrown()
+      } catch (_) {}
+      try {
+        offGesture()
+      } catch (_) {}
       try {
         resetPageBrightTime()
         resetDropWristScreenOff()
