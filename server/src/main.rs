@@ -56,7 +56,7 @@ async fn main() {
         .build()
         .expect("Failed to build HTTP client");
 
-    let renderer = Arc::new(MapRenderer::new(cfg.tile_url_template.clone(), 256));
+    let renderer = Arc::new(MapRenderer::new(cfg.tile_url_template.clone(), 512));
     let voice = Arc::new(VoiceEngine::new(128));
 
     let state = Arc::new(AppState {

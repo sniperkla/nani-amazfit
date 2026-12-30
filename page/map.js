@@ -312,9 +312,7 @@ Page(
           this.state.mapImgX = nx
           this.state.mapImgY = ny
           this.state.widgets.mapImg.setProperty(prop.MORE, { x: nx, y: ny })
-          if (this.state.widgets.arrowCanvas) {
-            this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, false)
-          }
+          this.hideLiveArrow()
         }
       })
       touchLayer.addEventListener(event.CLICK_UP, (info) => {
@@ -570,10 +568,8 @@ Page(
 
       this.drawMap()
       if (this.state.gpsFix) {
+        // Wait for syncNavUpdate to return session_id so the first map always includes the route
         this.syncNavUpdate(true)
-        if (this.currentStyle() !== 'vec') {
-          this.requestMapTile(true)
-        }
       } else if (this.currentStyle() !== 'vec' && this.state.dest) {
         // Show destination map preview immediately while waiting for indoor GPS lock
         this.requestMapTile(true)
@@ -653,9 +649,7 @@ Page(
       this.state.overviewMode = false
       this.state.panCenter = { lat: newLat, lng: newLng }
       this.state.panHeading = hdg
-      if (this.state.widgets.arrowCanvas) {
-        this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, false)
-      }
+      this.hideLiveArrow()
       this.updateExploreBtn()
       this.updateBottomSub()
 
@@ -747,9 +741,7 @@ Page(
       this.state.panHeading = 0
       this.state.customZoom = fitZoom
 
-      if (this.state.widgets.arrowCanvas) {
-        this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, false)
-      }
+      this.hideLiveArrow()
       this.updateExploreBtn()
       this.updateBottomSub()
       showToast({ content: `Whole route (Z${fitZoom})` })
@@ -848,10 +840,11 @@ Page(
                 src: file.filePath
               })
             }
-            if (this.state.widgets.arrowCanvas) {
-              const showLiveArrow = !this.state.freePan && !this.state.overviewMode
-              this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, showLiveArrow)
-              if (showLiveArrow) this.drawLiveArrow()
+            if (this.state.freePan || this.state.overviewMode) {
+              this.hideLiveArrow()
+            } else if (this.state.widgets.arrowCanvas) {
+              this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, true)
+              this.drawLiveArrow()
             }
             this.updateBottomSub()
             if (firstLoad) {
@@ -910,15 +903,26 @@ Page(
       this.state.widgets.mapImg.setProperty(prop.MORE, { x: ox, y: oy })
     },
 
+    hideLiveArrow() {
+      const ac = this.state.widgets.arrowCanvas
+      if (!ac) return
+      try {
+        ac.clear({ x: 0, y: 0, w: 56, h: 56 })
+        ac.setProperty(prop.VISIBLE, false)
+      } catch (_) {}
+    },
+
     drawLiveArrow() {
       const ac = this.state.widgets.arrowCanvas
+      if (!ac) return
       if (
-        !ac ||
         this.currentStyle() === 'vec' ||
         !this.state.hasRealMapImg ||
         this.state.freePan ||
-        this.state.overviewMode
+        this.state.overviewMode ||
+        this.state.isDragging
       ) {
+        this.hideLiveArrow()
         return
       }
       const now = Date.now()
@@ -1108,9 +1112,7 @@ Page(
         if (this.state.widgets.mapImg) {
           this.state.widgets.mapImg.setProperty(prop.VISIBLE, false)
         }
-        if (this.state.widgets.arrowCanvas) {
-          this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, false)
-        }
+        this.hideLiveArrow()
         if (this.state.widgets.canvas) {
           this.state.widgets.canvas.setProperty(prop.VISIBLE, true)
         }
@@ -1370,10 +1372,9 @@ Page(
 
           if (
             this.currentStyle() !== 'vec' &&
-            !this.state.voiceInFlight &&
             !this.state.freePan &&
             !this.state.overviewMode &&
-            (!this.state.hasRealMapImg || res.rerouted)
+            (!this.state.hasRealMapImg || !hadSession || (res.rerouted && !this.state.voiceInFlight))
           ) {
             this.requestMapTile(true)
           }

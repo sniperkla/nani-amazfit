@@ -163,18 +163,44 @@ impl MapRenderer {
             let mut set = JoinSet::new();
             for (tx, ty, wx) in missing {
                 let (url, apply_dark_filter) = style.tile_url(&self.tile_url_template, z, wx, ty);
+                let fallback_url = match style {
+                    MapStyle::Dark | MapStyle::Street => Some(format!(
+                        "https://a.tile.openstreetmap.fr/osmfr/{}/{}/{}.png",
+                        z, wx, ty
+                    )),
+                    MapStyle::Satellite => None,
+                };
                 let cli = client.clone();
                 set.spawn(async move {
-                    let resp = cli
+                    let tile_timeout = std::time::Duration::from_secs(3);
+                    let mut bytes_opt = None;
+                    if let Ok(resp) = cli
                         .get(&url)
+                        .timeout(tile_timeout)
                         .header("User-Agent", "AmazfitTGNavRust/1.0 (personal-watch-nav)")
                         .send()
                         .await
-                        .ok()?;
-                    if !resp.status().is_success() {
-                        return None;
+                    {
+                        if resp.status().is_success() {
+                            bytes_opt = resp.bytes().await.ok();
+                        }
                     }
-                    let bytes = resp.bytes().await.ok()?;
+                    if bytes_opt.is_none() {
+                        if let Some(fb) = fallback_url {
+                            if let Ok(resp) = cli
+                                .get(&fb)
+                                .timeout(tile_timeout)
+                                .header("User-Agent", "AmazfitTGNavRust/1.0 (personal-watch-nav)")
+                                .send()
+                                .await
+                            {
+                                if resp.status().is_success() {
+                                    bytes_opt = resp.bytes().await.ok();
+                                }
+                            }
+                        }
+                    }
+                    let bytes = bytes_opt?;
                     let mut img = image::load_from_memory(&bytes).ok()?.to_rgba8();
                     if apply_dark_filter {
                         apply_amoled_dark_filter(&mut img);
@@ -363,17 +389,17 @@ impl MapRenderer {
             }
         }
 
-        // 4. Align to RGB565 precision (matches watch AMOLED) + compact RGBA8 PNG for fast Zepp image.convert() & BLE transfer
+        // 4. 4-bit-aligned RGB + Best PNG compression -> ~25-45KB RGBA8 PNG for fast BLE transfer (2-4s)
         let mut rgba_bytes = pixmap.take();
         for px in rgba_bytes.chunks_exact_mut(4) {
-            px[0] &= 0xF8;
-            px[1] &= 0xFC;
-            px[2] &= 0xF8;
+            px[0] &= 0xF0;
+            px[1] &= 0xF0;
+            px[2] &= 0xF0;
             px[3] = 255;
         }
-        let mut png_out = Vec::with_capacity(64 * 1024);
+        let mut png_out = Vec::with_capacity(48 * 1024);
         let encoder =
-            PngEncoder::new_with_quality(&mut png_out, CompressionType::Default, FilterType::Paeth);
+            PngEncoder::new_with_quality(&mut png_out, CompressionType::Best, FilterType::Paeth);
         encoder
             .write_image(&rgba_bytes, map_size, map_size, ColorType::Rgba8.into())
             .map_err(|e| e.to_string())?;
