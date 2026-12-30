@@ -30,8 +30,8 @@ import {
 
 const SCREEN_W = 480
 const SCREEN_H = 480
-const MAP_IMG_SIZE = 640
-const MAP_BASE_OFFSET = -80 // (480 - 640) / 2 -> 80px off-screen pan buffer on every side
+const MAP_IMG_SIZE = 480
+const MAP_BASE_OFFSET = 0
 const MAP_CX = 240
 const MAP_CY = 240
 const ZOOM_SCALES = [150, 350, 800, 2000, 5000, 15000]
@@ -282,8 +282,8 @@ Page(
         this.state.dragMoved = true
 
         if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg && this.state.widgets.mapImg) {
-          const nx = Math.max(-320, Math.min(160, Math.round(this.state.dragBaseImgX + dx)))
-          const ny = Math.max(-320, Math.min(160, Math.round(this.state.dragBaseImgY + dy)))
+          const nx = Math.max(-240, Math.min(240, Math.round(this.state.dragBaseImgX + dx)))
+          const ny = Math.max(-240, Math.min(240, Math.round(this.state.dragBaseImgY + dy)))
           this.state.mapImgX = nx
           this.state.mapImgY = ny
           this.state.widgets.mapImg.setProperty(prop.MORE, { x: nx, y: ny })
@@ -862,9 +862,9 @@ Page(
       const rx = dxPx * cosH + dyPx * sinH
       const ry = -dxPx * sinH + dyPx * cosH
 
-      // Shift inside 80px off-screen margin so black borders never appear while riding
-      const ox = MAP_BASE_OFFSET + Math.max(-80, Math.min(80, Math.round(-rx)))
-      const oy = MAP_BASE_OFFSET + Math.max(-80, Math.min(80, Math.round(-ry)))
+      // Shift map opposite to user movement so user stays centered under live arrow
+      const ox = MAP_BASE_OFFSET + Math.max(-140, Math.min(140, Math.round(-rx)))
+      const oy = MAP_BASE_OFFSET + Math.max(-140, Math.min(140, Math.round(-ry)))
       this.state.mapImgX = ox
       this.state.mapImgY = oy
       this.state.widgets.mapImg.setProperty(prop.MORE, { x: ox, y: oy })

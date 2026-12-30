@@ -229,7 +229,7 @@ AppSideService(
       const zoom = (params && params.zoom) || 16
       const style = (params && params.style) || 'dark'
       const heading = Math.round((params && params.heading) || 0)
-      const size = (params && params.size) || 640
+      const size = (params && params.size) || 480
       const userLat = params && typeof params.user_lat === 'number' ? params.user_lat : null
       const userLng = params && typeof params.user_lng === 'number' ? params.user_lng : null
       const sessionId = (params && params.session_id) || ''
@@ -264,6 +264,12 @@ AppSideService(
 
         dlTask.onSuccess = async (dlData) => {
           try {
+            const httpStatus = dlData && (dlData.statusCode || dlData.status)
+            if (typeof httpStatus === 'number' && httpStatus >= 400) {
+              res(null, { ok: false, error: `http:${httpStatus}` })
+              return
+            }
+
             // Use official Zepp data://download/<name> path (raw OS paths break image.convert)
             const downloadedPath =
               dlData && typeof dlData.filePath === 'string' && dlData.filePath.startsWith('data://')
@@ -289,7 +295,13 @@ AppSideService(
             }
             res(null, { ok: true, queued: true, sendPath: targetPath })
           } catch (err) {
-            res(null, { ok: false, error: `conv:${err && err.message ? err.message : err}` })
+            const detail =
+              err && err.message
+                ? err.message
+                : err && err.code !== undefined
+                  ? String(err.code)
+                  : String(err)
+            res(null, { ok: false, error: `conv:${detail}` })
           }
         }
 
