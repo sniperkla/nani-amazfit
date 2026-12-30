@@ -292,7 +292,7 @@ async fn nav_update(
     // Check existing session and whether we drifted off-route
     let mut need_route = force;
     let existing_route = {
-        let map = state.sessions.read().unwrap();
+        let map = state.sessions.read().unwrap_or_else(|e| e.into_inner());
         map.get(&session_id).and_then(|s| {
             if s.dest_id == dest_id && s.mode == mode {
                 Some(s.route.clone())
@@ -396,7 +396,7 @@ async fn nav_update(
     // Save/refresh session (evict stale sessions older than 2 hours)
     {
         let now_ms = Utc::now().timestamp_millis();
-        let mut map = state.sessions.write().unwrap();
+        let mut map = state.sessions.write().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, v| now_ms - v.last_updated_ms < 7_200_000);
         map.insert(
             session_id.clone(),
@@ -503,7 +503,7 @@ async fn render_nav_map(
     }
 
     let (mut points, traveled_idx, mut dest) = if let Some(ref sid) = q.session_id {
-        let map = state.sessions.read().unwrap();
+        let map = state.sessions.read().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = map.get(sid) {
             (
                 s.route.full_points.clone(),

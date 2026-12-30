@@ -130,6 +130,8 @@ Page(
     },
 
     onInit() {
+      this.destroyed = false
+      this.mapRetryCount = 0
       const app = getApp()
       const gd = (app && app.globalData) || {}
       this.state.dest = gd.selectedDestination || null
@@ -832,7 +834,56 @@ Page(
       this.sendMapTileRequest()
     },
 
+    clearMapWatchdog() {
+      if (this.mapWatchdogTimer) {
+        clearTimeout(this.mapWatchdogTimer)
+        this.mapWatchdogTimer = null
+      }
+    },
+
+    clearMapRetry() {
+      if (this.mapRetryTimer) {
+        clearTimeout(this.mapRetryTimer)
+        this.mapRetryTimer = null
+      }
+    },
+
+    startMapWatchdog(reqSeq) {
+      this.clearMapWatchdog()
+      this.mapWatchdogTimer = setTimeout(() => {
+        this.mapWatchdogTimer = null
+        if (this.destroyed) return
+        if (this.state.mapFetchInFlight && this.state.mapReqSeq === reqSeq) {
+          this.state.mapFetchInFlight = false
+          this.state.mapStatusTag = 'RETRY'
+          this.updateBottomSub()
+          if (this.state.pendingMapReload) {
+            this.flushPendingMapReload()
+          } else {
+            this.scheduleMapRetry()
+          }
+        }
+      }, MAP_WATCHDOG_MS + 1000)
+    },
+
+    scheduleMapRetry() {
+      if (this.destroyed || this.currentStyle() === 'vec') return
+      if (this.mapRetryCount >= 3) return
+      this.clearMapRetry()
+      const delays = [2500, 4500, 7000]
+      const waitMs = delays[this.mapRetryCount] || 7000
+      this.mapRetryCount += 1
+      this.mapRetryTimer = setTimeout(() => {
+        this.mapRetryTimer = null
+        if (this.destroyed || this.currentStyle() === 'vec') return
+        if (!this.state.mapFetchInFlight) {
+          this.sendMapTileRequest()
+        }
+      }, waitMs)
+    },
+
     flushPendingMapReload() {
+      if (this.destroyed) return
       if (this.state.pendingMapReload && this.currentStyle() !== 'vec') {
         this.state.pendingMapReload = false
         this.sendMapTileRequest()
@@ -840,8 +891,10 @@ Page(
     },
 
     sendMapTileRequest() {
+      if (this.destroyed) return
       const style = this.currentStyle()
       if (style === 'vec') return
+      this.clearMapRetry()
 
       const liveFix = this.state.snappedFix || this.state.gpsFix
       const destObj =
@@ -886,6 +939,7 @@ Page(
       this.state.lastMapUserFix = liveFix ? { lat: liveFix.lat, lng: liveFix.lng } : null
       this.state.lastMapFetchHeading = reqHeading
       this.updateBottomSub()
+      this.startMapWatchdog(reqSeq)
 
       const reqParams = {
         session_id: this.state.sessionId || '',
@@ -917,28 +971,40 @@ Page(
         { timeout: 11000 }
       )
         .then((res) => {
+          if (this.destroyed) return
           if (!res || !res.ok) {
+            this.clearMapWatchdog()
             this.state.mapFetchInFlight = false
             const errMsg = (res && res.error) || 'err'
             this.state.mapStatusTag = errMsg.slice(0, 12)
             this.updateBottomSub()
-            showToast({ content: `Map: ${errMsg}` })
-            this.flushPendingMapReload()
+            if (this.state.pendingMapReload) {
+              this.flushPendingMapReload()
+            } else {
+              this.scheduleMapRetry()
+            }
           } else {
             this.state.mapStatusTag = 'TX...'
             this.updateBottomSub()
           }
         })
         .catch(() => {
+          if (this.destroyed) return
+          this.clearMapWatchdog()
           this.state.mapFetchInFlight = false
           this.state.mapStatusTag = 'TIMEOUT'
           this.updateBottomSub()
-          this.flushPendingMapReload()
+          if (this.state.pendingMapReload) {
+            this.flushPendingMapReload()
+          } else {
+            this.scheduleMapRetry()
+          }
         })
     },
 
     onReceivedFile(file) {
       file.on('progress', (prog) => {
+        if (this.destroyed) return
         const params = file.params || {}
         if (params.type === 'map' && prog && prog.data && prog.data.fileSize > 0) {
           const pct = Math.round((prog.data.loadedSize / prog.data.fileSize) * 100)
@@ -948,6 +1014,7 @@ Page(
       })
 
       file.on('change', (ev) => {
+        if (this.destroyed) return
         const st = ev && ev.data && ev.data.readyState
         const params = file.params || {}
         if (st === 'transferred') {
@@ -959,7 +1026,16 @@ Page(
           }
 
           if (params.type === 'map') {
+            this.clearMapWatchdog()
+            this.clearMapRetry()
+            this.mapRetryCount = 0
             this.state.mapFetchInFlight = false
+            const rxSeq = parseInt(params.req_seq, 10) || 0
+            if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) {
+              // Ignore stale delayed tile from an older request
+              this.flushPendingMapReload()
+              return
+            }
             if (this.currentStyle() !== 'vec') {
               const firstLoad = !this.state.hasRealMapImg
               this.state.hasRealMapImg = true
@@ -993,10 +1069,15 @@ Page(
               this.state.pendingFallbackClip = ''
             }
           } else if (params.type === 'map') {
+            this.clearMapWatchdog()
             this.state.mapFetchInFlight = false
             this.state.mapStatusTag = `TX:${st}`
             this.updateBottomSub()
-            this.flushPendingMapReload()
+            if (this.state.pendingMapReload) {
+              this.flushPendingMapReload()
+            } else if (st === 'error') {
+              this.scheduleMapRetry()
+            }
           }
         }
       })
@@ -1033,6 +1114,7 @@ Page(
       try {
         this.geo = new Geolocation()
         this.geoCallback = () => {
+          if (this.destroyed) return
           if (this.geo.getStatus() === 'A') {
             const lat = this.geo.getLatitude()
             const lng = this.geo.getLongitude()
@@ -1137,6 +1219,7 @@ Page(
       try {
         this.compass = new Compass()
         this.compassCallback = () => {
+          if (this.destroyed) return
           if (this.compass.getStatus()) {
             const angle = this.compass.getDirectionAngle()
             if (typeof angle === 'number' && !isNaN(angle)) {
@@ -1257,9 +1340,17 @@ Page(
     },
 
     syncNavUpdate(forceReroute) {
-      if (!this.state.gpsFix || !this.state.dest || this.state.syncInFlight) return
+      if (this.destroyed || !this.state.gpsFix || !this.state.dest) return
+      const now = Date.now()
+      if (this.state.syncInFlight) {
+        if (now - this.state.lastNavSyncTs > 10000) {
+          this.state.syncInFlight = false
+        } else {
+          return
+        }
+      }
       this.state.syncInFlight = true
-      this.state.lastNavSyncTs = Date.now()
+      this.state.lastNavSyncTs = now
 
       this.request(
         {
@@ -1280,6 +1371,7 @@ Page(
         { timeout: 8000 }
       )
         .then((res) => {
+          if (this.destroyed) return
           this.state.syncInFlight = false
           if (!res || !res.ok) {
             if (!this.state.hasRealMapImg && this.currentStyle() !== 'vec') {
@@ -1373,6 +1465,7 @@ Page(
           }
         })
         .catch(() => {
+          if (this.destroyed) return
           this.state.syncInFlight = false
           if (!this.state.hasRealMapImg && this.currentStyle() !== 'vec') {
             this.queueMapTile(true)
@@ -1566,6 +1659,9 @@ Page(
     },
 
     onDestroy() {
+      this.destroyed = true
+      this.clearMapWatchdog()
+      this.clearMapRetry()
       if (this.zoomTimer) {
         clearTimeout(this.zoomTimer)
         this.zoomTimer = null

@@ -4,6 +4,7 @@ use image::{ColorType, ImageEncoder, RgbaImage};
 use lru::LruCache;
 use reqwest::Client;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke};
 use tokio::task::JoinSet;
@@ -87,6 +88,7 @@ type TileCache = Arc<Mutex<LruCache<(MapStyle, u8, i32, i32), RgbaImage>>>;
 pub struct MapRenderer {
     tile_url_template: String,
     cache: TileCache,
+    prefetch_busy: Arc<AtomicBool>,
 }
 
 impl MapRenderer {
@@ -95,6 +97,7 @@ impl MapRenderer {
         Self {
             tile_url_template,
             cache: Arc::new(Mutex::new(LruCache::new(cap))),
+            prefetch_busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -149,7 +152,7 @@ impl MapRenderer {
         let n = 1i32 << z;
         let mut missing = Vec::new();
         {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             for ty in min_tile_y..=max_tile_y {
                 if ty < 0 || ty >= n {
                     continue;
@@ -192,7 +195,10 @@ impl MapRenderer {
                     let ox = (tx as f64 * TILE_SIZE as f64 - (center_px_x - half)).round() as i64;
                     let oy = (ty as f64 * TILE_SIZE as f64 - (center_px_y - half)).round() as i64;
                     image::imageops::overlay(&mut base, &img, ox, oy);
-                    self.cache.lock().unwrap().put((style, z, wx, ty), img);
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .put((style, z, wx, ty), img);
                 }
             }
         }
@@ -426,6 +432,15 @@ impl MapRenderer {
         z: u8,
         style: MapStyle,
     ) {
+        // At most 1 background prefetch task at a time to avoid upstream OSM rate-limiting
+        if self
+            .prefetch_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
         let mut candidates: Vec<(u8, i32, i32)> = Vec::with_capacity(6);
         let (cx, cy) = lat_lng_to_tile_xy(center_lat, center_lng, z);
         let ctx = cx.floor() as i32;
@@ -451,7 +466,7 @@ impl MapRenderer {
         }
 
         let to_fetch: Vec<(u8, i32, i32)> = {
-            let cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             candidates
                 .into_iter()
                 .filter(|(tz, tx, ty)| !cache.contains(&(style, *tz, *tx, *ty)))
@@ -460,11 +475,13 @@ impl MapRenderer {
         };
 
         if to_fetch.is_empty() {
+            self.prefetch_busy.store(false, Ordering::SeqCst);
             return;
         }
 
         let cache = self.cache.clone();
         let tmpl = self.tile_url_template.clone();
+        let busy = self.prefetch_busy.clone();
         tokio::spawn(async move {
             for (tz, tx, ty) in to_fetch {
                 let (url, apply_dark_filter) = style.tile_url(&tmpl, tz, tx, ty);
@@ -478,9 +495,13 @@ impl MapRenderer {
                 if let Some(img) =
                     fetch_single_tile(&client, &url, fallback_url.as_deref(), apply_dark_filter, 2000).await
                 {
-                    cache.lock().unwrap().put((style, tz, tx, ty), img);
+                    cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .put((style, tz, tx, ty), img);
                 }
             }
+            busy.store(false, Ordering::SeqCst);
         });
     }
 }

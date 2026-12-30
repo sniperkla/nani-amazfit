@@ -3,6 +3,7 @@ import { BaseSideService } from '@zeppos/zml/base-side'
 const MAX_DESTINATIONS = 25
 let mapTransferSeq = 0
 let voiceTransferSeq = 0
+let activeMapTx = null
 
 function cleanSetting(raw) {
   if (raw == null) return ''
@@ -263,18 +264,38 @@ AppSideService(
       const expectedDlPath = `data://download/${rawName}`
       const targetPath = `data://download/${convName}`
 
+      let settled = false
+      let dlGuardTimer = null
+      const finish = (payload) => {
+        if (settled) return
+        settled = true
+        if (dlGuardTimer) {
+          clearTimeout(dlGuardTimer)
+          dlGuardTimer = null
+        }
+        res(null, payload)
+      }
+
       try {
         const dlTask = this.download(url, {
           headers: {},
           filePath: rawName,
-          timeout: 10000
+          timeout: 9500
         })
 
+        dlGuardTimer = setTimeout(() => {
+          try {
+            if (dlTask && typeof dlTask.cancel === 'function') dlTask.cancel()
+          } catch (_) {}
+          finish({ ok: false, error: 'dl:timeout' })
+        }, 10000)
+
         dlTask.onSuccess = async (dlData) => {
+          if (settled) return
           try {
             const httpStatus = dlData && (dlData.statusCode || dlData.status)
             if (typeof httpStatus === 'number' && httpStatus >= 400) {
-              res(null, { ok: false, error: `http:${httpStatus}` })
+              finish({ ok: false, error: `http:${httpStatus}` })
               return
             }
 
@@ -302,20 +323,35 @@ AppSideService(
               sendPath = targetPath
             }
 
+            if (settled) return
+
+            // Cancel any zombie BLE map transfer before starting the new one
+            if (activeMapTx && typeof activeMapTx.cancel === 'function') {
+              try {
+                activeMapTx.cancel()
+              } catch (_) {}
+            }
+            activeMapTx = null
+
             const txTask = this.sendFile(sendPath, {
               type: 'map',
               style: String(style),
               zoom: String(zoom),
               req_seq: String((params && params.req_seq) || 0)
             })
+            activeMapTx = txTask
             if (txTask && typeof txTask.on === 'function') {
               txTask.on('change', (ev) => {
-                if (ev && ev.data && ev.data.readyState === 'error') {
+                const st = ev && ev.data && ev.data.readyState
+                if (st === 'transferred' || st === 'error' || st === 'canceled') {
+                  if (activeMapTx === txTask) activeMapTx = null
+                }
+                if (st === 'error') {
                   this.error('map sendFile error')
                 }
               })
             }
-            res(null, { ok: true, queued: true, sendPath: targetPath })
+            finish({ ok: true, queued: true, sendPath })
           } catch (err) {
             const detail =
               err && err.message
@@ -323,16 +359,16 @@ AppSideService(
                 : err && err.code !== undefined
                   ? String(err.code)
                   : String(err)
-            res(null, { ok: false, error: `conv:${detail}` })
+            finish({ ok: false, error: `conv:${detail}` })
           }
         }
 
         dlTask.onFail = (failData) => {
           const code = failData && (failData.code || failData.status || failData.message)
-          res(null, { ok: false, error: `dl:${code || 'net'}` })
+          finish({ ok: false, error: `dl:${code || 'net'}` })
         }
       } catch (err) {
-        res(null, { ok: false, error: `ex:${err && err.message ? err.message : err}` })
+        finish({ ok: false, error: `ex:${err && err.message ? err.message : err}` })
       }
     },
 
