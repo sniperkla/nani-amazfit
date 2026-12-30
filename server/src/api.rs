@@ -486,6 +486,9 @@ struct MapQuery {
     size: Option<u32>,
     user_lat: Option<f64>,
     user_lng: Option<f64>,
+    user_heading: Option<f64>,
+    dest_lat: Option<f64>,
+    dest_lng: Option<f64>,
     key: Option<String>,
 }
 
@@ -499,7 +502,7 @@ async fn render_nav_map(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let (points, traveled_idx, dest) = if let Some(ref sid) = q.session_id {
+    let (mut points, traveled_idx, mut dest) = if let Some(ref sid) = q.session_id {
         let map = state.sessions.read().unwrap();
         if let Some(s) = map.get(sid) {
             (
@@ -519,6 +522,19 @@ async fn render_nav_map(
         _ => None,
     };
 
+    if dest.is_none() {
+        if let (Some(dl), Some(dg)) = (q.dest_lat, q.dest_lng) {
+            if is_valid_coord(dl, dg) {
+                dest = Some([dl, dg]);
+            }
+        }
+    }
+    if points.is_empty() {
+        if let (Some(u), Some(d)) = (user_pos, dest) {
+            points = vec![u, d];
+        }
+    }
+
     let map_style = crate::map_renderer::MapStyle::from_str(q.style.as_deref().unwrap_or("dark"));
 
     let png = state
@@ -535,6 +551,7 @@ async fn render_nav_map(
             traveled_idx,
             dest,
             user_pos,
+            q.user_heading,
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

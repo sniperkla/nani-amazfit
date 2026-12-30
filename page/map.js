@@ -31,12 +31,13 @@ import {
 const SCREEN_W = 480
 const SCREEN_H = 480
 const MAP_IMG_SIZE = 480
-const MAP_BASE_OFFSET = 0
 const MAP_CX = 240
 const MAP_CY = 240
 const ZOOM_SCALES = [150, 350, 800, 2000, 5000, 15000]
 const TILE_ZOOMS = [17, 16, 15, 14, 13, 12]
 const RING_RADIUS_PX = 180
+const MAP_WATCHDOG_MS = 8500
+const DRAG_MIN_PX = 35
 
 const MAP_STYLES = ['dark', 'street', 'sat', 'vec']
 const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC' }
@@ -51,8 +52,7 @@ function tileMetersPerPx(lat, zoom) {
 }
 
 function angleDiffDeg(a, b) {
-  const d = Math.abs((((a - b) % 360) + 540) % 360 - 180)
-  return d
+  return Math.abs((((a - b) % 360) + 540) % 360 - 180)
 }
 
 Page(
@@ -60,47 +60,44 @@ Page(
     state: {
       dest: null,
       travelMode: 'moto',
-      voiceLang: 'th', // 'th' | 'en' | 'off'
+      voiceLang: 'th',
       sessionId: '',
       gpsFix: null,
+      snappedFix: null,
       prevGpsTs: 0,
       speedKmh: 0,
-      snappedFix: null,
       headingDeg: 0,
       compassReady: false,
-      headingUp: true,
+      // Default North-Up (4 tiles = ~2.5x faster & sharper labels; toggleable to HDG)
+      headingUp: false,
       zoomIdx: 1,
-      customZoom: null, // used in Whole-Route Overview or free-pan zoom
+      customZoom: null,
       mapStyleIdx: 0,
+      // Single-flight map transfer state
       hasRealMapImg: false,
       mapFetchInFlight: false,
-      mapStatusTag: 'WAIT',
+      pendingMapReload: false,
+      mapStatusTag: 'LOAD',
+      mapReqSeq: 0,
       lastMapFetchTs: 0,
       lastMapFetchFix: null,
       lastMapFetchHeading: 0,
       tileCenterFix: null,
       tileZoom: 16,
       tileHeading: 0,
-      // Free-pan / Whole-route explore state
+      // Pan & Whole-Route Explore state
       freePan: false,
       overviewMode: false,
       panCenter: null,
-      panHeading: null,
-      mapReqSeq: 0,
-      mapImgX: MAP_BASE_OFFSET,
-      mapImgY: MAP_BASE_OFFSET,
-      isDragging: false,
-      dragMoved: false,
+      panHeading: 0,
+      dragActive: false,
       dragStartX: 0,
       dragStartY: 0,
-      dragBaseImgX: MAP_BASE_OFFSET,
-      dragBaseImgY: MAP_BASE_OFFSET,
-      lastDragMoveTs: 0,
       suppressSwipeBack: false,
+      // Route & Voice state
       nextStepDistM: 9999,
       routePoints: [],
       traveledIdx: 0,
-      isDirect: true,
       provider: '',
       syncInFlight: false,
       lastNavSyncTs: 0,
@@ -111,7 +108,6 @@ Page(
       voiceInFlight: false,
       pendingFallbackClip: '',
       lastDrawTs: 0,
-      lastArrowDrawTs: 0,
       widgets: {}
     },
 
@@ -120,6 +116,7 @@ Page(
       const gd = (app && app.globalData) || {}
       this.state.dest = gd.selectedDestination || null
       this.state.travelMode = gd.travelMode || 'moto'
+
       if (gd.voiceLang && VOICE_MODES.includes(gd.voiceLang)) {
         this.state.voiceLang = gd.voiceLang
       } else {
@@ -128,15 +125,16 @@ Page(
           if (VOICE_MODES.includes(saved)) this.state.voiceLang = saved
         } catch (_) {}
       }
-      if (gd.lastFix) {
-        this.state.gpsFix = gd.lastFix
-        this.state.snappedFix = gd.lastFix
+
+      if (gd.lastFix && typeof gd.lastFix.lat === 'number' && typeof gd.lastFix.lng === 'number') {
+        this.state.gpsFix = { lat: gd.lastFix.lat, lng: gd.lastFix.lng }
+        this.state.snappedFix = { lat: gd.lastFix.lat, lng: gd.lastFix.lng }
       } else {
         try {
           const savedFix = storage.getItem('tg_nav_last_fix')
           if (savedFix && typeof savedFix.lat === 'number' && typeof savedFix.lng === 'number') {
-            this.state.gpsFix = savedFix
-            this.state.snappedFix = savedFix
+            this.state.gpsFix = { lat: savedFix.lat, lng: savedFix.lng }
+            this.state.snappedFix = { lat: savedFix.lat, lng: savedFix.lng }
           }
         } catch (_) {}
       }
@@ -170,7 +168,7 @@ Page(
       }
     },
 
-    // 0ms offline playback from assets/balance/voice/<clip>
+    // 0ms offline playback from assets/balance/voice/<clip> (zero BLE interference)
     playBundledVoice(clipName) {
       if (!this.player || !clipName || this.state.voiceLang === 'off') return
       try {
@@ -197,9 +195,13 @@ Page(
       } catch (_) {}
     },
 
-    requestVoiceSpeak(text, lang, force, fallbackClip) {
+    // On-demand TTS (only invoked when user taps Top HUD so it never clogs map BLE transfers)
+    requestVoiceSpeak(text, lang, fallbackClip) {
       if (!text || this.state.voiceLang === 'off') return
-      if (this.state.voiceInFlight && !force) return
+      if (this.state.voiceInFlight || this.state.mapFetchInFlight) {
+        if (fallbackClip) this.playBundledVoice(fallbackClip)
+        return
+      }
       this.state.voiceInFlight = true
       this.state.pendingFallbackClip = fallbackClip || ''
       const useLang = lang === 'en' || lang === 'th' ? lang : this.state.voiceLang
@@ -207,10 +209,7 @@ Page(
       this.request(
         {
           method: 'FETCH_VOICE_AUDIO',
-          params: {
-            text,
-            lang: useLang
-          }
+          params: { text, lang: useLang }
         },
         { timeout: 6000 }
       )
@@ -239,7 +238,7 @@ Page(
         return
       }
 
-      // 0. Solid dark backdrop so dragging/panning mapImg cleanly erases exposed edges (no ghost trails)
+      // 0. Solid dark backdrop
       createWidget(widget.FILL_RECT, {
         x: 0,
         y: 0,
@@ -248,34 +247,26 @@ Page(
         color: 0x060b16
       })
 
-      // 1. Vector Canvas Layer
+      // 1. Vector Canvas Layer (ONLY visible & drawn when style === 'vec')
       this.state.widgets.canvas = createWidget(widget.CANVAS, {
         x: 0,
         y: 0,
         w: SCREEN_W,
         h: SCREEN_H
       })
+      this.state.widgets.canvas.setProperty(prop.VISIBLE, false)
 
-      // 2. Real Map Image Layer (480x480)
+      // 2. Real Map Image Layer (fixed 480x480; single green arrow is baked inside the PNG by server)
       this.state.widgets.mapImg = createWidget(widget.IMG, {
-        x: MAP_BASE_OFFSET,
-        y: MAP_BASE_OFFSET,
+        x: 0,
+        y: 0,
         w: MAP_IMG_SIZE,
         h: MAP_IMG_SIZE,
         src: ''
       })
       this.state.widgets.mapImg.setProperty(prop.VISIBLE, false)
 
-      // 3. Live 4Hz Compass Arrow Overlay (shown when centered on live GPS)
-      this.state.widgets.arrowCanvas = createWidget(widget.CANVAS, {
-        x: MAP_CX - 28,
-        y: MAP_CY - 28,
-        w: 56,
-        h: 56
-      })
-      this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, false)
-
-      // 3b. Full-screen transparent map drag layer (sits below all HUD buttons)
+      // 3. Full-screen transparent drag layer (sits below all HUD buttons)
       const touchLayer = createWidget(widget.IMG, {
         x: 0,
         y: 0,
@@ -285,52 +276,26 @@ Page(
       })
       touchLayer.addEventListener(event.CLICK_DOWN, (info) => {
         if (!info || typeof info.x !== 'number') return
-        this.state.isDragging = true
-        this.state.dragMoved = false
+        this.state.dragActive = true
         this.state.dragStartX = info.x
         this.state.dragStartY = info.y
-        this.state.dragBaseImgX = this.state.mapImgX
-        this.state.dragBaseImgY = this.state.mapImgY
-        this.state.lastDragMoveTs = 0
         // Keep left-bezel swipe-right-to-exit working; block it when dragging inside the map
         this.state.suppressSwipeBack = info.x >= 44
       })
-      touchLayer.addEventListener(event.MOVE, (info) => {
-        if (!this.state.isDragging || !info || typeof info.x !== 'number') return
-        const dx = info.x - this.state.dragStartX
-        const dy = info.y - this.state.dragStartY
-        if (!this.state.dragMoved && Math.abs(dx) < 10 && Math.abs(dy) < 10) return
-        this.state.dragMoved = true
-
-        const now = Date.now()
-        if (now - this.state.lastDragMoveTs < 65) return
-        this.state.lastDragMoveTs = now
-
-        if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg && this.state.widgets.mapImg) {
-          const nx = Math.max(-220, Math.min(220, Math.round(this.state.dragBaseImgX + dx)))
-          const ny = Math.max(-220, Math.min(220, Math.round(this.state.dragBaseImgY + dy)))
-          this.state.mapImgX = nx
-          this.state.mapImgY = ny
-          this.state.widgets.mapImg.setProperty(prop.MORE, { x: nx, y: ny })
-          this.hideLiveArrow()
-        }
-      })
       touchLayer.addEventListener(event.CLICK_UP, (info) => {
-        if (!this.state.isDragging) return
-        const moved = this.state.dragMoved
+        if (!this.state.dragActive) return
         const endX = info && typeof info.x === 'number' ? info.x : this.state.dragStartX
         const endY = info && typeof info.y === 'number' ? info.y : this.state.dragStartY
         const dx = endX - this.state.dragStartX
         const dy = endY - this.state.dragStartY
-        this.state.isDragging = false
-        this.state.dragMoved = false
+        this.state.dragActive = false
         this.state.suppressSwipeBack = false
-        if (moved && (Math.abs(dx) >= 8 || Math.abs(dy) >= 8)) {
+        if (Math.sqrt(dx * dx + dy * dy) >= DRAG_MIN_PX) {
           this.commitMapDrag(dx, dy)
         }
       })
 
-      // 4. Top Turn-by-Turn HUD (tap to speak current instruction + refresh)
+      // 4. Top Turn-by-Turn HUD (tap to speak road name + force route/map refresh)
       createWidget(widget.FILL_RECT, {
         x: 74,
         y: 18,
@@ -387,13 +352,13 @@ Page(
       })
       topHit.addEventListener(event.CLICK_UP, () => {
         if (this.state.voiceLang !== 'off' && this.state.currentVoicePrompt) {
-          this.requestVoiceSpeak(this.state.currentVoicePrompt, this.state.voiceLang, true, '')
+          this.requestVoiceSpeak(this.state.currentVoicePrompt, this.state.voiceLang, '')
         }
         this.syncNavUpdate(true)
-        this.requestMapTile(true)
+        this.queueMapTile(true)
       })
 
-      // 5. Left Controls: Zoom + / - (shifted inward away from swipe-back bezel) & Speedometer
+      // 5. Left Controls: Zoom + / - & Speedometer
       createWidget(widget.BUTTON, {
         x: 28,
         y: 144,
@@ -455,7 +420,7 @@ Page(
         text: 'km/h'
       })
 
-      // 6. Right Controls: Map Style, Voice Language (TH/EN/MUTE), Orientation
+      // 6. Right Controls: Map Style, Voice Language (TH/EN/MUTE), Orientation (N-UP/HDG)
       this.state.widgets.styleBtn = createWidget(widget.BUTTON, {
         x: 398,
         y: 148,
@@ -494,7 +459,7 @@ Page(
         press_color: 0x334155,
         color: 0x38bdf8,
         text_size: 18,
-        text: 'HDG',
+        text: this.state.headingUp ? 'HDG' : 'N-UP',
         click_func: () => this.toggleOrientation()
       })
 
@@ -544,7 +509,7 @@ Page(
         text_size: 16,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
-        text: `${STYLE_LABELS[this.currentStyle()]} · Z${this.activeTileZoom()} · ${this.state.travelMode.toUpperCase()}`
+        text: `${STYLE_LABELS[this.currentStyle()]} · Z${this.activeTileZoom()} · LOAD`
       })
 
       try {
@@ -566,13 +531,13 @@ Page(
         })
       } catch (_) {}
 
-      this.drawMap()
+      this.syncLayerVisibility()
       if (this.state.gpsFix) {
-        // Wait for syncNavUpdate to return session_id so the first map always includes the route
+        // Compute route session first so the initial map PNG includes the full cyan route
         this.syncNavUpdate(true)
-      } else if (this.currentStyle() !== 'vec' && this.state.dest) {
-        // Show destination map preview immediately while waiting for indoor GPS lock
-        this.requestMapTile(true)
+      } else {
+        // Indoors / no GPS fix yet: show destination map preview right away
+        this.queueMapTile(true)
       }
     },
 
@@ -587,20 +552,40 @@ Page(
       return TILE_ZOOMS[this.state.zoomIdx] || 16
     },
 
-    updateExploreBtn() {
-      if (!this.state.widgets.exploreBtn) return
-      if (this.state.freePan || this.state.overviewMode) {
-        this.state.widgets.exploreBtn.setProperty(prop.MORE, {
-          normal_color: 0xd97706,
-          color: 0xffffff
-        })
-        this.state.widgets.exploreBtn.setProperty(prop.TEXT, 'LIVE')
+    // Strictly enforce mutually exclusive map layers (real PNG vs vector canvas)
+    syncLayerVisibility() {
+      const isVec = this.currentStyle() === 'vec'
+      const canvas = this.state.widgets.canvas
+      const mapImg = this.state.widgets.mapImg
+
+      if (isVec) {
+        if (mapImg) mapImg.setProperty(prop.VISIBLE, false)
+        if (canvas) {
+          canvas.setProperty(prop.VISIBLE, true)
+          this.drawVectorMap()
+        }
       } else {
-        this.state.widgets.exploreBtn.setProperty(prop.MORE, {
-          normal_color: 0x1e293b,
-          color: 0x38bdf8
-        })
-        this.state.widgets.exploreBtn.setProperty(prop.TEXT, 'ALL')
+        if (canvas) {
+          try {
+            canvas.clear({ x: 0, y: 0, w: SCREEN_W, h: SCREEN_H })
+            canvas.setProperty(prop.VISIBLE, false)
+          } catch (_) {}
+        }
+        if (mapImg) {
+          mapImg.setProperty(prop.VISIBLE, this.state.hasRealMapImg)
+        }
+      }
+    },
+
+    updateExploreBtn() {
+      const btn = this.state.widgets.exploreBtn
+      if (!btn) return
+      if (this.state.freePan || this.state.overviewMode) {
+        btn.setProperty(prop.MORE, { normal_color: 0xd97706, color: 0xffffff })
+        btn.setProperty(prop.TEXT, 'LIVE')
+      } else {
+        btn.setProperty(prop.MORE, { normal_color: 0x1e293b, color: 0x38bdf8 })
+        btn.setProperty(prop.TEXT, 'ALL')
       }
     },
 
@@ -609,7 +594,8 @@ Page(
         this.state.panCenter ||
         this.state.tileCenterFix ||
         this.state.snappedFix ||
-        this.state.gpsFix
+        this.state.gpsFix ||
+        (this.state.dest ? { lat: this.state.dest.lat, lng: this.state.dest.lng } : null)
       if (!baseCenter) return
 
       const z = this.activeTileZoom()
@@ -626,7 +612,7 @@ Page(
             : 0
           : this.state.tileHeading || 0
 
-      // Dragging the map image by (+dx, +dy) moves the viewport center by (-dx, -dy) in screen space
+      // Dragging finger by (+dx, +dy) moves viewport center by (-dx, -dy)
       const rad = (hdg * Math.PI) / 180
       const cosH = Math.cos(rad)
       const sinH = Math.sin(rad)
@@ -649,42 +635,36 @@ Page(
       this.state.overviewMode = false
       this.state.panCenter = { lat: newLat, lng: newLng }
       this.state.panHeading = hdg
-      this.hideLiveArrow()
       this.updateExploreBtn()
       this.updateBottomSub()
 
       if (this.currentStyle() === 'vec') {
-        this.drawMap()
+        this.drawVectorMap()
       } else {
-        this.requestMapTile(true)
+        showToast({ content: 'Panning...' })
+        this.queueMapTile(true)
       }
     },
 
     toggleOverviewOrRecenter() {
       if (this.state.freePan || this.state.overviewMode) {
-        // Snap back to live GPS navigation
         this.state.freePan = false
         this.state.overviewMode = false
         this.state.panCenter = null
-        this.state.panHeading = null
+        this.state.panHeading = 0
         this.state.customZoom = null
         this.updateExploreBtn()
         this.updateBottomSub()
         showToast({ content: 'Live GPS' })
 
         if (this.currentStyle() === 'vec') {
-          this.drawMap()
+          this.drawVectorMap()
         } else {
-          if (this.state.hasRealMapImg && this.state.widgets.arrowCanvas) {
-            this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, true)
-            this.drawLiveArrow()
-          }
-          this.requestMapTile(true)
+          this.queueMapTile(true)
         }
         return
       }
 
-      // Fit entire route (GPS -> Destination) in 1 tap
       const fix = this.state.snappedFix || this.state.gpsFix
       const dest = this.state.dest
       if (!fix && !dest) return
@@ -741,15 +721,14 @@ Page(
       this.state.panHeading = 0
       this.state.customZoom = fitZoom
 
-      this.hideLiveArrow()
       this.updateExploreBtn()
       this.updateBottomSub()
       showToast({ content: `Whole route (Z${fitZoom})` })
 
       if (this.currentStyle() === 'vec') {
-        this.drawMap()
+        this.drawVectorMap()
       } else {
-        this.requestMapTile(true)
+        this.queueMapTile(true)
       }
     },
 
@@ -767,9 +746,9 @@ Page(
 
       if (this.state.widgets.voiceBtn) {
         this.state.widgets.voiceBtn.setProperty(prop.MORE, {
-          text: VOICE_LABELS[next],
           normal_color: next === 'off' ? 0x334155 : 0x059669
         })
+        this.state.widgets.voiceBtn.setProperty(prop.TEXT, VOICE_LABELS[next])
       }
 
       this.request({
@@ -782,8 +761,111 @@ Page(
       } else {
         showToast({ content: next === 'th' ? 'Voice: ไทย' : 'Voice: English' })
         this.playBundledVoice(next === 'th' ? 'th_straight.mp3' : 'en_straight.mp3')
-        this.syncNavUpdate(false)
       }
+    },
+
+    // Single-flight queue: at most 1 BLE map transfer runs at a time; newer requests wait cleanly
+    queueMapTile(force) {
+      if (this.currentStyle() === 'vec') return
+      const now = Date.now()
+      if (this.state.mapFetchInFlight) {
+        if (now - this.state.lastMapFetchTs > MAP_WATCHDOG_MS) {
+          this.state.mapFetchInFlight = false
+        } else {
+          if (force) this.state.pendingMapReload = true
+          return
+        }
+      }
+      this.sendMapTileRequest()
+    },
+
+    flushPendingMapReload() {
+      if (this.state.pendingMapReload && this.currentStyle() !== 'vec') {
+        this.state.pendingMapReload = false
+        this.sendMapTileRequest()
+      }
+    },
+
+    sendMapTileRequest() {
+      const style = this.currentStyle()
+      if (style === 'vec') return
+
+      const liveFix = this.state.snappedFix || this.state.gpsFix
+      const destObj =
+        this.state.dest && typeof this.state.dest.lat === 'number'
+          ? { lat: this.state.dest.lat, lng: this.state.dest.lng }
+          : null
+      const centerFix =
+        (this.state.freePan || this.state.overviewMode) && this.state.panCenter
+          ? this.state.panCenter
+          : liveFix || destObj
+      if (!centerFix) return
+
+      const reqHeading = this.state.overviewMode
+        ? 0
+        : this.state.freePan
+          ? Math.round(this.state.panHeading || 0)
+          : this.state.headingUp
+            ? Math.round(this.state.headingDeg || 0)
+            : 0
+      const reqZoom = this.activeTileZoom()
+      this.state.mapReqSeq += 1
+      const reqSeq = this.state.mapReqSeq
+
+      this.state.mapFetchInFlight = true
+      this.state.pendingMapReload = false
+      this.state.mapStatusTag = 'DL...'
+      this.state.lastMapFetchTs = Date.now()
+      this.state.lastMapFetchFix = { lat: centerFix.lat, lng: centerFix.lng }
+      this.state.lastMapFetchHeading = reqHeading
+      this.updateBottomSub()
+
+      const reqParams = {
+        session_id: this.state.sessionId || '',
+        lat: centerFix.lat,
+        lng: centerFix.lng,
+        zoom: reqZoom,
+        style,
+        heading: reqHeading,
+        size: MAP_IMG_SIZE,
+        req_seq: reqSeq
+      }
+      if (liveFix) {
+        reqParams.user_lat = liveFix.lat
+        reqParams.user_lng = liveFix.lng
+        reqParams.user_heading = Math.round(this.state.headingDeg || 0)
+      }
+      if (destObj) {
+        reqParams.dest_lat = destObj.lat
+        reqParams.dest_lng = destObj.lng
+      }
+
+      this.request(
+        {
+          method: 'FETCH_MAP_TILE',
+          params: reqParams
+        },
+        { timeout: 11000 }
+      )
+        .then((res) => {
+          if (!res || !res.ok) {
+            this.state.mapFetchInFlight = false
+            const errMsg = (res && res.error) || 'err'
+            this.state.mapStatusTag = errMsg.slice(0, 12)
+            this.updateBottomSub()
+            showToast({ content: `Map: ${errMsg}` })
+            this.flushPendingMapReload()
+          } else {
+            this.state.mapStatusTag = 'TX...'
+            this.updateBottomSub()
+          }
+        })
+        .catch(() => {
+          this.state.mapFetchInFlight = false
+          this.state.mapStatusTag = 'TIMEOUT'
+          this.updateBottomSub()
+          this.flushPendingMapReload()
+        })
     },
 
     onReceivedFile(file) {
@@ -807,49 +889,32 @@ Page(
             return
           }
 
-          this.state.mapFetchInFlight = false
-          if (params.type === 'map' && this.currentStyle() !== 'vec') {
-            const rxSeq = parseInt(params.req_seq, 10) || 0
-            if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) {
-              // Ignore stale tile that finished after a newer drag/zoom
-              return
+          if (params.type === 'map') {
+            this.state.mapFetchInFlight = false
+            if (this.currentStyle() !== 'vec') {
+              const firstLoad = !this.state.hasRealMapImg
+              this.state.hasRealMapImg = true
+              this.state.mapStatusTag = this.state.overviewMode
+                ? 'ALL'
+                : this.state.freePan
+                  ? 'PAN'
+                  : 'LIVE'
+              if (this.state.lastMapFetchFix) {
+                this.state.tileCenterFix = { ...this.state.lastMapFetchFix }
+                this.state.tileZoom = parseInt(params.zoom, 10) || this.activeTileZoom()
+                this.state.tileHeading = this.state.lastMapFetchHeading || 0
+              }
+              this.syncLayerVisibility()
+              if (this.state.widgets.mapImg) {
+                this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+                this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
+              }
+              this.updateBottomSub()
+              if (firstLoad) {
+                showToast({ content: 'Map live' })
+              }
             }
-            const firstLoad = !this.state.hasRealMapImg
-            this.state.hasRealMapImg = true
-            this.state.mapStatusTag = this.state.overviewMode
-              ? 'ALL'
-              : this.state.freePan
-                ? 'PAN'
-                : 'LIVE'
-            if (this.state.lastMapFetchFix) {
-              this.state.tileCenterFix = { ...this.state.lastMapFetchFix }
-              this.state.tileZoom = parseInt(params.zoom, 10) || this.activeTileZoom()
-              this.state.tileHeading = this.state.lastMapFetchHeading || 0
-            }
-            if (this.state.widgets.canvas) {
-              this.state.widgets.canvas.clear({ x: 0, y: 0, w: SCREEN_W, h: SCREEN_H })
-              this.state.widgets.canvas.setProperty(prop.VISIBLE, false)
-            }
-            if (this.state.widgets.mapImg) {
-              this.state.mapImgX = MAP_BASE_OFFSET
-              this.state.mapImgY = MAP_BASE_OFFSET
-              this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
-              this.state.widgets.mapImg.setProperty(prop.MORE, {
-                x: MAP_BASE_OFFSET,
-                y: MAP_BASE_OFFSET,
-                src: file.filePath
-              })
-            }
-            if (this.state.freePan || this.state.overviewMode) {
-              this.hideLiveArrow()
-            } else if (this.state.widgets.arrowCanvas) {
-              this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, true)
-              this.drawLiveArrow()
-            }
-            this.updateBottomSub()
-            if (firstLoad) {
-              showToast({ content: 'Map live' })
-            }
+            this.flushPendingMapReload()
           }
         } else if (st === 'error' || st === 'canceled') {
           if (params.type === 'voice') {
@@ -858,107 +923,19 @@ Page(
               this.playBundledVoice(this.state.pendingFallbackClip)
               this.state.pendingFallbackClip = ''
             }
-          } else {
+          } else if (params.type === 'map') {
             this.state.mapFetchInFlight = false
             this.state.mapStatusTag = `TX:${st}`
             this.updateBottomSub()
+            this.flushPendingMapReload()
           }
         }
       })
     },
 
-    // Live 1Hz panning that respects both Heading-Up (rotated) and North-Up real map tiles
-    panRealMapLive() {
-      if (
-        this.currentStyle() === 'vec' ||
-        !this.state.hasRealMapImg ||
-        !this.state.tileCenterFix ||
-        !this.state.widgets.mapImg ||
-        this.state.freePan ||
-        this.state.overviewMode ||
-        this.state.isDragging
-      ) {
-        return
-      }
-      const fix = this.state.snappedFix || this.state.gpsFix
-      if (!fix) return
-      const mpp = tileMetersPerPx(this.state.tileCenterFix.lat, this.state.tileZoom)
-      if (!mpp || mpp <= 0) return
-
-      const cosLat = Math.cos((this.state.tileCenterFix.lat * Math.PI) / 180)
-      const dxPx = ((fix.lng - this.state.tileCenterFix.lng) * 111320 * cosLat) / mpp
-      const dyPx = (-(fix.lat - this.state.tileCenterFix.lat) * 110540) / mpp
-
-      const rad = ((this.state.tileHeading || 0) * Math.PI) / 180
-      const cosH = Math.cos(rad)
-      const sinH = Math.sin(rad)
-      const rx = dxPx * cosH + dyPx * sinH
-      const ry = -dxPx * sinH + dyPx * cosH
-
-      // Subtle shift opposite to user movement so map stays full-bleed until next tile arrives
-      const ox = MAP_BASE_OFFSET + Math.max(-60, Math.min(60, Math.round(-rx)))
-      const oy = MAP_BASE_OFFSET + Math.max(-60, Math.min(60, Math.round(-ry)))
-      this.state.mapImgX = ox
-      this.state.mapImgY = oy
-      this.state.widgets.mapImg.setProperty(prop.MORE, { x: ox, y: oy })
-    },
-
-    hideLiveArrow() {
-      const ac = this.state.widgets.arrowCanvas
-      if (!ac) return
-      try {
-        ac.clear({ x: 0, y: 0, w: 56, h: 56 })
-        ac.setProperty(prop.VISIBLE, false)
-      } catch (_) {}
-    },
-
-    drawLiveArrow() {
-      const ac = this.state.widgets.arrowCanvas
-      if (!ac) return
-      if (
-        this.currentStyle() === 'vec' ||
-        !this.state.hasRealMapImg ||
-        this.state.freePan ||
-        this.state.overviewMode ||
-        this.state.isDragging
-      ) {
-        this.hideLiveArrow()
-        return
-      }
-      const now = Date.now()
-      if (now - this.state.lastArrowDrawTs < 200) return
-      this.state.lastArrowDrawTs = now
-
-      ac.clear({ x: 0, y: 0, w: 56, h: 56 })
-      const cx = 28
-      const cy = 28
-      ac.drawCircle({ center_x: cx, center_y: cy, radius: 22, color: 0x0f172a })
-
-      const relDeg = this.state.headingDeg - (this.state.tileHeading || 0)
-      const rad = (relDeg - 90) * (Math.PI / 180)
-      const tipX = Math.round(cx + Math.cos(rad) * 18)
-      const tipY = Math.round(cy + Math.sin(rad) * 18)
-      const lx = Math.round(cx + Math.cos(rad + 2.45) * 14)
-      const ly = Math.round(cy + Math.sin(rad + 2.45) * 14)
-      const rx = Math.round(cx + Math.cos(rad - 2.45) * 14)
-      const ry = Math.round(cy + Math.sin(rad - 2.45) * 14)
-
-      ac.drawPoly({
-        data_array: [
-          { x: tipX, y: tipY },
-          { x: lx, y: ly },
-          { x: cx, y: cy },
-          { x: rx, y: ry }
-        ],
-        color: 0x22c55e
-      })
-    },
-
-    // Adaptive map tile refresh: fast near turns, paused while user is dragging/exploring
-    shouldRefreshMapTile(now, lat, lng, firstFix) {
+    shouldAutoRefreshMap(now, lat, lng, firstFix) {
       if (this.currentStyle() === 'vec') return false
-      if (this.state.voiceInFlight) return false
-      if (this.state.freePan || this.state.overviewMode || this.state.isDragging) return false
+      if (this.state.freePan || this.state.overviewMode || this.state.dragActive) return false
       if (firstFix || !this.state.hasRealMapImg) return true
 
       const elapsed = now - this.state.lastMapFetchTs
@@ -973,20 +950,16 @@ Page(
 
       if (
         this.state.headingUp &&
-        elapsed >= 2500 &&
-        angleDiffDeg(this.state.headingDeg, this.state.tileHeading) >= 35
+        elapsed >= 3500 &&
+        angleDiffDeg(this.state.headingDeg, this.state.tileHeading) >= 40
       ) {
         return true
       }
 
       const dTurn = this.state.nextStepDistM
-      if (dTurn <= 300) {
-        return elapsed >= 2500 && movedM >= 15
-      }
-      if (dTurn <= 800) {
-        return elapsed >= 5000 && movedM >= 40
-      }
-      return elapsed >= 9000 && movedM >= 80
+      if (dTurn <= 300) return elapsed >= 3500 && movedM >= 20
+      if (dTurn <= 800) return elapsed >= 6000 && movedM >= 45
+      return elapsed >= 10000 && movedM >= 80
     },
 
     initSensors() {
@@ -1034,6 +1007,7 @@ Page(
               this.state.prevGpsTs = now
               this.state.gpsFix = { lat, lng }
               if (!this.state.snappedFix) this.state.snappedFix = { lat, lng }
+
               if (firstFix || now - (this.lastSavedFixTs || 0) > 15000) {
                 this.lastSavedFixTs = now
                 try {
@@ -1041,19 +1015,16 @@ Page(
                 } catch (_) {}
               }
 
-              this.panRealMapLive()
-              this.drawLiveArrow()
-
-              const navInterval = this.state.nextStepDistM <= 400 ? 1500 : 3000
+              const navInterval = this.state.nextStepDistM <= 400 ? 2000 : 3500
               if (firstFix || now - this.state.lastNavSyncTs >= navInterval) {
                 this.syncNavUpdate(false)
               }
 
-              if (this.shouldRefreshMapTile(now, lat, lng, firstFix)) {
-                this.requestMapTile(false)
+              if (this.shouldAutoRefreshMap(now, lat, lng, firstFix)) {
+                this.queueMapTile(false)
               }
 
-              this.throttledDraw()
+              this.throttledVectorDraw()
             }
           }
         }
@@ -1069,8 +1040,7 @@ Page(
             if (typeof angle === 'number' && !isNaN(angle)) {
               this.state.compassReady = true
               this.state.headingDeg = angle
-              this.drawLiveArrow()
-              this.throttledDraw()
+              this.throttledVectorDraw()
             }
           }
         }
@@ -1106,21 +1076,14 @@ Page(
       if (this.state.widgets.styleBtn) {
         this.state.widgets.styleBtn.setProperty(prop.TEXT, STYLE_LABELS[style])
       }
+      this.syncLayerVisibility()
       this.updateBottomSub()
 
       if (style === 'vec') {
-        if (this.state.widgets.mapImg) {
-          this.state.widgets.mapImg.setProperty(prop.VISIBLE, false)
-        }
-        this.hideLiveArrow()
-        if (this.state.widgets.canvas) {
-          this.state.widgets.canvas.setProperty(prop.VISIBLE, true)
-        }
-        this.drawMap()
         showToast({ content: 'Vector map' })
       } else {
         showToast({ content: `Loading ${STYLE_LABELS[style]}...` })
-        this.requestMapTile(true)
+        this.queueMapTile(true)
       }
     },
 
@@ -1130,11 +1093,12 @@ Page(
         if (nextZ !== this.state.customZoom) {
           this.state.customZoom = nextZ
           this.updateBottomSub()
-          this.drawMap()
-          showToast({ content: `Zoom Z${nextZ}` })
-          if (this.currentStyle() !== 'vec') {
-            this.requestMapTile(true)
+          if (this.currentStyle() === 'vec') {
+            this.drawVectorMap()
+          } else {
+            this.queueMapTile(true)
           }
+          showToast({ content: `Zoom Z${nextZ}` })
         }
         return
       }
@@ -1143,11 +1107,12 @@ Page(
       if (next !== this.state.zoomIdx) {
         this.state.zoomIdx = next
         this.updateBottomSub()
-        this.drawMap()
-        showToast({ content: `Zoom Z${TILE_ZOOMS[next]} (${formatDistance(ZOOM_SCALES[next])})` })
-        if (this.currentStyle() !== 'vec') {
-          this.requestMapTile(true)
+        if (this.currentStyle() === 'vec') {
+          this.drawVectorMap()
+        } else {
+          this.queueMapTile(true)
         }
+        showToast({ content: `Zoom Z${TILE_ZOOMS[next]}` })
       }
     },
 
@@ -1156,108 +1121,25 @@ Page(
       if (this.state.widgets.orientBtn) {
         this.state.widgets.orientBtn.setProperty(prop.TEXT, this.state.headingUp ? 'HDG' : 'N-UP')
       }
-      this.drawMap()
-      if (this.currentStyle() !== 'vec') {
-        this.requestMapTile(true)
+      if (this.currentStyle() === 'vec') {
+        this.drawVectorMap()
+      } else {
+        this.queueMapTile(true)
       }
     },
 
     updateBottomSub() {
-      if (this.state.widgets.bottomSub) {
-        const styleLbl = STYLE_LABELS[this.currentStyle()]
-        const zLbl =
-          this.currentStyle() === 'vec'
-            ? formatDistance(ZOOM_SCALES[this.state.zoomIdx])
-            : `Z${this.activeTileZoom()}`
-        const tag =
-          this.currentStyle() === 'vec'
-            ? this.state.provider || this.state.travelMode.toUpperCase()
-            : this.state.mapStatusTag
-        this.state.widgets.bottomSub.setProperty(prop.TEXT, `${styleLbl} · ${zLbl} · ${tag}`)
-      }
-    },
-
-    requestMapTile(force) {
-      const style = this.currentStyle()
-      if (style === 'vec') return
-      if (this.state.voiceInFlight && !force) return
-
-      const liveFix = this.state.snappedFix || this.state.gpsFix
-      const fallbackDest =
-        this.state.dest && typeof this.state.dest.lat === 'number'
-          ? { lat: this.state.dest.lat, lng: this.state.dest.lng }
-          : null
-      const centerFix =
-        (this.state.freePan || this.state.overviewMode) && this.state.panCenter
-          ? this.state.panCenter
-          : liveFix || fallbackDest
-      if (!centerFix) return
-
-      const now = Date.now()
-      if (this.state.mapFetchInFlight && now - this.state.lastMapFetchTs > 12000) {
-        this.state.mapFetchInFlight = false
-      }
-      if (this.state.mapFetchInFlight && !force) return
-
-      // Keep current orientation when dragging so the route never suddenly spins; North-Up in ALL overview
-      const reqHeading = this.state.overviewMode
-        ? 0
-        : this.state.freePan && typeof this.state.panHeading === 'number'
-          ? Math.round(this.state.panHeading)
-          : this.state.headingUp
-            ? Math.round(this.state.headingDeg || 0)
-            : 0
-      const reqZoom = this.activeTileZoom()
-      this.state.mapReqSeq += 1
-      const reqSeq = this.state.mapReqSeq
-
-      this.state.mapFetchInFlight = true
-      this.state.mapStatusTag = 'DL...'
-      this.state.lastMapFetchTs = now
-      this.state.lastMapFetchFix = { lat: centerFix.lat, lng: centerFix.lng }
-      this.state.lastMapFetchHeading = reqHeading
-      this.updateBottomSub()
-
-      const reqParams = {
-        session_id: this.state.sessionId || '',
-        lat: centerFix.lat,
-        lng: centerFix.lng,
-        zoom: reqZoom,
-        style,
-        heading: reqHeading,
-        size: MAP_IMG_SIZE,
-        req_seq: reqSeq
-      }
-      // Show live green GPS pin on the server-rendered map whenever panned away or in overview
-      if ((this.state.freePan || this.state.overviewMode) && liveFix) {
-        reqParams.user_lat = liveFix.lat
-        reqParams.user_lng = liveFix.lng
-      }
-
-      this.request(
-        {
-          method: 'FETCH_MAP_TILE',
-          params: reqParams
-        },
-        { timeout: 12000 }
-      )
-        .then((res) => {
-          if (!res || !res.ok) {
-            this.state.mapFetchInFlight = false
-            const errMsg = (res && res.error) || 'err'
-            this.state.mapStatusTag = errMsg.slice(0, 14)
-            this.updateBottomSub()
-            showToast({ content: `Map: ${errMsg}` })
-          } else {
-            this.state.mapStatusTag = 'TX...'
-            this.updateBottomSub()
-          }
-        })
-        .catch(() => {
-          this.state.mapFetchInFlight = false
-          this.state.mapStatusTag = 'TIMEOUT'
-          this.updateBottomSub()
-        })
+      if (!this.state.widgets.bottomSub) return
+      const styleLbl = STYLE_LABELS[this.currentStyle()]
+      const zLbl =
+        this.currentStyle() === 'vec'
+          ? formatDistance(ZOOM_SCALES[this.state.zoomIdx])
+          : `Z${this.activeTileZoom()}`
+      const tag =
+        this.currentStyle() === 'vec'
+          ? this.state.provider || this.state.travelMode.toUpperCase()
+          : this.state.mapStatusTag
+      this.state.widgets.bottomSub.setProperty(prop.TEXT, `${styleLbl} · ${zLbl} · ${tag}`)
     },
 
     syncNavUpdate(forceReroute) {
@@ -1287,7 +1169,7 @@ Page(
           this.state.syncInFlight = false
           if (!res || !res.ok) {
             if (!this.state.hasRealMapImg && this.currentStyle() !== 'vec') {
-              this.requestMapTile(true)
+              this.queueMapTile(true)
             }
             return
           }
@@ -1295,15 +1177,10 @@ Page(
           const hadSession = Boolean(this.state.sessionId)
           if (res.session_id) this.state.sessionId = res.session_id
           if (res.provider) this.state.provider = res.provider
-          this.state.isDirect = Boolean(res.is_direct)
-
-          if (res.voice_prompt) {
-            this.state.currentVoicePrompt = res.voice_prompt
-          }
+          if (res.voice_prompt) this.state.currentVoicePrompt = res.voice_prompt
 
           if (typeof res.snapped_lat === 'number' && typeof res.snapped_lng === 'number') {
             this.state.snappedFix = { lat: res.snapped_lat, lng: res.snapped_lng }
-            this.panRealMapLive()
           }
 
           if (Array.isArray(res.points) && res.points.length >= 2) {
@@ -1357,6 +1234,7 @@ Page(
             )
           }
 
+          // Use 0ms offline bundled clips for automatic cues so BLE stays 100% free for map tiles
           if (
             this.state.voiceLang !== 'off' &&
             res.voice_cue &&
@@ -1364,31 +1242,26 @@ Page(
             res.voice_cue.key !== this.state.lastVoiceCueKey
           ) {
             this.state.lastVoiceCueKey = res.voice_cue.key
-            const vc = res.voice_cue
-            if (vc.clip && (!vc.prefer_stream || !this.state.hasRealMapImg)) {
-              // On initial load, use 0ms bundled clip so BLE stays 100% free for the first map
-              this.playBundledVoice(vc.clip)
-            } else if (vc.text && this.state.hasRealMapImg) {
-              this.requestVoiceSpeak(vc.text, vc.lang, false, vc.clip || '')
+            if (res.voice_cue.clip) {
+              this.playBundledVoice(res.voice_cue.clip)
             }
           }
 
           this.updateBottomSub()
-          this.drawMap()
-
-          if (
-            this.currentStyle() !== 'vec' &&
+          if (this.currentStyle() === 'vec') {
+            this.drawVectorMap()
+          } else if (
             !this.state.freePan &&
             !this.state.overviewMode &&
-            (!this.state.hasRealMapImg || !hadSession || (res.rerouted && !this.state.voiceInFlight))
+            (!this.state.hasRealMapImg || !hadSession || res.rerouted)
           ) {
-            this.requestMapTile(true)
+            this.queueMapTile(true)
           }
         })
         .catch(() => {
           this.state.syncInFlight = false
           if (!this.state.hasRealMapImg && this.currentStyle() !== 'vec') {
-            this.requestMapTile(true)
+            this.queueMapTile(true)
           }
         })
     },
@@ -1403,24 +1276,18 @@ Page(
       if (this.state.widgets.bottomMain) this.state.widgets.bottomMain.setProperty(prop.TEXT, text)
     },
 
-    throttledDraw() {
-      if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) return
+    throttledVectorDraw() {
+      if (this.currentStyle() !== 'vec') return
       const now = Date.now()
-      if (now - this.state.lastDrawTs < 200) return
+      if (now - this.state.lastDrawTs < 250) return
       this.state.lastDrawTs = now
-      this.drawMap()
+      this.drawVectorMap()
     },
 
-    drawMap() {
+    drawVectorMap() {
+      if (this.currentStyle() !== 'vec') return
       const canvas = this.state.widgets.canvas
       if (!canvas) return
-
-      // Never draw the vector navigator underneath when a real map PNG is active
-      if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) {
-        canvas.clear({ x: 0, y: 0, w: SCREEN_W, h: SCREEN_H })
-        canvas.setProperty(prop.VISIBLE, false)
-        return
-      }
 
       canvas.clear({ x: 0, y: 0, w: SCREEN_W, h: SCREEN_H })
       canvas.drawRect({ x1: 0, y1: 0, x2: SCREEN_W, y2: SCREEN_H, color: 0x060b16 })

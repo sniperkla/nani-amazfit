@@ -111,6 +111,7 @@ impl MapRenderer {
         traveled_idx: usize,
         dest: Option<[f64; 2]>,
         user_pos: Option<[f64; 2]>,
+        user_heading_deg: Option<f64>,
     ) -> Result<Vec<u8>, String> {
         let z = zoom.clamp(3, 18);
         let map_size = out_size_req.clamp(DEFAULT_MAP_SIZE, MAX_MAP_SIZE);
@@ -172,7 +173,7 @@ impl MapRenderer {
                 };
                 let cli = client.clone();
                 set.spawn(async move {
-                    let tile_timeout = std::time::Duration::from_secs(3);
+                    let tile_timeout = std::time::Duration::from_millis(2500);
                     let mut bytes_opt = None;
                     if let Ok(resp) = cli
                         .get(&url)
@@ -323,29 +324,44 @@ impl MapRenderer {
 
         if let Some([ulat, ulng]) = user_pos {
             let (ux, uy) = project(ulat, ulng);
-            if ux >= -20.0
-                && ux <= (map_size as f32 + 20.0)
-                && uy >= -20.0
-                && uy <= (map_size as f32 + 20.0)
+            if ux >= -24.0
+                && ux <= (map_size as f32 + 24.0)
+                && uy >= -24.0
+                && uy <= (map_size as f32 + 24.0)
             {
-                if let Some(ring) = PathBuilder::from_circle(ux, uy, 12.0) {
+                // Dark halo circle + directional green navigation arrow (single source of truth)
+                if let Some(halo) = PathBuilder::from_circle(ux, uy, 18.0) {
                     let mut p = Paint::default();
-                    p.set_color(Color::from_rgba8(255, 255, 255, 255));
+                    p.set_color(Color::from_rgba8(15, 23, 42, 235));
                     p.anti_alias = true;
                     pixmap.fill_path(
-                        &ring,
+                        &halo,
                         &p,
                         tiny_skia::FillRule::Winding,
                         tiny_skia::Transform::identity(),
                         None,
                     );
                 }
-                if let Some(dot) = PathBuilder::from_circle(ux, uy, 8.0) {
+                let rel_hdg = user_heading_deg.unwrap_or(0.0) - if rotate { norm_hdg } else { 0.0 };
+                let a_rad = (rel_hdg - 90.0).to_radians() as f32;
+                let tip_x = ux + a_rad.cos() * 14.0;
+                let tip_y = uy + a_rad.sin() * 14.0;
+                let lx = ux + (a_rad + 2.45).cos() * 11.5;
+                let ly = uy + (a_rad + 2.45).sin() * 11.5;
+                let rx = ux + (a_rad - 2.45).cos() * 11.5;
+                let ry = uy + (a_rad - 2.45).sin() * 11.5;
+                let mut pb = PathBuilder::new();
+                pb.move_to(tip_x, tip_y);
+                pb.line_to(lx, ly);
+                pb.line_to(ux, uy);
+                pb.line_to(rx, ry);
+                pb.close();
+                if let Some(arrow_path) = pb.finish() {
                     let mut p = Paint::default();
                     p.set_color(Color::from_rgba8(34, 197, 94, 255));
                     p.anti_alias = true;
                     pixmap.fill_path(
-                        &dot,
+                        &arrow_path,
                         &p,
                         tiny_skia::FillRule::Winding,
                         tiny_skia::Transform::identity(),

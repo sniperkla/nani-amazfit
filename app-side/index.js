@@ -232,6 +232,10 @@ AppSideService(
       const size = (params && params.size) || 480
       const userLat = params && typeof params.user_lat === 'number' ? params.user_lat : null
       const userLng = params && typeof params.user_lng === 'number' ? params.user_lng : null
+      const userHeading =
+        params && typeof params.user_heading === 'number' ? Math.round(params.user_heading) : null
+      const destLat = params && typeof params.dest_lat === 'number' ? params.dest_lat : null
+      const destLng = params && typeof params.dest_lng === 'number' ? params.dest_lng : null
       const sessionId = (params && params.session_id) || ''
 
       mapTransferSeq = (mapTransferSeq + 1) % 6
@@ -248,6 +252,10 @@ AppSideService(
         (userLat !== null && userLng !== null
           ? `&user_lat=${encodeURIComponent(userLat)}&user_lng=${encodeURIComponent(userLng)}`
           : '') +
+        (userHeading !== null ? `&user_heading=${encodeURIComponent(userHeading)}` : '') +
+        (destLat !== null && destLng !== null
+          ? `&dest_lat=${encodeURIComponent(destLat)}&dest_lng=${encodeURIComponent(destLng)}`
+          : '') +
         (sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : '') +
         (cfg.apiKey ? `&key=${encodeURIComponent(cfg.apiKey)}` : '')
 
@@ -259,7 +267,7 @@ AppSideService(
         const dlTask = this.download(url, {
           headers: {},
           filePath: rawName,
-          timeout: 12000
+          timeout: 10000
         })
 
         dlTask.onSuccess = async (dlData) => {
