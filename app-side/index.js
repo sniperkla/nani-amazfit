@@ -297,7 +297,8 @@ AppSideService(
             const txTask = this.sendFile(sendPath, {
               type: 'map',
               style: String(style),
-              zoom: String(zoom)
+              zoom: String(zoom),
+              req_seq: String((params && params.req_seq) || 0)
             })
             if (txTask && typeof txTask.on === 'function') {
               txTask.on('change', (ev) => {

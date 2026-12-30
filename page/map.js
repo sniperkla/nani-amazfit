@@ -85,6 +85,8 @@ Page(
       freePan: false,
       overviewMode: false,
       panCenter: null,
+      panHeading: null,
+      mapReqSeq: 0,
       mapImgX: MAP_BASE_OFFSET,
       mapImgY: MAP_BASE_OFFSET,
       isDragging: false,
@@ -93,6 +95,7 @@ Page(
       dragStartY: 0,
       dragBaseImgX: MAP_BASE_OFFSET,
       dragBaseImgY: MAP_BASE_OFFSET,
+      lastDragMoveTs: 0,
       suppressSwipeBack: false,
       nextStepDistM: 9999,
       routePoints: [],
@@ -228,6 +231,15 @@ Page(
         return
       }
 
+      // 0. Solid dark backdrop so dragging/panning mapImg cleanly erases exposed edges (no ghost trails)
+      createWidget(widget.FILL_RECT, {
+        x: 0,
+        y: 0,
+        w: SCREEN_W,
+        h: SCREEN_H,
+        color: 0x060b16
+      })
+
       // 1. Vector Canvas Layer
       this.state.widgets.canvas = createWidget(widget.CANVAS, {
         x: 0,
@@ -236,7 +248,7 @@ Page(
         h: SCREEN_H
       })
 
-      // 2. Real Map Image Layer (640x640 centered at -80,-80 for smooth drag & 1Hz panning)
+      // 2. Real Map Image Layer (480x480)
       this.state.widgets.mapImg = createWidget(widget.IMG, {
         x: MAP_BASE_OFFSET,
         y: MAP_BASE_OFFSET,
@@ -271,6 +283,7 @@ Page(
         this.state.dragStartY = info.y
         this.state.dragBaseImgX = this.state.mapImgX
         this.state.dragBaseImgY = this.state.mapImgY
+        this.state.lastDragMoveTs = 0
         // Keep left-bezel swipe-right-to-exit working; block it when dragging inside the map
         this.state.suppressSwipeBack = info.x >= 44
       })
@@ -278,12 +291,16 @@ Page(
         if (!this.state.isDragging || !info || typeof info.x !== 'number') return
         const dx = info.x - this.state.dragStartX
         const dy = info.y - this.state.dragStartY
-        if (!this.state.dragMoved && Math.abs(dx) < 8 && Math.abs(dy) < 8) return
+        if (!this.state.dragMoved && Math.abs(dx) < 10 && Math.abs(dy) < 10) return
         this.state.dragMoved = true
 
+        const now = Date.now()
+        if (now - this.state.lastDragMoveTs < 65) return
+        this.state.lastDragMoveTs = now
+
         if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg && this.state.widgets.mapImg) {
-          const nx = Math.max(-240, Math.min(240, Math.round(this.state.dragBaseImgX + dx)))
-          const ny = Math.max(-240, Math.min(240, Math.round(this.state.dragBaseImgY + dy)))
+          const nx = Math.max(-220, Math.min(220, Math.round(this.state.dragBaseImgX + dx)))
+          const ny = Math.max(-220, Math.min(220, Math.round(this.state.dragBaseImgY + dy)))
           this.state.mapImgX = nx
           this.state.mapImgY = ny
           this.state.widgets.mapImg.setProperty(prop.MORE, { x: nx, y: ny })
@@ -621,6 +638,7 @@ Page(
       this.state.freePan = true
       this.state.overviewMode = false
       this.state.panCenter = { lat: newLat, lng: newLng }
+      this.state.panHeading = hdg
       if (this.state.widgets.arrowCanvas) {
         this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, false)
       }
@@ -640,6 +658,7 @@ Page(
         this.state.freePan = false
         this.state.overviewMode = false
         this.state.panCenter = null
+        this.state.panHeading = null
         this.state.customZoom = null
         this.updateExploreBtn()
         this.updateBottomSub()
@@ -711,6 +730,7 @@ Page(
       this.state.overviewMode = true
       this.state.freePan = true
       this.state.panCenter = { lat: midLat, lng: midLng }
+      this.state.panHeading = 0
       this.state.customZoom = fitZoom
 
       if (this.state.widgets.arrowCanvas) {
@@ -783,6 +803,11 @@ Page(
 
           this.state.mapFetchInFlight = false
           if (params.type === 'map' && this.currentStyle() !== 'vec') {
+            const rxSeq = parseInt(params.req_seq, 10) || 0
+            if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) {
+              // Ignore stale tile that finished after a newer drag/zoom
+              return
+            }
             const firstLoad = !this.state.hasRealMapImg
             this.state.hasRealMapImg = true
             this.state.mapStatusTag = this.state.overviewMode
@@ -1147,12 +1172,17 @@ Page(
       }
       if (this.state.mapFetchInFlight && !force) return
 
-      // North-Up in overview / free-pan for natural phone-like browsing; Heading-Up in live nav
-      const reqHeading =
-        !this.state.freePan && !this.state.overviewMode && this.state.headingUp
-          ? Math.round(this.state.headingDeg || 0)
-          : 0
+      // Keep current orientation when dragging so the route never suddenly spins; North-Up in ALL overview
+      const reqHeading = this.state.overviewMode
+        ? 0
+        : this.state.freePan && typeof this.state.panHeading === 'number'
+          ? Math.round(this.state.panHeading)
+          : this.state.headingUp
+            ? Math.round(this.state.headingDeg || 0)
+            : 0
       const reqZoom = this.activeTileZoom()
+      this.state.mapReqSeq += 1
+      const reqSeq = this.state.mapReqSeq
 
       this.state.mapFetchInFlight = true
       this.state.mapStatusTag = 'DL...'
@@ -1168,7 +1198,8 @@ Page(
         zoom: reqZoom,
         style,
         heading: reqHeading,
-        size: MAP_IMG_SIZE
+        size: MAP_IMG_SIZE,
+        req_seq: reqSeq
       }
       // Show live green GPS pin on the server-rendered map whenever panned away or in overview
       if ((this.state.freePan || this.state.overviewMode) && liveFix) {
