@@ -302,20 +302,13 @@ impl MapRenderer {
             }
         }
 
-        // 4. Fast RGB PNG encoding (no alpha channel -> ~25% smaller BLE payload + 8x faster encode)
+        // 4. Standard 32-bit RGBA PNG (fast compression) for 100% compatibility with Zepp image.convert()
         let rgba_bytes = pixmap.take();
-        let mut rgb_bytes = Vec::with_capacity((MAP_SIZE * MAP_SIZE * 3) as usize);
-        for chunk in rgba_bytes.chunks_exact(4) {
-            rgb_bytes.push(chunk[0]);
-            rgb_bytes.push(chunk[1]);
-            rgb_bytes.push(chunk[2]);
-        }
-
         let mut png_out = Vec::with_capacity(64 * 1024);
         let encoder =
             PngEncoder::new_with_quality(&mut png_out, CompressionType::Fast, FilterType::Sub);
         encoder
-            .write_image(&rgb_bytes, MAP_SIZE, MAP_SIZE, ColorType::Rgb8.into())
+            .write_image(&rgba_bytes, MAP_SIZE, MAP_SIZE, ColorType::Rgba8.into())
             .map_err(|e| e.to_string())?;
         Ok(png_out)
     }

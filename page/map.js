@@ -1,6 +1,6 @@
 import { createWidget, widget, prop, align, text_style, event } from '@zos/ui'
 import { back } from '@zos/router'
-import { showToast } from '@zos/interaction'
+import { showToast, onDigitalCrown, offDigitalCrown } from '@zos/interaction'
 import { Geolocation, Compass, Vibrator } from '@zos/sensor'
 import { create as createMedia, id as mediaId } from '@zos/media'
 import { LocalStorage } from '@zos/storage'
@@ -64,6 +64,7 @@ Page(
       mapStyleIdx: 0,
       hasRealMapImg: false,
       mapFetchInFlight: false,
+      mapStatusTag: 'WAIT',
       lastMapFetchTs: 0,
       lastMapFetchFix: null,
       lastMapFetchHeading: 0,
@@ -294,31 +295,31 @@ Page(
         this.requestMapTile(true)
       })
 
-      // 5. Left Controls: Zoom + / - and Live Speedometer
+      // 5. Left Controls: Zoom + / - (shifted inward away from swipe-back bezel) & Speedometer
       createWidget(widget.BUTTON, {
-        x: 14,
-        y: 148,
-        w: 56,
-        h: 56,
-        radius: 28,
-        normal_color: 0x0f172a,
-        press_color: 0x334155,
-        color: 0xffffff,
-        text_size: 32,
+        x: 28,
+        y: 144,
+        w: 64,
+        h: 60,
+        radius: 30,
+        normal_color: 0x1e293b,
+        press_color: 0x0284c7,
+        color: 0x38bdf8,
+        text_size: 36,
         text: '+',
         click_func: () => this.changeZoom(-1)
       })
 
       createWidget(widget.BUTTON, {
-        x: 14,
-        y: 214,
-        w: 56,
-        h: 56,
-        radius: 28,
-        normal_color: 0x0f172a,
-        press_color: 0x334155,
-        color: 0xffffff,
-        text_size: 32,
+        x: 28,
+        y: 212,
+        w: 64,
+        h: 60,
+        radius: 30,
+        normal_color: 0x1e293b,
+        press_color: 0x0284c7,
+        color: 0x38bdf8,
+        text_size: 36,
         text: '-',
         click_func: () => this.changeZoom(1)
       })
@@ -433,6 +434,14 @@ Page(
         text: `${STYLE_LABELS[this.currentStyle()]} · Z${TILE_ZOOMS[this.state.zoomIdx]} · ${this.state.travelMode.toUpperCase()}`
       })
 
+      try {
+        this.crownCb = (key, degree) => {
+          if (degree > 0) this.changeZoom(-1)
+          else if (degree < 0) this.changeZoom(1)
+        }
+        onDigitalCrown({ callback: this.crownCb })
+      } catch (_) {}
+
       this.drawMap()
       if (this.state.gpsFix) {
         this.syncNavUpdate(true)
@@ -477,6 +486,15 @@ Page(
     },
 
     onReceivedFile(file) {
+      file.on('progress', (prog) => {
+        const params = file.params || {}
+        if (params.type === 'map' && prog && prog.data && prog.data.fileSize > 0) {
+          const pct = Math.round((prog.data.loadedSize / prog.data.fileSize) * 100)
+          this.state.mapStatusTag = `TX ${pct}%`
+          this.updateBottomSub()
+        }
+      })
+
       file.on('change', (ev) => {
         const st = ev && ev.data && ev.data.readyState
         const params = file.params || {}
@@ -492,6 +510,7 @@ Page(
           if (params.type === 'map' && this.currentStyle() !== 'vec') {
             const firstLoad = !this.state.hasRealMapImg
             this.state.hasRealMapImg = true
+            this.state.mapStatusTag = 'LIVE'
             if (this.state.lastMapFetchFix) {
               this.state.tileCenterFix = { ...this.state.lastMapFetchFix }
               this.state.tileZoom = parseInt(params.zoom, 10) || TILE_ZOOMS[this.state.zoomIdx]
@@ -512,6 +531,7 @@ Page(
               this.state.widgets.arrowCanvas.setProperty(prop.VISIBLE, true)
               this.drawLiveArrow()
             }
+            this.updateBottomSub()
             if (firstLoad) {
               showToast({ content: 'Map live' })
             }
@@ -525,6 +545,8 @@ Page(
             }
           } else {
             this.state.mapFetchInFlight = false
+            this.state.mapStatusTag = `TX:${st}`
+            this.updateBottomSub()
           }
         }
       })
@@ -768,6 +790,7 @@ Page(
         this.state.zoomIdx = next
         this.updateBottomSub()
         this.drawMap()
+        showToast({ content: `Zoom Z${TILE_ZOOMS[next]} (${formatDistance(ZOOM_SCALES[next])})` })
         if (this.currentStyle() !== 'vec') {
           this.requestMapTile(true)
         }
@@ -792,7 +815,10 @@ Page(
           this.currentStyle() === 'vec'
             ? formatDistance(ZOOM_SCALES[this.state.zoomIdx])
             : `Z${TILE_ZOOMS[this.state.zoomIdx]}`
-        const tag = this.state.provider || this.state.travelMode.toUpperCase()
+        const tag =
+          this.currentStyle() === 'vec'
+            ? this.state.provider || this.state.travelMode.toUpperCase()
+            : this.state.mapStatusTag
         this.state.widgets.bottomSub.setProperty(prop.TEXT, `${styleLbl} · ${zLbl} · ${tag}`)
       }
     },
@@ -803,13 +829,20 @@ Page(
       if (this.state.voiceInFlight && !force) return
       const fix = this.state.snappedFix || this.state.gpsFix
       if (!fix) return
+
+      const now = Date.now()
+      if (this.state.mapFetchInFlight && now - this.state.lastMapFetchTs > 12000) {
+        this.state.mapFetchInFlight = false
+      }
       if (this.state.mapFetchInFlight && !force) return
 
       const reqHeading = this.state.headingUp ? Math.round(this.state.headingDeg || 0) : 0
       this.state.mapFetchInFlight = true
-      this.state.lastMapFetchTs = Date.now()
+      this.state.mapStatusTag = 'DL...'
+      this.state.lastMapFetchTs = now
       this.state.lastMapFetchFix = { lat: fix.lat, lng: fix.lng }
       this.state.lastMapFetchHeading = reqHeading
+      this.updateBottomSub()
 
       this.request(
         {
@@ -823,17 +856,24 @@ Page(
             heading: reqHeading
           }
         },
-        { timeout: 10000 }
+        { timeout: 12000 }
       )
         .then((res) => {
           if (!res || !res.ok) {
             this.state.mapFetchInFlight = false
-            const errMsg = (res && res.error) || 'map_err'
+            const errMsg = (res && res.error) || 'err'
+            this.state.mapStatusTag = errMsg.slice(0, 14)
+            this.updateBottomSub()
             showToast({ content: `Map: ${errMsg}` })
+          } else {
+            this.state.mapStatusTag = 'TX...'
+            this.updateBottomSub()
           }
         })
         .catch(() => {
           this.state.mapFetchInFlight = false
+          this.state.mapStatusTag = 'TIMEOUT'
+          this.updateBottomSub()
         })
     },
 

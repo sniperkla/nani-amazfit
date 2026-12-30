@@ -245,24 +245,30 @@ AppSideService(
         (cfg.apiKey ? `&key=${encodeURIComponent(cfg.apiKey)}` : '')
 
       const url = `${cfg.url}/v1/nav/map.png?${qs}`
+      const expectedDlPath = `data://download/${rawName}`
+      const targetPath = `data://download/${convName}`
 
       try {
         const dlTask = this.download(url, {
+          headers: {},
           filePath: rawName,
-          timeout: 10000
+          timeout: 12000
         })
 
         dlTask.onSuccess = async (dlData) => {
           try {
+            // Use official Zepp data://download/<name> path (raw OS paths break image.convert)
             const downloadedPath =
-              (dlData && dlData.filePath) || `data://download/${rawName}`
-            const targetPath = `data://download/${convName}`
-            const convRes = await this.convert({
+              dlData && typeof dlData.filePath === 'string' && dlData.filePath.startsWith('data://')
+                ? dlData.filePath
+                : expectedDlPath
+
+            await this.convert({
               filePath: downloadedPath,
               targetFilePath: targetPath
             })
-            const sendPath = (convRes && convRes.filePath) || targetPath
-            const txTask = this.sendFile(sendPath, {
+
+            const txTask = this.sendFile(targetPath, {
               type: 'map',
               style: String(style),
               zoom: String(zoom)
@@ -274,18 +280,18 @@ AppSideService(
                 }
               })
             }
-            res(null, { ok: true, queued: true, sendPath })
+            res(null, { ok: true, queued: true, sendPath: targetPath })
           } catch (err) {
-            res(null, { ok: false, error: `convert: ${err && err.message ? err.message : err}` })
+            res(null, { ok: false, error: `conv:${err && err.message ? err.message : err}` })
           }
         }
 
         dlTask.onFail = (failData) => {
           const code = failData && (failData.code || failData.status || failData.message)
-          res(null, { ok: false, error: `dl_fail: ${code || 'network'}` })
+          res(null, { ok: false, error: `dl:${code || 'net'}` })
         }
       } catch (err) {
-        res(null, { ok: false, error: String(err && err.message ? err.message : err) })
+        res(null, { ok: false, error: `ex:${err && err.message ? err.message : err}` })
       }
     },
 
