@@ -11,6 +11,7 @@ import {
 import { Geolocation, Compass, Vibrator } from '@zos/sensor'
 import { create as createMedia, id as mediaId } from '@zos/media'
 import { LocalStorage } from '@zos/storage'
+import { notify as sendWatchNotify, cancel as cancelWatchNotify } from '@zos/notification'
 import {
   setPageBrightTime,
   resetPageBrightTime,
@@ -134,6 +135,7 @@ Page(
       syncInFlight: false,
       lastNavSyncTs: 0,
       arrivedNotified: false,
+      lastTurn200Key: '',
       lastTurnAlertKey: '',
       lastVoiceCueKey: '',
       currentVoicePrompt: '',
@@ -1605,6 +1607,7 @@ Page(
             this.state.nextStepDistM = 0
             if (!this.state.arrivedNotified) {
               this.state.arrivedNotified = true
+              this.pushTurnNotification('★ Arrived!', this.state.dest.name || 'Destination', 3)
               this.pulseVibrate()
               showToast({ content: `Arrived: ${this.state.dest.name}` })
             }
@@ -1618,10 +1621,21 @@ Page(
               const arrow = maneuverArrow(ns.type, ns.mod)
               const label = maneuverLabel(ns.type, ns.mod, ns.name)
               this.setTopHud(arrow, formatDistance(ns.distance_m), label)
-              if (ns.distance_m <= 50) {
-                const key = `${ns.type}_${ns.mod}_${ns.name}`
-                if (key !== this.state.lastTurnAlertKey) {
-                  this.state.lastTurnAlertKey = key
+
+              const stepKey = `${ns.type}_${ns.mod}_${ns.name}`
+              const isTurnAction = this.isActionableTurn(ns.type, ns.mod)
+              if (isTurnAction && ns.distance_m <= 220 && ns.distance_m > 70) {
+                if (stepKey !== this.state.lastTurn200Key) {
+                  this.state.lastTurn200Key = stepKey
+                  const distTxt = formatDistance(ns.distance_m)
+                  this.pushTurnNotification(`${arrow} ${distTxt} · ${label}`, ns.name || this.state.dest.name || 'Next turn', 5)
+                  this.pulseVibrate()
+                }
+              } else if (ns.distance_m <= 60) {
+                if (stepKey !== this.state.lastTurnAlertKey) {
+                  this.state.lastTurnAlertKey = stepKey
+                  const distTxt = formatDistance(ns.distance_m)
+                  this.pushTurnNotification(`${arrow} NOW (${distTxt}) · ${label}`, ns.name || this.state.dest.name || 'Turn now', 3)
                   this.pulseVibrate()
                 }
               }
@@ -1720,6 +1734,36 @@ Page(
       }
     },
 
+    isActionableTurn(type, mod) {
+      const t = String(type || '').toLowerCase()
+      const m = String(mod || '').toLowerCase()
+      if (t === 'depart') return false
+      if (m === 'straight' && (t === 'continue' || t === 'new name' || t === '')) return false
+      return true
+    },
+
+    clearTurnNotification() {
+      if (this.lastNotifId) {
+        try {
+          cancelWatchNotify(this.lastNotifId)
+        } catch (_) {}
+        this.lastNotifId = 0
+      }
+    },
+
+    pushTurnNotification(title, content, vibrateMode) {
+      this.clearTurnNotification()
+      try {
+        const nid = sendWatchNotify({
+          title: String(title || 'TG Nav').slice(0, 48),
+          content: String(content || '').slice(0, 80),
+          actions: [{ text: 'Map', file: 'page/map' }],
+          vibrate: typeof vibrateMode === 'number' ? vibrateMode : 5
+        })
+        if (nid) this.lastNotifId = nid
+      } catch (_) {}
+    },
+
     setWrongWayAlert(active, detailText, isUturn) {
       const on = Boolean(active)
       if (on) {
@@ -1749,6 +1793,7 @@ Page(
         }
 
         if (!wasOn) {
+          this.pushTurnNotification('↺ WRONG WAY', detailText || 'Turn back onto route', 5)
           this.pulseVibrate()
         }
         if (!this.wrongWayVibTimer) {
@@ -1971,6 +2016,7 @@ Page(
 
     onDestroy() {
       this.destroyed = true
+      this.clearTurnNotification()
       this.clearMapWatchdog()
       this.clearMapRetry()
       if (this.keepAliveTimer) {
