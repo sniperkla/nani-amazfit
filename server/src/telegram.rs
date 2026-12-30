@@ -152,6 +152,61 @@ async fn send_reply(client: &Client, token: &str, chat_id: i64, text: &str) {
         .await;
 }
 
+async fn send_location_pin(client: &Client, token: &str, chat_id: i64, lat: f64, lng: f64) {
+    let url = format!("https://api.telegram.org/bot{}/sendLocation", token);
+    let _ = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "chat_id": chat_id,
+            "latitude": lat,
+            "longitude": lng
+        }))
+        .send()
+        .await;
+}
+
+async fn send_destination_summary(
+    db: &Database,
+    client: &Client,
+    token: &str,
+    chat_id: i64,
+    dest_id: &str,
+    name: &str,
+    lat: f64,
+    lng: f64,
+    source: &str,
+    send_map_preview: bool,
+) {
+    let mode = db
+        .get_kv("travel_mode")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "moto".to_string());
+    let (mode_icon, mode_label) = match mode.as_str() {
+        "foot" => ("🚶", "Walk (foot)"),
+        "driving" => ("🚗", "Car (driving)"),
+        _ => ("🏍", "Motorbike (moto)"),
+    };
+
+    let list = db.list_destinations(25).unwrap_or_default();
+    let total = list.len();
+    let slot = list
+        .iter()
+        .position(|d| d.id == dest_id)
+        .map(|i| i + 1)
+        .unwrap_or(1);
+
+    let summary = format!(
+        "✅ Destination Set — TG Nav\n\n📍 Place: {}\n🧭 Coords: {:.5}, {:.5}\n{} Mode: {}\n🏷 Source: {}\n📋 Saved: #{} of {} places\n\nQuick: /fav {} · /del {} · /mode moto|car|walk\nReady on your Amazfit Balance (tap Refresh List).",
+        name, lat, lng, mode_icon, mode_label, source, slot, total, slot, slot
+    );
+
+    send_reply(client, token, chat_id, &summary).await;
+    if send_map_preview {
+        send_location_pin(client, token, chat_id, lat, lng).await;
+    }
+}
+
 async fn handle_message(
     cfg: &Config,
     db: &Database,
@@ -178,14 +233,17 @@ async fn handle_message(
                 .unwrap_or_else(|| format!("Pin ({:.4}, {:.4})", loc.latitude, loc.longitude));
             match db.add_destination(&name, loc.latitude, loc.longitude, "PIN") {
                 Ok(dest) => {
-                    send_reply(
+                    send_destination_summary(
+                        db,
                         client,
                         token,
                         chat_id,
-                        &format!(
-                            "Added to TG Nav: {}\n({:.5}, {:.5})\nReady on your Amazfit Balance.",
-                            dest.name, dest.lat, dest.lng
-                        ),
+                        &dest.id,
+                        &dest.name,
+                        dest.lat,
+                        dest.lng,
+                        "PIN",
+                        false,
                     )
                     .await;
                 }
@@ -300,14 +358,17 @@ async fn handle_message(
     match parse_user_text(client, trimmed).await {
         Some(loc) => match db.add_destination(&loc.name, loc.lat, loc.lng, loc.source) {
             Ok(dest) => {
-                send_reply(
+                send_destination_summary(
+                    db,
                     client,
                     token,
                     chat_id,
-                    &format!(
-                        "Added to TG Nav: {}\n({:.5}, {:.5}) [{}]\nReady on your Amazfit Balance.",
-                        dest.name, dest.lat, dest.lng, dest.source
-                    ),
+                    &dest.id,
+                    &dest.name,
+                    dest.lat,
+                    dest.lng,
+                    &dest.source,
+                    true,
                 )
                 .await;
             }
