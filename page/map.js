@@ -15,7 +15,10 @@ import {
   setPageBrightTime,
   resetPageBrightTime,
   pauseDropWristScreenOff,
-  resetDropWristScreenOff
+  resetDropWristScreenOff,
+  pausePalmScreenOff,
+  resetPalmScreenOff,
+  setWakeUpRelaunch
 } from '@zos/display'
 import { BasePage } from '@zeppos/zml/base-page'
 import {
@@ -114,8 +117,17 @@ Page(
       dragStartY: 0,
       suppressSwipeBack: false,
       exitConfirmOpen: false,
-      // Route & Voice state
+      // Route, Wrong-Way & Voice state
       nextStepDistM: 9999,
+      offRouteM: 0,
+      gpsMoveBearing: null,
+      wrongWayAlert: false,
+      wrongWayStreak: 0,
+      wrongWayMutedUntil: 0,
+      lastWrongWayVoiceTs: 0,
+      lastHudArrow: '↑',
+      lastHudDist: 'Routing...',
+      lastHudRoad: '',
       routePoints: [],
       traveledIdx: 0,
       provider: '',
@@ -136,7 +148,17 @@ Page(
       this.mapRetryCount = 0
       const app = getApp()
       const gd = (app && app.globalData) || {}
-      this.state.dest = gd.selectedDestination || null
+      if (gd.selectedDestination) {
+        this.state.dest = gd.selectedDestination
+        try {
+          storage.setItem('tg_nav_active_dest', gd.selectedDestination)
+        } catch (_) {}
+      } else {
+        try {
+          const restored = storage.getItem('tg_nav_active_dest')
+          if (restored && typeof restored.lat === 'number') this.state.dest = restored
+        } catch (_) {}
+      }
       this.state.travelMode = gd.travelMode || 'moto'
 
       if (gd.voiceLang && VOICE_MODES.includes(gd.voiceLang)) {
@@ -161,13 +183,34 @@ Page(
         } catch (_) {}
       }
 
-      try {
-        setPageBrightTime({ brightTime: 300000 })
-        pauseDropWristScreenOff({ duration: 300000 })
-      } catch (_) {}
-
+      this.startDisplayKeepAlive()
       this.initMediaPlayer()
       this.initSensors()
+    },
+
+    applyDisplayKeepAlive() {
+      try {
+        setPageBrightTime({ brightTime: 300000 })
+      } catch (_) {}
+      try {
+        pauseDropWristScreenOff({ duration: 0 })
+      } catch (_) {}
+      try {
+        pausePalmScreenOff({ duration: 0 })
+      } catch (_) {}
+      try {
+        setWakeUpRelaunch({ relaunch: true })
+      } catch (_) {}
+    },
+
+    startDisplayKeepAlive() {
+      this.applyDisplayKeepAlive()
+      if (this.keepAliveTimer) clearInterval(this.keepAliveTimer)
+      // Renew 5-min bright time every 2 minutes so Zepp OS never sleeps & disconnects mid-ride
+      this.keepAliveTimer = setInterval(() => {
+        if (this.destroyed) return
+        this.applyDisplayKeepAlive()
+      }, 120000)
     },
 
     initMediaPlayer() {
@@ -320,7 +363,7 @@ Page(
       })
 
       // 4. Top Turn-by-Turn HUD (tap to speak road name + force route/map refresh)
-      createWidget(widget.FILL_RECT, {
+      this.state.widgets.topHudBg = createWidget(widget.FILL_RECT, {
         x: 74,
         y: 18,
         w: 332,
@@ -375,6 +418,10 @@ Page(
         src: ''
       })
       topHit.addEventListener(event.CLICK_UP, () => {
+        if (this.state.wrongWayAlert) {
+          this.state.wrongWayMutedUntil = Date.now() + 12000
+          this.setWrongWayAlert(false)
+        }
         if (this.state.voiceLang !== 'off' && this.state.currentVoicePrompt) {
           this.requestVoiceSpeak(this.state.currentVoicePrompt, this.state.voiceLang, '')
         }
@@ -1258,13 +1305,17 @@ Page(
                     this.updateSpeedBadge()
                   }
                 }
-                if (movedM > 2.5 && !this.state.compassReady) {
-                  this.state.headingDeg = bearingDegrees(
+                if (movedM >= 3.5) {
+                  const moveBrg = bearingDegrees(
                     this.state.gpsFix.lat,
                     this.state.gpsFix.lng,
                     lat,
                     lng
                   )
+                  this.state.gpsMoveBearing = moveBrg
+                  if (!this.state.compassReady) {
+                    this.state.headingDeg = moveBrg
+                  }
                 }
               }
 
@@ -1322,6 +1373,8 @@ Page(
                   this.state.autoZoomTargetIdx = -1
                 }
               }
+
+              this.evaluateWrongWay(now)
 
               if (this.shouldAutoRefreshMap(now, lat, lng, firstFix)) {
                 this.queueMapTile(false)
@@ -1532,12 +1585,15 @@ Page(
           if (typeof res.snapped_lat === 'number' && typeof res.snapped_lng === 'number') {
             this.state.snappedFix = { lat: res.snapped_lat, lng: res.snapped_lng }
           }
+          if (typeof res.off_route_m === 'number') {
+            this.state.offRouteM = res.off_route_m
+          }
 
           if (Array.isArray(res.points) && res.points.length >= 2) {
             this.state.routePoints = res.points
             if (res.rerouted && hadSession && !forceReroute) {
-              this.pulseVibrate()
-              showToast({ content: 'Auto-rerouted' })
+              showToast({ content: 'Missed turn · Rerouting' })
+              this.setWrongWayAlert(true, 'Turn around / follow route', true)
             }
           }
           if (typeof res.traveled_idx === 'number') {
@@ -1545,6 +1601,7 @@ Page(
           }
 
           if (res.arrived) {
+            this.setWrongWayAlert(false)
             this.state.nextStepDistM = 0
             if (!this.state.arrivedNotified) {
               this.state.arrivedNotified = true
@@ -1618,9 +1675,119 @@ Page(
     },
 
     setTopHud(arrow, distText, roadText) {
+      this.state.lastHudArrow = arrow
+      this.state.lastHudDist = distText
+      this.state.lastHudRoad = roadText
+      if (this.state.wrongWayAlert) return
       if (this.state.widgets.turnArrow) this.state.widgets.turnArrow.setProperty(prop.TEXT, arrow)
       if (this.state.widgets.turnDist) this.state.widgets.turnDist.setProperty(prop.TEXT, distText)
       if (this.state.widgets.turnRoad) this.state.widgets.turnRoad.setProperty(prop.TEXT, roadText)
+    },
+
+    evaluateWrongWay(now) {
+      if (this.state.arrivedNotified || !this.state.gpsFix || this.state.routePoints.length < 2) {
+        return
+      }
+      if (now < this.state.wrongWayMutedUntil) return
+
+      const fix = this.state.gpsFix
+      const routeBrg = this.getRouteLookAheadBearing(fix)
+      const travelBrg =
+        typeof this.state.gpsMoveBearing === 'number'
+          ? this.state.gpsMoveBearing
+          : this.state.headingDeg
+      const err = angleDiffDeg(travelBrg, routeBrg)
+      const moving = this.state.speedKmh >= 6
+
+      if (this.state.offRouteM >= 35) {
+        this.state.wrongWayStreak = 2
+        this.setWrongWayAlert(true, 'Off route · Turn back', err >= 120)
+        return
+      }
+
+      if (moving && err >= 80) {
+        this.state.wrongWayStreak += 1
+        if (this.state.wrongWayStreak >= 2) {
+          this.setWrongWayAlert(true, err >= 130 ? 'Turn around (U-turn)' : 'Turn onto route', err >= 130)
+        }
+        return
+      }
+
+      this.state.wrongWayStreak = 0
+      if (this.state.wrongWayAlert && err <= 45 && this.state.offRouteM < 25) {
+        this.setWrongWayAlert(false)
+        showToast({ content: 'Back on route' })
+      }
+    },
+
+    setWrongWayAlert(active, detailText, isUturn) {
+      const on = Boolean(active)
+      if (on) {
+        const wasOn = this.state.wrongWayAlert
+        this.state.wrongWayAlert = true
+        if (this.state.widgets.topHudBg) {
+          this.state.widgets.topHudBg.setProperty(prop.COLOR, 0x991b1b)
+        }
+        if (this.state.widgets.turnArrow) {
+          this.state.widgets.turnArrow.setProperty(prop.MORE, {
+            text: isUturn ? '↺' : '!',
+            color: 0xfef08a
+          })
+        }
+        if (this.state.widgets.turnDist) {
+          this.state.widgets.turnDist.setProperty(prop.TEXT, 'WRONG WAY')
+        }
+        if (this.state.widgets.turnRoad) {
+          this.state.widgets.turnRoad.setProperty(prop.TEXT, detailText || 'Turn to route')
+        }
+
+        const now = Date.now()
+        if (this.state.voiceLang !== 'off' && now - this.state.lastWrongWayVoiceTs >= 12000) {
+          this.state.lastWrongWayVoiceTs = now
+          const prefix = this.state.voiceLang === 'en' ? 'en' : 'th'
+          this.playBundledVoice(`${prefix}_${isUturn ? 'uturn' : 'reroute'}.mp3`)
+        }
+
+        if (!wasOn) {
+          this.pulseVibrate()
+        }
+        if (!this.wrongWayVibTimer) {
+          this.wrongWayVibTimer = setInterval(() => {
+            if (this.destroyed || !this.state.wrongWayAlert) {
+              if (this.wrongWayVibTimer) {
+                clearInterval(this.wrongWayVibTimer)
+                this.wrongWayVibTimer = null
+              }
+              return
+            }
+            // Vibrate continuously every 2.2s while moving until heading matches the route
+            if (this.state.speedKmh >= 3 || this.state.offRouteM >= 35) {
+              this.pulseVibrate()
+            }
+          }, 2200)
+        }
+      } else {
+        this.state.wrongWayAlert = false
+        if (this.wrongWayVibTimer) {
+          clearInterval(this.wrongWayVibTimer)
+          this.wrongWayVibTimer = null
+        }
+        if (this.state.widgets.topHudBg) {
+          this.state.widgets.topHudBg.setProperty(prop.COLOR, 0x0f172a)
+        }
+        if (this.state.widgets.turnArrow) {
+          this.state.widgets.turnArrow.setProperty(prop.MORE, {
+            text: this.state.lastHudArrow || '↑',
+            color: 0x00e5ff
+          })
+        }
+        if (this.state.widgets.turnDist) {
+          this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
+        }
+        if (this.state.widgets.turnRoad) {
+          this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
+        }
+      }
     },
 
     setBottomMain(text) {
@@ -1806,6 +1973,14 @@ Page(
       this.destroyed = true
       this.clearMapWatchdog()
       this.clearMapRetry()
+      if (this.keepAliveTimer) {
+        clearInterval(this.keepAliveTimer)
+        this.keepAliveTimer = null
+      }
+      if (this.wrongWayVibTimer) {
+        clearInterval(this.wrongWayVibTimer)
+        this.wrongWayVibTimer = null
+      }
       if (this.zoomTimer) {
         clearTimeout(this.zoomTimer)
         this.zoomTimer = null
@@ -1817,6 +1992,8 @@ Page(
         offGesture()
       } catch (_) {}
       try {
+        setWakeUpRelaunch({ relaunch: false })
+        resetPalmScreenOff()
         resetPageBrightTime()
         resetDropWristScreenOff()
       } catch (_) {}
