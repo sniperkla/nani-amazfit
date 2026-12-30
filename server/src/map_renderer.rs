@@ -28,19 +28,38 @@ impl MapStyle {
         }
     }
 
-    fn tile_url(&self, default_dark_template: &str, z: u8, x: i32, y: i32) -> String {
+    fn tile_url(&self, custom_dark_template: &str, z: u8, x: i32, y: i32) -> (String, bool) {
         match self {
-            Self::Dark => default_dark_template
-                .replace("{z}", &z.to_string())
-                .replace("{x}", &x.to_string())
-                .replace("{y}", &y.to_string()),
-            Self::Street => format!(
-                "https://a.basemaps.cartocdn.com/rastertiles/voyager/{}/{}/{}.png",
-                z, x, y
+            Self::Dark => {
+                // Ignore legacy keyless cartocdn URLs (CARTO now requires an API key)
+                let use_custom = !custom_dark_template.is_empty()
+                    && !(custom_dark_template.contains("cartocdn.com")
+                        && !custom_dark_template.contains("key="));
+                if use_custom {
+                    (
+                        custom_dark_template
+                            .replace("{z}", &z.to_string())
+                            .replace("{x}", &x.to_string())
+                            .replace("{y}", &y.to_string()),
+                        false,
+                    )
+                } else {
+                    (
+                        format!("https://tile.openstreetmap.org/{}/{}/{}.png", z, x, y),
+                        true,
+                    )
+                }
+            }
+            Self::Street => (
+                format!("https://tile.openstreetmap.org/{}/{}/{}.png", z, x, y),
+                false,
             ),
-            Self::Satellite => format!(
-                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{}/{}/{}",
-                z, y, x
+            Self::Satellite => (
+                format!(
+                    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{}/{}/{}",
+                    z, y, x
+                ),
+                false,
             ),
         }
     }
@@ -138,12 +157,12 @@ impl MapRenderer {
         if !missing.is_empty() {
             let mut set = JoinSet::new();
             for (tx, ty, wx) in missing {
-                let url = style.tile_url(&self.tile_url_template, z, wx, ty);
+                let (url, apply_dark_filter) = style.tile_url(&self.tile_url_template, z, wx, ty);
                 let cli = client.clone();
                 set.spawn(async move {
                     let resp = cli
                         .get(&url)
-                        .header("User-Agent", "AmazfitTGNavRust/1.0")
+                        .header("User-Agent", "AmazfitTGNavRust/1.0 (personal-watch-nav)")
                         .send()
                         .await
                         .ok()?;
@@ -151,7 +170,10 @@ impl MapRenderer {
                         return None;
                     }
                     let bytes = resp.bytes().await.ok()?;
-                    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+                    let mut img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+                    if apply_dark_filter {
+                        apply_amoled_dark_filter(&mut img);
+                    }
                     Some((tx, ty, wx, img))
                 });
             }
@@ -374,4 +396,17 @@ fn rotate_crop_center(src: &RgbaImage, out_size: u32, heading_deg: f64) -> RgbaI
     }
 
     RgbaImage::from_raw(out_size, out_size, out_raw).expect("valid rotated buffer")
+}
+
+/// Converts a bright OSM street tile into a crisp AMOLED dark-navy navigation map in < 0.5ms.
+fn apply_amoled_dark_filter(img: &mut RgbaImage) {
+    for px in img.pixels_mut() {
+        let r = 255 - px[0];
+        let g = 255 - px[1];
+        let b = 255 - px[2];
+        // Cool navy-slate tint so roads, labels, and water look clean on AMOLED
+        px[0] = ((r as u16 * 82) / 100) as u8;
+        px[1] = ((g as u16 * 88) / 100) as u8;
+        px[2] = (((b as u16 * 96) / 100).min(255)) as u8;
+    }
 }

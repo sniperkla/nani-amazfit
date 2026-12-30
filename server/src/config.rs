@@ -51,9 +51,7 @@ impl Config {
             .trim_end_matches('/')
             .to_string();
 
-        let tile_url_template = env::var("TILE_URL_TEMPLATE").unwrap_or_else(|_| {
-            "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png".to_string()
-        });
+        let tile_url_template = env::var("TILE_URL_TEMPLATE").unwrap_or_default();
 
         let off_route_threshold_m = env::var("OFF_ROUTE_THRESHOLD_METERS")
             .ok()
