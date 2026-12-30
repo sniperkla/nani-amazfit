@@ -57,6 +57,17 @@ function angleDiffDeg(a, b) {
   return Math.abs((((a - b) % 360) + 540) % 360 - 180)
 }
 
+function offsetCoord(lat, lng, distM, brgDeg) {
+  const rad = (brgDeg * Math.PI) / 180
+  const dLat = (Math.cos(rad) * distM) / 110540
+  const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180))
+  const dLng = (Math.sin(rad) * distM) / (111320 * cosLat)
+  return {
+    lat: Math.max(-85, Math.min(85, lat + dLat)),
+    lng: Math.max(-180, Math.min(180, lng + dLng))
+  }
+}
+
 Page(
   BasePage({
     state: {
@@ -83,15 +94,20 @@ Page(
       mapReqSeq: 0,
       lastMapFetchTs: 0,
       lastMapFetchFix: null,
+      lastMapUserFix: null,
       lastMapFetchHeading: 0,
       tileCenterFix: null,
       tileZoom: 16,
       tileHeading: 0,
-      // Pan & Whole-Route Explore state
+      // Pan, Whole-Route & Driving Auto-Focus state
       freePan: false,
       overviewMode: false,
       panCenter: null,
       panHeading: 0,
+      lastExploreTs: 0,
+      manualZoomUntil: 0,
+      autoZoomTargetIdx: -1,
+      autoZoomTargetSince: 0,
       dragActive: false,
       dragStartX: 0,
       dragStartY: 0,
@@ -641,6 +657,7 @@ Page(
       this.state.overviewMode = false
       this.state.panCenter = { lat: newLat, lng: newLng }
       this.state.panHeading = hdg
+      this.state.lastExploreTs = Date.now()
       this.updateExploreBtn()
       this.updateBottomSub()
 
@@ -652,22 +669,50 @@ Page(
       }
     },
 
+    recenterToLive(toastText) {
+      this.state.freePan = false
+      this.state.overviewMode = false
+      this.state.panCenter = null
+      this.state.panHeading = 0
+      this.state.customZoom = null
+      this.updateExploreBtn()
+      this.updateBottomSub()
+      if (toastText) showToast({ content: toastText })
+
+      if (this.currentStyle() === 'vec') {
+        this.drawVectorMap()
+      } else {
+        this.queueMapTile(true)
+      }
+    },
+
+    getRouteLookAheadBearing(fix) {
+      const pts = this.state.routePoints
+      if (pts && pts.length >= 2) {
+        const start = Math.max(0, Math.min(this.state.traveledIdx || 0, pts.length - 1))
+        for (let i = start; i < pts.length; i++) {
+          const d = haversineDistance(fix.lat, fix.lng, pts[i][0], pts[i][1])
+          if (d >= 35) {
+            return bearingDegrees(fix.lat, fix.lng, pts[i][0], pts[i][1])
+          }
+        }
+      }
+      if (this.state.dest && typeof this.state.dest.lat === 'number') {
+        return bearingDegrees(fix.lat, fix.lng, this.state.dest.lat, this.state.dest.lng)
+      }
+      return this.state.headingDeg || 0
+    },
+
+    computeAutoDriveZoomIdx() {
+      if (this.state.nextStepDistM <= 250) return 0 // Z17: crisp intersection view
+      if (this.state.speedKmh >= 75) return 3 // Z14: highway look-ahead
+      if (this.state.speedKmh >= 45) return 2 // Z15: main road
+      return 1 // Z16: city street
+    },
+
     toggleOverviewOrRecenter() {
       if (this.state.freePan || this.state.overviewMode) {
-        this.state.freePan = false
-        this.state.overviewMode = false
-        this.state.panCenter = null
-        this.state.panHeading = 0
-        this.state.customZoom = null
-        this.updateExploreBtn()
-        this.updateBottomSub()
-        showToast({ content: 'Live GPS' })
-
-        if (this.currentStyle() === 'vec') {
-          this.drawVectorMap()
-        } else {
-          this.queueMapTile(true)
-        }
+        this.recenterToLive('Live GPS')
         return
       }
 
@@ -727,6 +772,7 @@ Page(
       this.state.panCenter = { lat: midLat, lng: midLng }
       this.state.panHeading = 0
       this.state.customZoom = fitZoom
+      this.state.lastExploreTs = Date.now()
 
       this.updateExploreBtn()
       this.updateBottomSub()
@@ -802,20 +848,33 @@ Page(
         this.state.dest && typeof this.state.dest.lat === 'number'
           ? { lat: this.state.dest.lat, lng: this.state.dest.lng }
           : null
-      const centerFix =
+      const reqZoom = this.activeTileZoom()
+      const lookBrg = liveFix ? this.getRouteLookAheadBearing(liveFix) : this.state.headingDeg || 0
+
+      let centerFix =
         (this.state.freePan || this.state.overviewMode) && this.state.panCenter
           ? this.state.panCenter
           : liveFix || destObj
       if (!centerFix) return
+
+      // Route-forward look-ahead in LIVE mode: put ~70% of the map ahead along the route
+      if (
+        !this.state.freePan &&
+        !this.state.overviewMode &&
+        liveFix &&
+        (this.state.routePoints.length >= 2 || this.state.speedKmh >= 5)
+      ) {
+        const lookAheadM = 28 * tileMetersPerPx(liveFix.lat, reqZoom)
+        centerFix = offsetCoord(liveFix.lat, liveFix.lng, lookAheadM, lookBrg)
+      }
 
       const reqHeading = this.state.overviewMode
         ? 0
         : this.state.freePan
           ? Math.round(this.state.panHeading || 0)
           : this.state.headingUp
-            ? Math.round(this.state.headingDeg || 0)
+            ? Math.round(this.state.compassReady ? this.state.headingDeg || 0 : lookBrg)
             : 0
-      const reqZoom = this.activeTileZoom()
       this.state.mapReqSeq += 1
       const reqSeq = this.state.mapReqSeq
 
@@ -824,6 +883,7 @@ Page(
       this.state.mapStatusTag = 'DL...'
       this.state.lastMapFetchTs = Date.now()
       this.state.lastMapFetchFix = { lat: centerFix.lat, lng: centerFix.lng }
+      this.state.lastMapUserFix = liveFix ? { lat: liveFix.lat, lng: liveFix.lng } : null
       this.state.lastMapFetchHeading = reqHeading
       this.updateBottomSub()
 
@@ -840,7 +900,9 @@ Page(
       if (liveFix) {
         reqParams.user_lat = liveFix.lat
         reqParams.user_lng = liveFix.lng
-        reqParams.user_heading = Math.round(this.state.headingDeg || 0)
+        reqParams.user_heading = Math.round(
+          this.state.compassReady ? this.state.headingDeg || 0 : lookBrg
+        )
       }
       if (destObj) {
         reqParams.dest_lat = destObj.lat
@@ -946,27 +1008,21 @@ Page(
       if (firstFix || !this.state.hasRealMapImg) return true
 
       const elapsed = now - this.state.lastMapFetchTs
-      const movedM = this.state.lastMapFetchFix
-        ? haversineDistance(
-            this.state.lastMapFetchFix.lat,
-            this.state.lastMapFetchFix.lng,
-            lat,
-            lng
-          )
-        : 9999
+      const refFix = this.state.lastMapUserFix || this.state.lastMapFetchFix
+      const movedM = refFix ? haversineDistance(refFix.lat, refFix.lng, lat, lng) : 9999
 
       if (
         this.state.headingUp &&
-        elapsed >= 3500 &&
-        angleDiffDeg(this.state.headingDeg, this.state.tileHeading) >= 40
+        elapsed >= 3000 &&
+        angleDiffDeg(this.state.headingDeg, this.state.tileHeading) >= 35
       ) {
         return true
       }
 
       const dTurn = this.state.nextStepDistM
-      if (dTurn <= 300) return elapsed >= 3500 && movedM >= 20
-      if (dTurn <= 800) return elapsed >= 6000 && movedM >= 45
-      return elapsed >= 10000 && movedM >= 80
+      if (dTurn <= 300) return elapsed >= 2500 && movedM >= 15
+      if (dTurn <= 800 || this.state.speedKmh >= 30) return elapsed >= 4000 && movedM >= 35
+      return elapsed >= 6000 && movedM >= 60
     },
 
     initSensors() {
@@ -1025,6 +1081,45 @@ Page(
               const navInterval = this.state.nextStepDistM <= 400 ? 2000 : 3500
               if (firstFix || now - this.state.lastNavSyncTs >= navInterval) {
                 this.syncNavUpdate(false)
+              }
+
+              // Auto-recenter to LIVE route focus after 10s of driving if user panned or viewed ALL
+              if (
+                (this.state.freePan || this.state.overviewMode) &&
+                !this.state.dragActive &&
+                this.state.speedKmh >= 8 &&
+                now - this.state.lastExploreTs >= 10000
+              ) {
+                this.recenterToLive('Auto-focused route')
+              }
+
+              // Speed & turn-aware auto-zoom while driving (paused 25s after manual zoom)
+              if (
+                !this.state.freePan &&
+                !this.state.overviewMode &&
+                typeof this.state.customZoom !== 'number' &&
+                now >= this.state.manualZoomUntil &&
+                (this.state.speedKmh >= 5 || this.state.nextStepDistM <= 250)
+              ) {
+                const targetIdx = this.computeAutoDriveZoomIdx()
+                if (targetIdx !== this.state.zoomIdx) {
+                  if (targetIdx !== this.state.autoZoomTargetIdx) {
+                    this.state.autoZoomTargetIdx = targetIdx
+                    this.state.autoZoomTargetSince = now
+                  } else {
+                    const holdMs = targetIdx === 0 && this.state.nextStepDistM <= 250 ? 1000 : 4000
+                    if (now - this.state.autoZoomTargetSince >= holdMs) {
+                      this.state.zoomIdx = targetIdx
+                      this.state.autoZoomTargetIdx = -1
+                      this.updateBottomSub()
+                      if (this.currentStyle() !== 'vec') {
+                        this.queueMapTile(false)
+                      }
+                    }
+                  }
+                } else {
+                  this.state.autoZoomTargetIdx = -1
+                }
               }
 
               if (this.shouldAutoRefreshMap(now, lat, lng, firstFix)) {
@@ -1106,6 +1201,7 @@ Page(
     },
 
     changeZoom(delta) {
+      this.state.manualZoomUntil = Date.now() + 25000
       if (typeof this.state.customZoom === 'number') {
         const nextZ = Math.max(3, Math.min(18, this.state.customZoom - delta))
         if (nextZ !== this.state.customZoom) {
@@ -1334,16 +1430,24 @@ Page(
         return
       }
 
-      const centerObj =
+      let centerObj =
         (this.state.freePan || this.state.overviewMode) && this.state.panCenter
           ? this.state.panCenter
           : fix
-      const centerLat = centerObj.lat
-      const centerLng = centerObj.lng
       const metersPerPx =
         typeof this.state.customZoom === 'number'
-          ? tileMetersPerPx(centerLat, this.state.customZoom)
+          ? tileMetersPerPx(centerObj.lat, this.state.customZoom)
           : ZOOM_SCALES[this.state.zoomIdx] / RING_RADIUS_PX
+      if (
+        !this.state.freePan &&
+        !this.state.overviewMode &&
+        (this.state.routePoints.length >= 2 || this.state.speedKmh >= 5)
+      ) {
+        const lookBrg = this.getRouteLookAheadBearing(fix)
+        centerObj = offsetCoord(fix.lat, fix.lng, 55 * metersPerPx, lookBrg)
+      }
+      const centerLat = centerObj.lat
+      const centerLng = centerObj.lng
 
       const pts =
         this.state.routePoints.length >= 2
