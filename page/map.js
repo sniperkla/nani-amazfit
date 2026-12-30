@@ -112,6 +112,7 @@ Page(
       dragStartX: 0,
       dragStartY: 0,
       suppressSwipeBack: false,
+      exitConfirmOpen: false,
       // Route & Voice state
       nextStepDistM: 9999,
       routePoints: [],
@@ -534,8 +535,104 @@ Page(
         text: `${STYLE_LABELS[this.currentStyle()]} · Z${this.activeTileZoom()} · LOAD`
       })
 
+      // 8. Exit Confirmation Overlay (prevents accidental swipe-back while navigating)
+      const exitBlocker = createWidget(widget.IMG, {
+        x: 0,
+        y: 0,
+        w: SCREEN_W,
+        h: SCREEN_H,
+        src: ''
+      })
+      exitBlocker.addEventListener(event.CLICK_UP, () => {})
+
+      const exitScrim = createWidget(widget.FILL_RECT, {
+        x: 0,
+        y: 0,
+        w: SCREEN_W,
+        h: SCREEN_H,
+        color: 0x020617,
+        alpha: 205
+      })
+
+      const exitCard = createWidget(widget.FILL_RECT, {
+        x: 56,
+        y: 136,
+        w: 368,
+        h: 208,
+        radius: 34,
+        color: 0x0f172a
+      })
+
+      const exitTitle = createWidget(widget.TEXT, {
+        x: 72,
+        y: 156,
+        w: 336,
+        h: 40,
+        color: 0xffffff,
+        text_size: 28,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: 'Exit navigation?'
+      })
+
+      const exitSub = createWidget(widget.TEXT, {
+        x: 76,
+        y: 198,
+        w: 328,
+        h: 32,
+        color: 0x94a3b8,
+        text_size: 20,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text_style: text_style.ELLIPSIS,
+        text: this.state.dest.name || 'Current route'
+      })
+
+      const exitStayBtn = createWidget(widget.BUTTON, {
+        x: 76,
+        y: 254,
+        w: 154,
+        h: 66,
+        radius: 33,
+        normal_color: 0x1e293b,
+        press_color: 0x334155,
+        color: 0x38bdf8,
+        text_size: 24,
+        text: 'Stay',
+        click_func: () => this.setExitConfirmVisible(false)
+      })
+
+      const exitLeaveBtn = createWidget(widget.BUTTON, {
+        x: 250,
+        y: 254,
+        w: 154,
+        h: 66,
+        radius: 33,
+        normal_color: 0xdc2626,
+        press_color: 0xb91c1c,
+        color: 0xffffff,
+        text_size: 24,
+        text: 'Exit',
+        click_func: () => {
+          this.setExitConfirmVisible(false)
+          back()
+        }
+      })
+
+      this.state.widgets.exitModal = [
+        exitBlocker,
+        exitScrim,
+        exitCard,
+        exitTitle,
+        exitSub,
+        exitStayBtn,
+        exitLeaveBtn
+      ]
+      this.setExitConfirmVisible(false)
+
       try {
         this.crownCb = (key, degree) => {
+          if (this.state.exitConfirmOpen) return
           if (degree > 0) this.changeZoom(-1)
           else if (degree < 0) this.changeZoom(1)
         }
@@ -545,7 +642,13 @@ Page(
       try {
         onGesture({
           callback: (ev) => {
-            if (ev === GESTURE_RIGHT && this.state.suppressSwipeBack) {
+            if (ev === GESTURE_RIGHT) {
+              if (this.state.suppressSwipeBack) {
+                return true
+              }
+              if (!this.state.exitConfirmOpen) {
+                this.setExitConfirmVisible(true)
+              }
               return true
             }
             return false
@@ -560,6 +663,17 @@ Page(
       } else {
         // Indoors / no GPS fix yet: show destination map preview right away
         this.queueMapTile(true)
+      }
+    },
+
+    setExitConfirmVisible(visible) {
+      this.state.exitConfirmOpen = Boolean(visible)
+      const items = this.state.widgets.exitModal
+      if (!Array.isArray(items)) return
+      for (let i = 0; i < items.length; i++) {
+        try {
+          items[i].setProperty(prop.VISIBLE, this.state.exitConfirmOpen)
+        } catch (_) {}
       }
     },
 
