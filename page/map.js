@@ -30,7 +30,8 @@ import {
 
 const SCREEN_W = 480
 const SCREEN_H = 480
-const MAP_IMG_SIZE = 480
+// 256x256 upscaled by watch GPU (auto_scale) -> 3.5x faster BLE transfer & bigger readable labels
+const MAP_IMG_SIZE = 256
 const MAP_CX = 240
 const MAP_CY = 240
 const ZOOM_SCALES = [150, 350, 800, 2000, 5000, 15000]
@@ -38,6 +39,7 @@ const TILE_ZOOMS = [17, 16, 15, 14, 13, 12]
 const RING_RADIUS_PX = 180
 const MAP_WATCHDOG_MS = 8500
 const DRAG_MIN_PX = 35
+const ZOOM_DEBOUNCE_MS = 350
 
 const MAP_STYLES = ['dark', 'street', 'sat', 'vec']
 const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC' }
@@ -256,12 +258,14 @@ Page(
       })
       this.state.widgets.canvas.setProperty(prop.VISIBLE, false)
 
-      // 2. Real Map Image Layer (fixed 480x480; single green arrow is baked inside the PNG by server)
+      // 2. Real Map Image Layer (256x256 PNG hardware-upscaled to 480x480 via auto_scale)
       this.state.widgets.mapImg = createWidget(widget.IMG, {
         x: 0,
         y: 0,
-        w: MAP_IMG_SIZE,
-        h: MAP_IMG_SIZE,
+        w: SCREEN_W,
+        h: SCREEN_H,
+        auto_scale: true,
+        auto_scale_obj_fit: true,
         src: ''
       })
       this.state.widgets.mapImg.setProperty(prop.VISIBLE, false)
@@ -613,11 +617,13 @@ Page(
           : this.state.tileHeading || 0
 
       // Dragging finger by (+dx, +dy) moves viewport center by (-dx, -dy)
+      // Scale screen pixels to server map pixels when real map is auto-scaled
+      const pxScale = this.currentStyle() === 'vec' ? 1 : MAP_IMG_SIZE / SCREEN_W
       const rad = (hdg * Math.PI) / 180
       const cosH = Math.cos(rad)
       const sinH = Math.sin(rad)
-      const rx = -dx
-      const ry = -dy
+      const rx = -dx * pxScale
+      const ry = -dy * pxScale
       const worldDxPx = rx * cosH - ry * sinH
       const worldDyPx = rx * sinH + ry * cosH
 
@@ -711,7 +717,8 @@ Page(
       const cosLat = Math.max(0.1, Math.cos((midLat * Math.PI) / 180))
       const spanLatM = Math.max(150, (maxLat - minLat) * 110540)
       const spanLngM = Math.max(150, (maxLng - minLng) * 111320 * cosLat)
-      const neededMpp = Math.max(spanLatM, spanLngM) / 250
+      const fitPx = Math.round(250 * (MAP_IMG_SIZE / SCREEN_W))
+      const neededMpp = Math.max(spanLatM, spanLngM) / fitPx
       const rawZ = Math.floor(Math.log2((156543.03392 * cosLat) / neededMpp))
       const fitZoom = Math.max(3, Math.min(17, rawZ))
 
@@ -1087,6 +1094,17 @@ Page(
       }
     },
 
+    scheduleZoomTileFetch() {
+      if (this.zoomTimer) {
+        clearTimeout(this.zoomTimer)
+        this.zoomTimer = null
+      }
+      this.zoomTimer = setTimeout(() => {
+        this.zoomTimer = null
+        this.queueMapTile(true)
+      }, ZOOM_DEBOUNCE_MS)
+    },
+
     changeZoom(delta) {
       if (typeof this.state.customZoom === 'number') {
         const nextZ = Math.max(3, Math.min(18, this.state.customZoom - delta))
@@ -1096,7 +1114,7 @@ Page(
           if (this.currentStyle() === 'vec') {
             this.drawVectorMap()
           } else {
-            this.queueMapTile(true)
+            this.scheduleZoomTileFetch()
           }
           showToast({ content: `Zoom Z${nextZ}` })
         }
@@ -1110,7 +1128,7 @@ Page(
         if (this.currentStyle() === 'vec') {
           this.drawVectorMap()
         } else {
-          this.queueMapTile(true)
+          this.scheduleZoomTileFetch()
         }
         showToast({ content: `Zoom Z${TILE_ZOOMS[next]}` })
       }
@@ -1444,6 +1462,10 @@ Page(
     },
 
     onDestroy() {
+      if (this.zoomTimer) {
+        clearTimeout(this.zoomTimer)
+        this.zoomTimer = null
+      }
       try {
         offDigitalCrown()
       } catch (_) {}
