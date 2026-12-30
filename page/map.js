@@ -131,6 +131,14 @@ Page(
       if (gd.lastFix) {
         this.state.gpsFix = gd.lastFix
         this.state.snappedFix = gd.lastFix
+      } else {
+        try {
+          const savedFix = storage.getItem('tg_nav_last_fix')
+          if (savedFix && typeof savedFix.lat === 'number' && typeof savedFix.lng === 'number') {
+            this.state.gpsFix = savedFix
+            this.state.snappedFix = savedFix
+          }
+        } catch (_) {}
       }
 
       try {
@@ -563,6 +571,12 @@ Page(
       this.drawMap()
       if (this.state.gpsFix) {
         this.syncNavUpdate(true)
+        if (this.currentStyle() !== 'vec') {
+          this.requestMapTile(true)
+        }
+      } else if (this.currentStyle() !== 'vec' && this.state.dest) {
+        // Show destination map preview immediately while waiting for indoor GPS lock
+        this.requestMapTile(true)
       }
     },
 
@@ -1016,6 +1030,12 @@ Page(
               this.state.prevGpsTs = now
               this.state.gpsFix = { lat, lng }
               if (!this.state.snappedFix) this.state.snappedFix = { lat, lng }
+              if (firstFix || now - (this.lastSavedFixTs || 0) > 15000) {
+                this.lastSavedFixTs = now
+                try {
+                  storage.setItem('tg_nav_last_fix', this.state.gpsFix)
+                } catch (_) {}
+              }
 
               this.panRealMapLive()
               this.drawLiveArrow()
@@ -1161,10 +1181,14 @@ Page(
       if (this.state.voiceInFlight && !force) return
 
       const liveFix = this.state.snappedFix || this.state.gpsFix
+      const fallbackDest =
+        this.state.dest && typeof this.state.dest.lat === 'number'
+          ? { lat: this.state.dest.lat, lng: this.state.dest.lng }
+          : null
       const centerFix =
         (this.state.freePan || this.state.overviewMode) && this.state.panCenter
           ? this.state.panCenter
-          : liveFix
+          : liveFix || fallbackDest
       if (!centerFix) return
 
       const now = Date.now()

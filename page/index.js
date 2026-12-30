@@ -112,6 +112,12 @@ Page(
         if (MODES.includes(mode)) this.state.travelMode = mode
         const vLang = storage.getItem('tg_nav_voice_lang')
         if (vLang === 'th' || vLang === 'en' || vLang === 'off') this.state.voiceLang = vLang
+        const savedFix = storage.getItem('tg_nav_last_fix')
+        if (savedFix && typeof savedFix.lat === 'number' && typeof savedFix.lng === 'number') {
+          this.state.gpsFix = savedFix
+          const app = getApp()
+          if (app && app.globalData && !app.globalData.lastFix) app.globalData.lastFix = savedFix
+        }
       } catch (_) {}
     },
 
@@ -133,6 +139,9 @@ Page(
             if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng)) {
               const firstFix = !this.state.gpsFix
               this.state.gpsFix = { lat, lng }
+              try {
+                storage.setItem('tg_nav_last_fix', this.state.gpsFix)
+              } catch (_) {}
               const app = getApp()
               if (app && app.globalData) app.globalData.lastFix = this.state.gpsFix
               if (this.state.widgets.gpsBadge) {
