@@ -25,10 +25,23 @@ fn coord_patterns() -> &'static [Regex] {
             Regex::new(r"(?i)[?&](?:q|query|ll|center|destination|daddr|sll)=(-?\d+\.\d+)(?:%2C|,)\s*(-?\d+\.\d+)").unwrap(),
             Regex::new(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)").unwrap(),
             Regex::new(r"(?i)/maps/search/(-?\d+\.\d+)(?:%2C|,)\+?(-?\d+\.\d+)").unwrap(),
-            Regex::new(r"center=(-?\d+\.\d+)%2C(-?\d+\.\d+)").unwrap(),
+        ]
+    })
+}
+
+fn html_pin_coord_patterns() -> &'static [Regex] {
+    static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
+    PATS.get_or_init(|| {
+        vec![
+            Regex::new(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)").unwrap(),
             Regex::new(r"\[null,null,(-?\d+\.\d+),(-?\d+\.\d+)\]").unwrap(),
         ]
     })
+}
+
+fn trailing_postal_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s+\d{5}\s*$").unwrap())
 }
 
 fn place_name_regex() -> &'static Regex {
@@ -115,15 +128,51 @@ pub fn extract_coords_from_text(text: &str) -> Option<ParsedLocation> {
     })
 }
 
+fn extract_pin_coords_from_html(body: &str, name_hint: Option<String>) -> Option<ParsedLocation> {
+    for pat in html_pin_coord_patterns() {
+        if let Some(caps) = pat.captures(body) {
+            let lat: f64 = caps.get(1)?.as_str().parse().ok()?;
+            let lng: f64 = caps.get(2)?.as_str().parse().ok()?;
+            if is_valid_coord(lat, lng) {
+                return Some(ParsedLocation {
+                    name: name_hint
+                        .map(|h| title_case_if_lower(&h))
+                        .unwrap_or_else(|| "Map Pin".to_string()),
+                    lat,
+                    lng,
+                    source: "MAP",
+                });
+            }
+        }
+    }
+    None
+}
+
+async fn geocode_with_fallback(client: &Client, query: &str) -> Option<ParsedLocation> {
+    if let Some(loc) = geocode_nominatim(client, query).await {
+        return Some(loc);
+    }
+    let stripped = trailing_postal_regex().replace(query, "").trim().to_string();
+    if !stripped.is_empty() && stripped != query {
+        if let Some(loc) = geocode_nominatim(client, &stripped).await {
+            return Some(loc);
+        }
+    }
+    if let Some(first_part) = query.split(',').next().map(str::trim) {
+        if first_part.len() >= 3 && first_part != query {
+            return geocode_nominatim(client, first_part).await;
+        }
+    }
+    None
+}
+
 async fn resolve_map_url(client: &Client, link: &str) -> Option<ParsedLocation> {
     let place_hint = extract_place_name_from_url(link);
 
+    // Use minimal Mozilla/5.0 UA so shortlinks return an immediate 302 redirect
     let resp = client
         .get(link)
-        .header(
-            "User-Agent",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        )
+        .header("User-Agent", "Mozilla/5.0")
         .header("Accept-Language", "en-US,en;q=0.9")
         .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
         .send()
@@ -146,25 +195,20 @@ async fn resolve_map_url(client: &Client, link: &str) -> Option<ParsedLocation> 
             .or_else(|| extract_place_name_from_url(&final_url));
 
         if let Ok(body) = r.text().await {
-            if let Some(mut loc) = extract_coords_from_url(&body) {
-                if loc.name == "Map Pin" {
-                    if let Some(hint) = final_hint {
-                        loc.name = title_case_if_lower(&hint);
-                    }
-                }
+            if let Some(loc) = extract_pin_coords_from_html(&body, final_hint.clone()) {
                 return Some(loc);
             }
         }
 
-        if let Some(hint) = place_hint.or_else(|| extract_place_name_from_url(&final_url)) {
-            if let Some(mut loc) = geocode_nominatim(client, &hint).await {
+        if let Some(hint) = final_hint {
+            if let Some(mut loc) = geocode_with_fallback(client, &hint).await {
                 loc.name = title_case_if_lower(&hint);
                 loc.source = "MAP";
                 return Some(loc);
             }
         }
     } else if let Some(hint) = place_hint {
-        if let Some(mut loc) = geocode_nominatim(client, &hint).await {
+        if let Some(mut loc) = geocode_with_fallback(client, &hint).await {
             loc.name = title_case_if_lower(&hint);
             loc.source = "MAP";
             return Some(loc);
