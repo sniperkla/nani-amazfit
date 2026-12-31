@@ -46,9 +46,9 @@ const ZOOM_SCALES = [150, 350, 800, 2000, 5000, 15000]
 const TILE_ZOOMS = [17, 16, 15, 14, 13, 12]
 const RING_RADIUS_PX = 180
 const MAP_WATCHDOG_MS = 8500
-const DRAG_MIN_PX = 20
-const DRAG_IDLE_COMMIT_MS = 220
-const PAN_DEBOUNCE_MS = 120
+const DRAG_MIN_PX = 18
+const DRAG_IDLE_COMMIT_MS = 380
+const PAN_DEBOUNCE_MS = 60
 const ZOOM_DEBOUNCE_MS = 350
 
 const HALF_TURN_TRIGGER_M = 300
@@ -149,7 +149,9 @@ Page(
       mapImgOffX: 0,
       mapImgOffY: 0,
       lastDragRenderTs: 0,
+      tileImgSize: MAP_IMG_SIZE,
       lastMapImgSize: MAP_IMG_SIZE,
+      mapReqMeta: {},
       suppressSwipeBack: false,
       exitConfirmOpen: false,
       // Route, Wrong-Way & Voice state
@@ -422,12 +424,12 @@ Page(
           this.finishMapDrag(this.state.dragLastX, this.state.dragLastY, true)
         }, DRAG_IDLE_COMMIT_MS)
         const now = Date.now()
-        if (now - this.state.lastDragRenderTs < 60) return
+        if (now - this.state.lastDragRenderTs < 32) return
         this.state.lastDragRenderTs = now
         if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) {
           const nx = Math.max(-220, Math.min(220, Math.round(this.state.dragBaseOffX + (info.x - this.state.dragStartX))))
           const ny = Math.max(-220, Math.min(220, Math.round(this.state.dragBaseOffY + (info.y - this.state.dragStartY))))
-          if (Math.abs(nx - this.state.mapImgOffX) >= 4 || Math.abs(ny - this.state.mapImgOffY) >= 4) {
+          if (Math.abs(nx - this.state.mapImgOffX) >= 2 || Math.abs(ny - this.state.mapImgOffY) >= 2) {
             this.setMapImgOffset(nx, ny)
           }
         }
@@ -1209,8 +1211,8 @@ Page(
       const runFetch = () => {
         this.panTimer = null
         if (this.destroyed || this.currentStyle() === 'vec') return
-        // Preempt an older in-flight pan request so chained drags don't stall behind stale BLE transfers
-        if (this.state.mapFetchInFlight && Date.now() - this.state.lastMapFetchTs >= 1000) {
+        // Preempt an older in-flight pan request quickly so chained drags never stall behind stale BLE transfers
+        if (this.state.mapFetchInFlight && Date.now() - this.state.lastMapFetchTs >= 350) {
           this.state.mapFetchInFlight = false
           this.clearMapWatchdog()
         }
@@ -1224,8 +1226,9 @@ Page(
     },
 
     commitMapDrag(dx, dy, immediate) {
+      const wasFreePan = Boolean(this.state.freePan || this.state.overviewMode)
       const baseCenter =
-        this.state.panCenter ||
+        (wasFreePan && this.state.panCenter) ||
         this.state.tileCenterFix ||
         this.state.snappedFix ||
         this.state.gpsFix ||
@@ -1248,15 +1251,19 @@ Page(
             : 0
           : this.state.tileHeading || 0
 
+      // When entering freePan from LIVE mode, fold any existing live-shift/half-screen offset into the initial delta
+      const effDx = !wasFreePan && this.currentStyle() !== 'vec' ? dx + (this.state.dragBaseOffX || 0) : dx
+      const effDy = !wasFreePan && this.currentStyle() !== 'vec' ? dy + (this.state.dragBaseOffY || 0) : dy
+
       // Dragging finger by (+dx, +dy) moves viewport center by (-dx, -dy)
-      // Scale screen pixels to server map pixels when real map is auto-scaled
-      const activeTileSize = this.state.lastMapImgSize || MAP_IMG_SIZE
+      // Scale screen pixels using the currently displayed tile's pixel size
+      const activeTileSize = this.state.tileImgSize || MAP_IMG_SIZE
       const pxScale = this.currentStyle() === 'vec' ? 1 : activeTileSize / SCREEN_W
       const rad = (hdg * Math.PI) / 180
       const cosH = Math.cos(rad)
       const sinH = Math.sin(rad)
-      const rx = -dx * pxScale
-      const ry = -dy * pxScale
+      const rx = -effDx * pxScale
+      const ry = -effDy * pxScale
       const worldDxPx = rx * cosH - ry * sinH
       const worldDyPx = rx * sinH + ry * cosH
 
@@ -1600,11 +1607,12 @@ Page(
       const cachedHit = !bypassCache
         ? this.findCachedMapTile(centerFix, reqZoom, style, reqHeading, useTilt)
         : null
-      if (cachedHit && cachedHit.distPx <= 56) {
+      if (cachedHit && cachedHit.distPx <= 72) {
         this.state.hasRealMapImg = true
         this.state.tileCenterFix = { lat: cachedHit.entry.lat, lng: cachedHit.entry.lng }
         this.state.tileZoom = cachedHit.entry.zoom
         this.state.tileHeading = cachedHit.entry.heading || 0
+        this.state.tileImgSize = cachedHit.entry.size || MAP_IMG_SIZE
         this.state.lastMapFetchFix = { lat: cachedHit.entry.lat, lng: cachedHit.entry.lng }
         this.state.lastMapFetchHeading = cachedHit.entry.heading || 0
         this.state.lastMapFetchStyle = cachedHit.entry.style
@@ -1617,7 +1625,9 @@ Page(
             : 'LIVE'
         this.syncLayerVisibility()
         if (this.state.widgets.mapImg && !this.state.dragActive) {
-          this.setMapImgOffset(0, this.liveMapBaseY())
+          const hitX = this.state.freePan ? Math.max(-220, Math.min(220, cachedHit.offX)) : 0
+          const hitY = this.state.freePan ? Math.max(-220, Math.min(220, cachedHit.offY)) : this.liveMapBaseY()
+          this.setMapImgOffset(hitX, hitY)
           this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
           this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
         }
@@ -1627,6 +1637,10 @@ Page(
       if (cachedHit && cachedHit.distPx <= 220 && this.state.freePan && this.state.widgets.mapImg && !this.state.dragActive) {
         const preX = Math.max(-220, Math.min(220, cachedHit.offX))
         const preY = Math.max(-220, Math.min(220, cachedHit.offY))
+        this.state.tileCenterFix = { lat: cachedHit.entry.lat, lng: cachedHit.entry.lng }
+        this.state.tileZoom = cachedHit.entry.zoom
+        this.state.tileHeading = cachedHit.entry.heading || 0
+        this.state.tileImgSize = cachedHit.entry.size || MAP_IMG_SIZE
         this.setMapImgOffset(preX, preY)
         this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
         this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
@@ -1645,6 +1659,20 @@ Page(
       this.state.lastMapFetchStyle = style
       this.state.lastMapFetchTilt = Boolean(useTilt)
       this.state.lastMapImgSize = reqSize
+      this.state.mapReqMeta[reqSeq] = {
+        lat: centerFix.lat,
+        lng: centerFix.lng,
+        zoom: reqZoom,
+        style,
+        heading: reqHeading,
+        tilt: Boolean(useTilt),
+        size: reqSize,
+        routeVer: this.state.routeVer
+      }
+      const metaKeys = Object.keys(this.state.mapReqMeta)
+      if (metaKeys.length > 8) {
+        delete this.state.mapReqMeta[metaKeys[0]]
+      }
       this.updateBottomSub()
       this.startMapWatchdog(reqSeq)
 
@@ -1678,10 +1706,12 @@ Page(
       )
         .then((res) => {
           if (this.destroyed) return
+          if (reqSeq < this.state.mapReqSeq) return
           if (!res || !res.ok) {
+            const errMsg = (res && res.error) || 'err'
+            if (errMsg === 'superseded') return
             this.clearMapWatchdog()
             this.state.mapFetchInFlight = false
-            const errMsg = (res && res.error) || 'err'
             this.state.mapStatusTag = errMsg.slice(0, 12)
             this.updateBottomSub()
             if (this.state.pendingMapReload) {
@@ -1696,6 +1726,7 @@ Page(
         })
         .catch(() => {
           if (this.destroyed) return
+          if (reqSeq < this.state.mapReqSeq) return
           this.clearMapWatchdog()
           this.state.mapFetchInFlight = false
           this.state.mapStatusTag = 'TIMEOUT'
@@ -1732,16 +1763,52 @@ Page(
           }
 
           if (params.type === 'map') {
+            const rxSeq = parseInt(params.req_seq, 10) || 0
+            const meta = (rxSeq && this.state.mapReqMeta && this.state.mapReqMeta[rxSeq]) || null
+            if (rxSeq && this.state.mapReqMeta) {
+              delete this.state.mapReqMeta[rxSeq]
+            }
+            const tileLat = meta ? meta.lat : this.state.lastMapFetchFix && this.state.lastMapFetchFix.lat
+            const tileLng = meta ? meta.lng : this.state.lastMapFetchFix && this.state.lastMapFetchFix.lng
+            const rxZoom = (meta && meta.zoom) || parseInt(params.zoom, 10) || this.activeTileZoom()
+            const rxHeading = meta ? meta.heading : this.state.lastMapFetchHeading || 0
+            const rxStyle = (meta && meta.style) || this.state.lastMapFetchStyle || this.effectiveTileStyle()
+            const rxTilt = meta ? Boolean(meta.tilt) : Boolean(this.state.lastMapFetchTilt)
+            const rxSize = (meta && meta.size) || this.state.lastMapImgSize || MAP_IMG_SIZE
+            const rxRouteVer = meta ? meta.routeVer : this.state.routeVer
+
+            // Always cache every completed tile so panning back stays instant
+            if (typeof tileLat === 'number' && typeof tileLng === 'number') {
+              this.cacheMapTile({
+                filePath: file.filePath,
+                lat: tileLat,
+                lng: tileLng,
+                zoom: rxZoom,
+                style: rxStyle,
+                heading: rxHeading,
+                tilt: rxTilt,
+                size: rxSize,
+                routeVer: rxRouteVer,
+                ts: Date.now()
+              })
+            }
+
+            if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) {
+              // Ignore stale delayed tile from an older request (already cached above)
+              return
+            }
+
             this.clearMapWatchdog()
             this.clearMapRetry()
             this.mapRetryCount = 0
             this.state.mapFetchInFlight = false
-            const rxSeq = parseInt(params.req_seq, 10) || 0
-            if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) {
-              // Ignore stale delayed tile from an older request
-              this.flushPendingMapReload()
+
+            // Never swap image or reset offset while user's finger is actively dragging
+            if (this.state.dragActive) {
+              this.state.pendingMapReload = true
               return
             }
+
             if (this.currentStyle() !== 'vec') {
               const firstLoad = !this.state.hasRealMapImg
               this.state.hasRealMapImg = true
@@ -1750,29 +1817,27 @@ Page(
                 : this.state.freePan
                   ? 'PAN'
                   : 'LIVE'
-              if (this.state.lastMapFetchFix) {
-                const rxZoom = parseInt(params.zoom, 10) || this.activeTileZoom()
-                this.state.tileCenterFix = { ...this.state.lastMapFetchFix }
+              if (typeof tileLat === 'number' && typeof tileLng === 'number') {
+                this.state.tileCenterFix = { lat: tileLat, lng: tileLng }
                 this.state.tileZoom = rxZoom
-                this.state.tileHeading = this.state.lastMapFetchHeading || 0
-                this.cacheMapTile({
-                  filePath: file.filePath,
-                  lat: this.state.lastMapFetchFix.lat,
-                  lng: this.state.lastMapFetchFix.lng,
-                  zoom: rxZoom,
-                  style: this.state.lastMapFetchStyle || this.effectiveTileStyle(),
-                  heading: this.state.lastMapFetchHeading || 0,
-                  tilt: Boolean(this.state.lastMapFetchTilt),
-                  size: this.state.lastMapImgSize || MAP_IMG_SIZE,
-                  routeVer: this.state.routeVer,
-                  ts: Date.now()
-                })
+                this.state.tileHeading = rxHeading
+                this.state.tileImgSize = rxSize
               }
               this.syncLayerVisibility()
               if (this.state.widgets.mapImg) {
-                if (!this.state.dragActive) {
-                  this.setMapImgOffset(0, this.liveMapBaseY())
+                let offX = 0
+                let offY = this.liveMapBaseY()
+                if (this.state.freePan && this.state.panCenter && typeof tileLat === 'number') {
+                  const off = this.calcTileScreenOffset(
+                    { lat: tileLat, lng: tileLng, zoom: rxZoom, heading: rxHeading, size: rxSize },
+                    this.state.panCenter
+                  )
+                  if (off) {
+                    offX = Math.max(-220, Math.min(220, off.offX))
+                    offY = Math.max(-220, Math.min(220, off.offY))
+                  }
                 }
+                this.setMapImgOffset(offX, offY)
                 this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
                 this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
               }

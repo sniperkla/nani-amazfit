@@ -4,6 +4,8 @@ const MAX_DESTINATIONS = 25
 let mapTransferSeq = 0
 let voiceTransferSeq = 0
 let activeMapTx = null
+let activeMapDl = null
+let latestMapReqSeq = 0
 
 function cleanSetting(raw) {
   if (raw == null) return ''
@@ -264,6 +266,20 @@ AppSideService(
       const destLng = params && typeof params.dest_lng === 'number' ? params.dest_lng : null
       const tilt = params && params.tilt ? 1 : 0
       const sessionId = (params && params.session_id) || ''
+      const reqSeq = parseInt((params && params.req_seq) || 0, 10) || 0
+      if (reqSeq > 0 && reqSeq < latestMapReqSeq) {
+        res(null, { ok: false, error: 'superseded' })
+        return
+      }
+      if (reqSeq > latestMapReqSeq) latestMapReqSeq = reqSeq
+
+      // Cancel any stale in-flight HTTP download so chained pans never race
+      if (activeMapDl && typeof activeMapDl.cancel === 'function') {
+        try {
+          activeMapDl.cancel()
+        } catch (_) {}
+      }
+      activeMapDl = null
 
       mapTransferSeq = (mapTransferSeq + 1) % 12
       const rawName = `nav_map_${mapTransferSeq}.png`
@@ -309,8 +325,10 @@ AppSideService(
           filePath: rawName,
           timeout: 9500
         })
+        activeMapDl = dlTask
 
         dlGuardTimer = setTimeout(() => {
+          if (activeMapDl === dlTask) activeMapDl = null
           try {
             if (dlTask && typeof dlTask.cancel === 'function') dlTask.cancel()
           } catch (_) {}
@@ -318,7 +336,12 @@ AppSideService(
         }, 10000)
 
         dlTask.onSuccess = async (dlData) => {
+          if (activeMapDl === dlTask) activeMapDl = null
           if (settled) return
+          if (reqSeq > 0 && reqSeq < latestMapReqSeq) {
+            finish({ ok: false, error: 'superseded' })
+            return
+          }
           try {
             const httpStatus = dlData && (dlData.statusCode || dlData.status)
             if (typeof httpStatus === 'number' && httpStatus >= 400) {
@@ -351,6 +374,10 @@ AppSideService(
             }
 
             if (settled) return
+            if (reqSeq > 0 && reqSeq < latestMapReqSeq) {
+              finish({ ok: false, error: 'superseded' })
+              return
+            }
 
             // Cancel any zombie BLE map transfer before starting the new one
             if (activeMapTx && typeof activeMapTx.cancel === 'function') {
@@ -364,7 +391,7 @@ AppSideService(
               type: 'map',
               style: String(style),
               zoom: String(zoom),
-              req_seq: String((params && params.req_seq) || 0)
+              req_seq: String(reqSeq)
             })
             activeMapTx = txTask
             if (txTask && typeof txTask.on === 'function') {
@@ -391,6 +418,11 @@ AppSideService(
         }
 
         dlTask.onFail = (failData) => {
+          if (activeMapDl === dlTask) activeMapDl = null
+          if (reqSeq > 0 && reqSeq < latestMapReqSeq) {
+            finish({ ok: false, error: 'superseded' })
+            return
+          }
           const code = failData && (failData.code || failData.status || failData.message)
           finish({ ok: false, error: `dl:${code || 'net'}` })
         }
