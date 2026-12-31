@@ -479,12 +479,22 @@ impl MapRenderer {
             return;
         }
 
-        let mut candidates: Vec<(u8, i32, i32)> = Vec::with_capacity(6);
+        let mut candidates: Vec<(u8, i32, i32)> = Vec::with_capacity(10);
         let (cx, cy) = lat_lng_to_tile_xy(center_lat, center_lng, z);
         let ctx = cx.floor() as i32;
         let cty = cy.floor() as i32;
         let n = 1i32 << z;
-        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        // Prefetch all 8 surrounding tiles (cardinal + diagonal) so panning in any direction hits cache
+        for (dx, dy) in [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+        ] {
             let ny = cty + dy;
             if ny >= 0 && ny < n {
                 candidates.push((z, (ctx + dx).rem_euclid(n), ny));
@@ -508,7 +518,7 @@ impl MapRenderer {
             candidates
                 .into_iter()
                 .filter(|(tz, tx, ty)| !cache.contains(&(style, *tz, *tx, *ty)))
-                .take(4)
+                .take(6)
                 .collect()
         };
 
@@ -521,6 +531,7 @@ impl MapRenderer {
         let tmpl = self.tile_url_template.clone();
         let busy = self.prefetch_busy.clone();
         tokio::spawn(async move {
+            let mut set = JoinSet::new();
             for (tz, tx, ty) in to_fetch {
                 let (url, apply_dark_filter) = style.tile_url(&tmpl, tz, tx, ty);
                 let fallback_url = match style {
@@ -530,9 +541,22 @@ impl MapRenderer {
                     )),
                     MapStyle::Satellite => None,
                 };
-                if let Some(img) =
-                    fetch_single_tile(&client, &url, fallback_url.as_deref(), apply_dark_filter, 2000).await
-                {
+                let cli = client.clone();
+                set.spawn(async move {
+                    let img = fetch_single_tile(
+                        &cli,
+                        &url,
+                        fallback_url.as_deref(),
+                        apply_dark_filter,
+                        2000,
+                    )
+                    .await?;
+                    Some((tz, tx, ty, img))
+                });
+            }
+
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some((tz, tx, ty, img))) = res {
                     cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
