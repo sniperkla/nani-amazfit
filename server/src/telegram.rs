@@ -1,10 +1,13 @@
+use crate::api::{latest_active_session, ActiveSessionSnapshot, NavSession};
 use crate::config::Config;
 use crate::db::Database;
 use crate::geo::is_valid_coord;
 use crate::parser::{parse_user_text, reverse_geocode_name};
+use chrono::{Duration as ChronoDuration, FixedOffset, Utc};
 use reqwest::Client;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
@@ -52,6 +55,7 @@ pub async fn run_telegram_worker(
     cfg: Arc<Config>,
     db: Arc<Database>,
     client: Client,
+    sessions: Arc<RwLock<HashMap<String, NavSession>>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Some(token) = cfg.telegram_bot_token.clone() else {
@@ -101,7 +105,7 @@ pub async fn run_telegram_worker(
                             max_id = upd.update_id;
                         }
                         if let Some(msg) = upd.message.or(upd.edited_message) {
-                            handle_message(&cfg, &db, &client, &token, msg).await;
+                            handle_message(&cfg, &db, &client, &sessions, &token, msg).await;
                         }
                     }
 
@@ -237,10 +241,110 @@ async fn send_destination_summary(
     }
 }
 
+fn format_dist_human(meters: i64) -> String {
+    if meters < 1000 {
+        format!("{} m", meters.max(0))
+    } else if meters < 10_000 {
+        format!("{:.1} km", meters as f64 / 1000.0)
+    } else {
+        format!("{} km", (meters as f64 / 1000.0).round() as i64)
+    }
+}
+
+fn format_eta_human(seconds: i64) -> String {
+    let mins = (seconds.max(0) as f64 / 60.0).round().max(1.0) as i64;
+    if mins < 60 {
+        format!("{} min", mins)
+    } else {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m > 0 {
+            format!("{}h {}m", h, m)
+        } else {
+            format!("{}h", h)
+        }
+    }
+}
+
+fn format_live_status_message(snap: &ActiveSessionSnapshot, now_ms: i64, include_link: bool) -> String {
+    let tz_hours: i32 = std::env::var("TZ_OFFSET_HOURS")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(7)
+        .clamp(-12, 14);
+    let offset = FixedOffset::east_opt(tz_hours * 3600).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
+    let eta_utc = Utc::now() + ChronoDuration::seconds(snap.remaining_duration_s.max(0));
+    let eta_clock = eta_utc.with_timezone(&offset).format("%H:%M");
+    let tz_sign = if tz_hours >= 0 { "+" } else { "-" };
+    let tz_abs = tz_hours.abs();
+
+    let age_s = ((now_ms - snap.last_updated_ms).max(0)) / 1000;
+    let age_str = if age_s < 60 {
+        format!("{}s ago", age_s)
+    } else {
+        format!("{}m ago", age_s / 60)
+    };
+
+    let (mode_icon, mode_label) = match snap.mode.as_str() {
+        "foot" => ("🚶", "Walk"),
+        "driving" => ("🚗", "Car"),
+        _ => ("🏍", "Motorbike"),
+    };
+
+    let gps_state = if snap.arrived {
+        "★ Arrived".to_string()
+    } else if snap.off_route_m >= 45.0 {
+        format!("Off route ({:.0} m)", snap.off_route_m)
+    } else {
+        "On route".to_string()
+    };
+
+    let mut lines = vec![
+        "🧭 Live Navigation — TG Nav".to_string(),
+        String::new(),
+        format!("📍 Destination: {}", snap.dest_name),
+    ];
+
+    if snap.arrived {
+        lines.push("🏁 Status: Arrived at destination!".to_string());
+    } else {
+        lines.push(format!(
+            "📏 Remaining: {}",
+            format_dist_human(snap.remaining_distance_m)
+        ));
+        lines.push(format!(
+            "⏱ ETA: {} (~{} UTC{}{:02})",
+            format_eta_human(snap.remaining_duration_s),
+            eta_clock,
+            tz_sign,
+            tz_abs
+        ));
+        if let Some(ref ns) = snap.next_step {
+            lines.push(format!("➡️ Next: {}", ns));
+        }
+    }
+
+    lines.push(format!("{} Mode: {} ({})", mode_icon, mode_label, snap.provider));
+    lines.push(format!("📡 GPS: {} · updated {}", gps_state, age_str));
+
+    if include_link && is_valid_coord(snap.lat, snap.lng) {
+        lines.push(format!(
+            "🗺 Live position: https://maps.google.com/?q={:.5},{:.5}",
+            snap.lat, snap.lng
+        ));
+    } else {
+        lines.push(String::new());
+        lines.push("Tip: send /share to drop a live GPS pin you can forward.".to_string());
+    }
+
+    lines.join("\n")
+}
+
 async fn handle_message(
     cfg: &Config,
     db: &Database,
     client: &Client,
+    sessions: &RwLock<HashMap<String, NavSession>>,
     token: &str,
     msg: TgMessage,
 ) {
@@ -300,10 +404,33 @@ async fn handle_message(
         match cmd.as_str() {
             "/start" | "/help" => {
                 let reply = format!(
-                    "TG Nav Rust Engine (Chat ID: {})\n\nSend any of:\n• Location pin (paperclip -> Location)\n• Lat, Lng (e.g. 7.9519, 98.3381 Home)\n• Google Maps / Apple Maps link\n• Place name (e.g. Central Phuket)\n\nCommands:\n/list - saved places\n/name <#> <new name> - rename place (or /name <label> for #1)\n/fav <#> - pin/unpin favorite\n/del <#> - delete place\n/clear - clear non-favorites\n/mode <moto|car|walk> - default mode",
+                    "TG Nav Rust Engine (Chat ID: {})\n\nSend any of:\n• Location pin (paperclip -> Location)\n• Lat, Lng (e.g. 7.9519, 98.3381 Home)\n• Google Maps / Apple Maps link\n• Place name (e.g. Central Phuket)\n\nCommands:\n/status - live ETA & remaining distance from watch\n/share - live ETA + GPS location pin to forward\n/list - saved places\n/name <#> <new name> - rename place (or /name <label> for #1)\n/fav <#> - pin/unpin favorite\n/del <#> - delete place\n/clear - clear non-favorites\n/mode <moto|car|walk> - default mode",
                     chat_id
                 );
                 send_reply(client, token, chat_id, &reply).await;
+                return;
+            }
+            "/status" | "/eta" | "/share" => {
+                let drop_pin = cmd == "/share" || arg.to_lowercase().contains("pin");
+                match latest_active_session(sessions, 1_800_000) {
+                    Some(snap) => {
+                        let now_ms = Utc::now().timestamp_millis();
+                        let reply = format_live_status_message(&snap, now_ms, drop_pin);
+                        send_reply(client, token, chat_id, &reply).await;
+                        if drop_pin && is_valid_coord(snap.lat, snap.lng) {
+                            send_location_pin(client, token, chat_id, snap.lat, snap.lng).await;
+                        }
+                    }
+                    None => {
+                        send_reply(
+                            client,
+                            token,
+                            chat_id,
+                            "No active navigation session on your Amazfit Balance in the last 30 minutes.",
+                        )
+                        .await;
+                    }
+                }
                 return;
             }
             "/list" => {
@@ -461,5 +588,37 @@ async fn handle_message(
             .await;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_live_eta_status_card() {
+        let now_ms = Utc::now().timestamp_millis();
+        let snap = ActiveSessionSnapshot {
+            session_id: "s1".into(),
+            dest_name: "Central Phuket".into(),
+            dest_lat: 7.8908,
+            dest_lng: 98.3662,
+            mode: "moto".into(),
+            provider: "osrm:driving".into(),
+            lat: 7.8768,
+            lng: 98.3839,
+            remaining_distance_m: 3420,
+            remaining_duration_s: 420,
+            off_route_m: 6.0,
+            arrived: false,
+            next_step: Some("Turn left · Chao Fa Rd (180 m)".into()),
+            last_updated_ms: now_ms - 4_000,
+        };
+        let msg = format_live_status_message(&snap, now_ms, true);
+        assert!(msg.contains("Central Phuket"));
+        assert!(msg.contains("3.4 km"));
+        assert!(msg.contains("7 min"));
+        assert!(msg.contains("Turn left · Chao Fa Rd (180 m)"));
+        assert!(msg.contains("https://maps.google.com/?q=7.87680,98.38390"));
     }
 }

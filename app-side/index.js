@@ -1,6 +1,7 @@
 import { BaseSideService } from '@zeppos/zml/base-side'
 
 const MAX_DESTINATIONS = 25
+const MAX_OFFLINE_ROUTE_AGE_MS = 6 * 60 * 60 * 1000
 let mapTransferSeq = 0
 let voiceTransferSeq = 0
 let activeMapTx = null
@@ -56,6 +57,69 @@ function saveStoredDestinations(list) {
   const trimmed = list.slice(0, MAX_DESTINATIONS)
   settings.settingsStorage.setItem('destinations', JSON.stringify(trimmed))
   return trimmed
+}
+
+function getCachedOfflineRoute() {
+  try {
+    const raw = settings.settingsStorage.getItem('last_offline_route')
+    if (!raw) return null
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+    if (
+      !parsed ||
+      !Array.isArray(parsed.points) ||
+      parsed.points.length < 2 ||
+      typeof parsed.ts !== 'number' ||
+      Date.now() - parsed.ts > MAX_OFFLINE_ROUTE_AGE_MS
+    ) {
+      return null
+    }
+    return parsed
+  } catch (_) {
+    return null
+  }
+}
+
+function saveCachedOfflineRoute(params, data) {
+  if (!data || !Array.isArray(data.points) || data.points.length < 2) return
+  try {
+    const entry = {
+      dest_id: (params && params.dest_id) || '',
+      to_lat: params && typeof params.to_lat === 'number' ? params.to_lat : null,
+      to_lng: params && typeof params.to_lng === 'number' ? params.to_lng : null,
+      to_name: (params && params.to_name) || '',
+      mode: (params && params.mode) || getTravelMode(),
+      provider: data.provider || '',
+      points: data.points,
+      steps: Array.isArray(data.steps) ? data.steps.slice(0, 40) : [],
+      remaining_distance_m:
+        typeof data.remaining_distance_m === 'number' ? data.remaining_distance_m : 0,
+      remaining_duration_s:
+        typeof data.remaining_duration_s === 'number' ? data.remaining_duration_s : 0,
+      ts: Date.now()
+    }
+    settings.settingsStorage.setItem('last_offline_route', JSON.stringify(entry))
+  } catch (_) {}
+}
+
+function matchOfflineRoute(cached, params) {
+  if (!cached || !params) return false
+  const reqMode = params.mode || getTravelMode()
+  if (cached.mode && reqMode && cached.mode !== reqMode) return false
+  if (cached.dest_id && params.dest_id && String(cached.dest_id) === String(params.dest_id)) {
+    return true
+  }
+  if (
+    typeof cached.to_lat === 'number' &&
+    typeof cached.to_lng === 'number' &&
+    typeof params.to_lat === 'number' &&
+    typeof params.to_lng === 'number'
+  ) {
+    return (
+      Math.abs(cached.to_lat - params.to_lat) < 0.0012 &&
+      Math.abs(cached.to_lng - params.to_lng) < 0.0012
+    )
+  }
+  return false
 }
 
 function parseJsonBody(res) {
@@ -174,8 +238,43 @@ async function handleNavUpdate(params) {
 
   if (cfg.enabled) {
     const payload = Object.assign({}, params || {}, { lang: reqLang })
-    const data = await rustFetch('/v1/nav/update', 'POST', payload, 5500)
-    return data
+    try {
+      const data = await rustFetch('/v1/nav/update', 'POST', payload, 5500)
+      if (data && data.ok && Array.isArray(data.points) && data.points.length >= 2) {
+        saveCachedOfflineRoute(payload, data)
+      }
+      return data
+    } catch (err) {
+      const cached = getCachedOfflineRoute()
+      if (cached && matchOfflineRoute(cached, payload) && !payload.session_id) {
+        return {
+          ok: true,
+          offline: true,
+          session_id: '',
+          provider: `${cached.provider || 'cache'}:offline`,
+          rerouted: true,
+          arrived: false,
+          is_direct: false,
+          snapped_lat: payload.lat,
+          snapped_lng: payload.lng,
+          off_route_m: 0,
+          remaining_distance_m: cached.remaining_distance_m || 0,
+          remaining_duration_s: cached.remaining_duration_s || 0,
+          bearing_deg: 0,
+          traveled_idx: 0,
+          next_step: null,
+          voice_cue: null,
+          voice_prompt: '',
+          points: cached.points,
+          steps: cached.steps || []
+        }
+      }
+      return {
+        ok: false,
+        offline: true,
+        error: String(err && err.message ? err.message : err)
+      }
+    }
   }
 
   // Standalone OSRM fallback when Rust server URL is not configured
@@ -361,7 +460,7 @@ AppSideService(
           try {
             if (dlTask && typeof dlTask.cancel === 'function') dlTask.cancel()
           } catch (_) {}
-          finish({ ok: false, error: 'dl:timeout' })
+          finish({ ok: false, offline: true, error: 'dl:timeout' })
         }, 10000)
 
         dlTask.onSuccess = async (dlData) => {
@@ -453,7 +552,7 @@ AppSideService(
             return
           }
           const code = failData && (failData.code || failData.status || failData.message)
-          finish({ ok: false, error: `dl:${code || 'net'}` })
+          finish({ ok: false, offline: true, error: `dl:${code || 'net'}` })
         }
       } catch (err) {
         finish({ ok: false, error: `ex:${err && err.message ? err.message : err}` })

@@ -145,6 +145,7 @@ async fn main() {
 
     let renderer = Arc::new(MapRenderer::new(cfg.tile_url_template.clone(), 512));
     let voice = Arc::new(VoiceEngine::new(128));
+    let sessions = Arc::new(RwLock::new(HashMap::new()));
 
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
@@ -152,17 +153,18 @@ async fn main() {
         client: client.clone(),
         renderer,
         voice,
-        sessions: RwLock::new(HashMap::new()),
+        sessions: sessions.clone(),
         started_at: Instant::now(),
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // Spawn 24/7 Telegram long-polling worker
+    // Spawn 24/7 Telegram long-polling worker (shares live sessions for /status & /share)
     let tg_handle = tokio::spawn(telegram::run_telegram_worker(
         cfg.clone(),
         db.clone(),
         client.clone(),
+        sessions,
         shutdown_rx,
     ));
 

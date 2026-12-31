@@ -654,10 +654,10 @@ impl MapRenderer {
         };
 
         let n = 1i32 << z;
-        // 1. Prioritize upcoming tiles along the remaining route polyline (~250m, 600m, 1100m ahead)
+        // 1. Prioritize upcoming tiles along the remaining route polyline (250m..1.8km ahead)
         if route_points.len() >= 2 {
             let start = traveled_idx.min(route_points.len() - 1);
-            let targets = [250.0_f64, 600.0_f64, 1100.0_f64];
+            let targets = [250.0_f64, 600.0_f64, 1100.0_f64, 1800.0_f64];
             let mut target_idx = 0usize;
             let mut acc_m = 0.0_f64;
             for i in start..(route_points.len() - 1) {
@@ -724,7 +724,7 @@ impl MapRenderer {
             candidates
                 .into_iter()
                 .filter(|(tz, tx, ty)| !cache.contains(&(style, *tz, *tx, *ty)))
-                .take(6)
+                .take(8)
                 .collect()
         };
 

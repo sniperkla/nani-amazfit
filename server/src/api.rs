@@ -34,7 +34,6 @@ pub struct NavSession {
     #[allow(dead_code)]
     pub id: String,
     pub dest_id: String,
-    #[allow(dead_code)]
     pub dest_name: String,
     pub dest_lat: f64,
     pub dest_lng: f64,
@@ -46,9 +45,62 @@ pub struct NavSession {
     pub step_rem_m: Arc<Vec<Option<f64>>>,
     pub last_traveled_idx: usize,
     pub last_watch_idx: usize,
+    pub last_lat: f64,
+    pub last_lng: f64,
+    pub last_rem_dist_m: i64,
+    pub last_rem_dur_s: i64,
+    pub last_off_route_m: f64,
+    pub arrived: bool,
+    pub last_next_step_label: Option<String>,
     pub off_route_streak: u8,
     pub last_reroute_ms: i64,
     pub last_updated_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveSessionSnapshot {
+    pub session_id: String,
+    pub dest_name: String,
+    pub dest_lat: f64,
+    pub dest_lng: f64,
+    pub mode: String,
+    pub provider: String,
+    pub lat: f64,
+    pub lng: f64,
+    pub remaining_distance_m: i64,
+    pub remaining_duration_s: i64,
+    pub off_route_m: f64,
+    pub arrived: bool,
+    pub next_step: Option<String>,
+    pub last_updated_ms: i64,
+}
+
+/// Returns a lightweight snapshot of the most recently active navigation session within `max_age_ms`.
+pub fn latest_active_session(
+    sessions: &RwLock<HashMap<String, NavSession>>,
+    max_age_ms: i64,
+) -> Option<ActiveSessionSnapshot> {
+    let now_ms = Utc::now().timestamp_millis();
+    let map = sessions.read().unwrap_or_else(|e| e.into_inner());
+    map.values()
+        .filter(|s| now_ms - s.last_updated_ms <= max_age_ms)
+        .max_by_key(|s| s.last_updated_ms)
+        .map(|s| ActiveSessionSnapshot {
+            session_id: s.id.clone(),
+            dest_name: s.dest_name.clone(),
+            dest_lat: s.dest_lat,
+            dest_lng: s.dest_lng,
+            mode: s.mode.clone(),
+            provider: s.route.provider.clone(),
+            lat: s.last_lat,
+            lng: s.last_lng,
+            remaining_distance_m: s.last_rem_dist_m,
+            remaining_duration_s: s.last_rem_dur_s,
+            off_route_m: s.last_off_route_m,
+            arrived: s.arrived,
+            next_step: s.last_next_step_label.clone(),
+            last_updated_ms: s.last_updated_ms,
+        })
 }
 
 pub struct AppState {
@@ -57,7 +109,7 @@ pub struct AppState {
     pub client: Client,
     pub renderer: Arc<MapRenderer>,
     pub voice: Arc<VoiceEngine>,
-    pub sessions: RwLock<HashMap<String, NavSession>>,
+    pub sessions: Arc<RwLock<HashMap<String, NavSession>>>,
     pub started_at: Instant,
 }
 
@@ -72,6 +124,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/destinations/{id}/favorite", post(toggle_favorite))
         .route("/v1/mode", post(set_mode))
         .route("/v1/nav/update", post(nav_update))
+        .route("/v1/nav/status", get(nav_status))
         .route("/v1/nav/map.png", get(render_nav_map))
         .route("/v1/nav/voice.mp3", get(render_nav_voice))
         .with_state(state)
@@ -127,6 +180,19 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "active_sessions": active_sessions,
         "cached_tiles": state.renderer.tile_cache_len()
     }))
+}
+
+async fn nav_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    check_auth(&state.cfg, &headers, None)?;
+    let snap = latest_active_session(&state.sessions, 1_800_000);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "active": snap.is_some(),
+        "session": snap
+    })))
 }
 
 #[derive(Deserialize)]
@@ -312,6 +378,17 @@ struct NavUpdateResponse {
     voice_prompt: String,
     /// Sent on initial route or after a reroute to save BLE bandwidth
     points: Option<Vec<[f64; 2]>>,
+    /// Compact maneuver table sent on initial route/reroute for offline tunnel/dead-zone turn guidance
+    steps: Option<Vec<CompactStep>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CompactStep {
+    step_idx: usize,
+    r#type: String,
+    r#mod: String,
+    name: String,
+    rem_m: i64,
 }
 
 #[derive(Serialize)]
@@ -617,6 +694,35 @@ async fn nav_update(
         step_dist,
     );
 
+    let rem_dist_i64 = rem_dist_m.round() as i64;
+    let rem_dur_i64 = rem_dur_s.round() as i64;
+    let snapped_lat_r5 = (snapped_lat * 1e5).round() / 1e5;
+    let snapped_lng_r5 = (snapped_lng * 1e5).round() / 1e5;
+    let next_step_label = next_step.as_ref().map(|ns| {
+        let action = if ns.r#type.eq_ignore_ascii_case("arrive") {
+            "Arrive".to_string()
+        } else if ns.r#type.eq_ignore_ascii_case("roundabout")
+            || ns.r#type.eq_ignore_ascii_case("rotary")
+        {
+            "Roundabout".to_string()
+        } else if !ns.r#mod.is_empty() {
+            format!("Turn {}", ns.r#mod)
+        } else {
+            "Continue".to_string()
+        };
+        if ns.name.is_empty() {
+            format!("{} ({} m)", action, ns.distance_m)
+        } else {
+            format!("{} · {} ({} m)", action, ns.name, ns.distance_m)
+        }
+    });
+
+    let compact_steps = if rerouted {
+        Some(build_compact_steps(&route.steps, &step_rem_m))
+    } else {
+        None
+    };
+
     // Update session in-place (zero Vec/Route cloning on hot path) & bound session map size
     {
         let mut map = state.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -624,6 +730,13 @@ async fn nav_update(
             if let Some(sess) = map.get_mut(&session_id) {
                 sess.last_traveled_idx = full_seg_idx;
                 sess.last_watch_idx = traveled_idx;
+                sess.last_lat = snapped_lat_r5;
+                sess.last_lng = snapped_lng_r5;
+                sess.last_rem_dist_m = rem_dist_i64;
+                sess.last_rem_dur_s = rem_dur_i64;
+                sess.last_off_route_m = off_route_m.round();
+                sess.arrived = arrived;
+                sess.last_next_step_label = next_step_label;
                 sess.off_route_streak = next_streak;
                 sess.last_updated_ms = now_ms;
             }
@@ -654,6 +767,13 @@ async fn nav_update(
                     step_rem_m,
                     last_traveled_idx: full_seg_idx,
                     last_watch_idx: traveled_idx,
+                    last_lat: snapped_lat_r5,
+                    last_lng: snapped_lng_r5,
+                    last_rem_dist_m: rem_dist_i64,
+                    last_rem_dur_s: rem_dur_i64,
+                    last_off_route_m: off_route_m.round(),
+                    arrived,
+                    last_next_step_label: next_step_label,
                     off_route_streak: next_streak,
                     last_reroute_ms,
                     last_updated_ms: now_ms,
@@ -669,7 +789,7 @@ async fn nav_update(
             rerouted,
             arrived,
             off_route_m = off_route_m.round(),
-            rem_m = rem_dist_m.round() as i64,
+            rem_m = rem_dist_i64,
             "Nav route update"
         );
     }
@@ -681,11 +801,11 @@ async fn nav_update(
         rerouted,
         arrived,
         is_direct: route.is_direct,
-        snapped_lat: (snapped_lat * 1e5).round() / 1e5,
-        snapped_lng: (snapped_lng * 1e5).round() / 1e5,
+        snapped_lat: snapped_lat_r5,
+        snapped_lng: snapped_lng_r5,
         off_route_m: off_route_m.round(),
-        remaining_distance_m: rem_dist_m.round() as i64,
-        remaining_duration_s: rem_dur_s.round() as i64,
+        remaining_distance_m: rem_dist_i64,
+        remaining_duration_s: rem_dur_i64,
         bearing_deg: bearing,
         traveled_idx,
         next_step,
@@ -696,7 +816,31 @@ async fn nav_update(
         } else {
             None
         },
+        steps: compact_steps,
     }))
+}
+
+fn build_compact_steps(steps: &[RouteStep], step_rem_m: &[Option<f64>]) -> Vec<CompactStep> {
+    let mut out = Vec::with_capacity(steps.len().min(40));
+    for (i, st) in steps.iter().enumerate() {
+        if i == 0 && st.r#type.eq_ignore_ascii_case("depart") {
+            continue;
+        }
+        let Some(rem) = step_rem_m.get(i).copied().flatten() else {
+            continue;
+        };
+        out.push(CompactStep {
+            step_idx: i,
+            r#type: st.r#type.clone(),
+            r#mod: st.r#mod.clone(),
+            name: st.name.chars().take(28).collect(),
+            rem_m: rem.max(0.0).round() as i64,
+        });
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out
 }
 
 /// Monotonically snaps each ordered step along the full route polyline so loops/U-turns
@@ -973,5 +1117,63 @@ mod tests {
         assert_eq!(ns2.step_idx, 2);
         assert_eq!(ns2.r#type, "arrive");
         assert_eq!(ns2.distance_m, 498);
+
+        // Compact offline steps omit depart at index 0 and preserve rem_m
+        let compact = build_compact_steps(&steps, &step_rem);
+        assert_eq!(compact.len(), 2);
+        assert_eq!(compact[0].step_idx, 1);
+        assert_eq!(compact[0].r#mod, "left");
+        assert_eq!(compact[0].rem_m, 500);
+        assert_eq!(compact[1].step_idx, 2);
+        assert_eq!(compact[1].rem_m, 0);
+    }
+
+    #[test]
+    fn latest_active_session_picks_freshest_within_ttl() {
+        let now_ms = Utc::now().timestamp_millis();
+        let route = Arc::new(ComputedRoute {
+            provider: "osrm:driving".into(),
+            distance_m: 1200.0,
+            duration_s: 180.0,
+            full_points: vec![[7.88, 98.39], [7.89, 98.39]],
+            watch_points: vec![[7.88, 98.39], [7.89, 98.39]],
+            steps: vec![],
+            is_direct: false,
+        });
+        let make_sess = |id: &str, name: &str, updated_ms: i64| NavSession {
+            id: id.into(),
+            dest_id: "d1".into(),
+            dest_name: name.into(),
+            dest_lat: 7.89,
+            dest_lng: 98.39,
+            mode: "moto".into(),
+            route: Arc::clone(&route),
+            full_points: Arc::new(vec![[7.88, 98.39], [7.89, 98.39]]),
+            full_rem_m: Arc::new(vec![1200.0, 0.0]),
+            watch_rem_m: Arc::new(vec![1200.0, 0.0]),
+            step_rem_m: Arc::new(vec![]),
+            last_traveled_idx: 0,
+            last_watch_idx: 0,
+            last_lat: 7.885,
+            last_lng: 98.39,
+            last_rem_dist_m: 600,
+            last_rem_dur_s: 90,
+            last_off_route_m: 2.0,
+            arrived: false,
+            last_next_step_label: Some("Turn left (150 m)".into()),
+            off_route_streak: 0,
+            last_reroute_ms: updated_ms,
+            last_updated_ms: updated_ms,
+        };
+
+        let map = RwLock::new(HashMap::from([
+            ("stale".into(), make_sess("stale", "Old Place", now_ms - 3_600_000)),
+            ("fresh".into(), make_sess("fresh", "Active Place", now_ms - 5_000)),
+        ]));
+        let snap = latest_active_session(&map, 1_800_000).unwrap();
+        assert_eq!(snap.session_id, "fresh");
+        assert_eq!(snap.dest_name, "Active Place");
+        assert_eq!(snap.remaining_distance_m, 600);
+        assert_eq!(snap.remaining_duration_s, 90);
     }
 }
