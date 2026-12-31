@@ -1,12 +1,15 @@
 import { createWidget, widget, prop, align, text_style, event } from '@zos/ui'
 import { back } from '@zos/router'
+import { setScrollLock } from '@zos/page'
 import {
   showToast,
   onDigitalCrown,
   offDigitalCrown,
   onGesture,
   offGesture,
-  GESTURE_RIGHT
+  GESTURE_RIGHT,
+  GESTURE_UP,
+  GESTURE_DOWN
 } from '@zos/interaction'
 import { Geolocation, Compass, Vibrator } from '@zos/sensor'
 import { create as createMedia, id as mediaId } from '@zos/media'
@@ -52,6 +55,7 @@ const PAN_DEBOUNCE_MS = 60
 const ZOOM_DEBOUNCE_MS = 350
 
 const HALF_TURN_TRIGGER_M = 300
+const HALF_TURN_HIDE_M = 340
 const HALF_TURN_MAP_SHIFT_Y = 80
 const MAP_STYLES = ['dark', 'street', 'sat', 'vec', 'txt']
 const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC', txt: 'TXT' }
@@ -180,6 +184,9 @@ Page(
       nextStepKey: '',
       nextStepActionable: false,
       halfTurnVisible: false,
+      hudPinnedHalf: false,
+      halfUrgent: false,
+      lastHalfRenderKey: '',
       halfDismissedStepKey: '',
       routePoints: [],
       routeRemDist: [],
@@ -356,6 +363,10 @@ Page(
         return
       }
 
+      try {
+        setScrollLock({ lock: true })
+      } catch (_) {}
+
       // 0. Solid dark backdrop
       createWidget(widget.FILL_RECT, {
         x: 0,
@@ -508,13 +519,18 @@ Page(
         if (this.state.wrongWayAlert) {
           this.state.wrongWayMutedUntil = Date.now() + 12000
           this.setWrongWayAlert(false)
+          return
         }
-        if (this.state.voiceLang !== 'off' && this.state.currentVoicePrompt) {
-          this.requestVoiceSpeak(this.state.currentVoicePrompt, this.state.voiceLang, '')
-        }
-        this.syncNavUpdate(true)
-        this.queueMapTile(true, true)
+        this.toggleHudLayout()
       })
+
+      this.state.widgets.topHudGroup = [
+        this.state.widgets.topHudBg,
+        this.state.widgets.turnArrow,
+        this.state.widgets.turnDist,
+        this.state.widgets.turnRoad,
+        topHit
+      ]
 
       // 5. Left Controls: Zoom + / - & Speedometer
       createWidget(widget.BUTTON, {
@@ -751,9 +767,7 @@ Page(
         src: ''
       })
       halfTapArea.addEventListener(event.CLICK_UP, () => {
-        if (this.state.voiceLang !== 'off' && this.state.currentVoicePrompt) {
-          this.requestVoiceSpeak(this.state.currentVoicePrompt, this.state.voiceLang, '')
-        }
+        this.toggleHudLayout()
       })
 
       this.state.widgets.halfActionBtn = createWidget(widget.BUTTON, {
@@ -767,14 +781,7 @@ Page(
         color: 0x38bdf8,
         text_size: 18,
         text: 'HIDE',
-        click_func: () => {
-          if (this.currentStyle() === 'txt') {
-            this.cycleMapStyle()
-          } else {
-            this.state.halfDismissedStepKey = this.state.nextStepKey || '__dismissed__'
-            this.updateHalfScreenTurnHud()
-          }
-        }
+        click_func: () => this.toggleHudLayout()
       })
 
       this.state.widgets.halfTurnGroup = [
@@ -901,6 +908,9 @@ Page(
       try {
         onGesture({
           callback: (ev) => {
+            if (ev === GESTURE_UP || ev === GESTURE_DOWN) {
+              return true
+            }
             if (ev === GESTURE_RIGHT) {
               if (this.state.suppressSwipeBack) {
                 return true
@@ -951,15 +961,42 @@ Page(
         : 0
     },
 
+    toggleHudLayout() {
+      if (this.state.halfTurnVisible) {
+        this.state.hudPinnedHalf = false
+        this.state.halfDismissedStepKey = this.state.nextStepKey || '__dismissed__'
+        if (this.currentStyle() === 'txt') {
+          this.state.mapStyleIdx = 0
+          if (this.state.widgets.styleBtn) {
+            this.state.widgets.styleBtn.setProperty(prop.TEXT, STYLE_LABELS[this.currentStyle()])
+          }
+          this.syncLayerVisibility()
+          this.updateBottomSub()
+          this.queueMapTile(false)
+        }
+        this.updateHalfScreenTurnHud()
+        showToast({ content: 'Compact HUD' })
+      } else {
+        if (this.state.freePan || this.state.overviewMode) {
+          this.recenterToLive()
+        }
+        this.state.hudPinnedHalf = true
+        this.state.halfDismissedStepKey = ''
+        this.updateHalfScreenTurnHud()
+        showToast({ content: 'Half-screen HUD' })
+      }
+    },
+
     updateHalfScreenTurnHud() {
       const group = this.state.widgets.halfTurnGroup
       if (!Array.isArray(group)) return
 
       const isTxtMode = this.currentStyle() === 'txt'
+      const nearThreshM = this.state.halfTurnVisible ? HALF_TURN_HIDE_M : HALF_TURN_TRIGGER_M
       const isNearTurn =
         !this.state.arrivedNotified &&
         this.state.nextStepActionable &&
-        this.state.nextStepDistM <= HALF_TURN_TRIGGER_M &&
+        this.state.nextStepDistM <= nearThreshM &&
         this.state.nextStepKey !== this.state.halfDismissedStepKey
       const shouldShow =
         !this.destroyed &&
@@ -967,15 +1004,38 @@ Page(
         !this.state.freePan &&
         !this.state.overviewMode &&
         !this.state.wrongWayAlert &&
-        (isTxtMode || isNearTurn)
+        (isTxtMode || this.state.hudPinnedHalf || isNearTurn)
 
       const changed = shouldShow !== this.state.halfTurnVisible
       this.state.halfTurnVisible = shouldShow
       if (changed) {
+        const topGroup = this.state.widgets.topHudGroup
+        if (Array.isArray(topGroup)) {
+          for (let i = 0; i < topGroup.length; i++) {
+            try {
+              topGroup[i].setProperty(prop.VISIBLE, !shouldShow)
+            } catch (_) {}
+          }
+        }
         for (let i = 0; i < group.length; i++) {
           try {
             group[i].setProperty(prop.VISIBLE, shouldShow)
           } catch (_) {}
+        }
+        if (!shouldShow) {
+          this.state.lastHalfRenderKey = ''
+          this.state.halfUrgent = false
+          if (!this.state.wrongWayAlert) {
+            if (this.state.widgets.turnArrow) {
+              this.state.widgets.turnArrow.setProperty(prop.TEXT, this.state.lastHudArrow || '↑')
+            }
+            if (this.state.widgets.turnDist) {
+              this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
+            }
+            if (this.state.widgets.turnRoad) {
+              this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
+            }
+          }
         }
         if (
           this.currentStyle() !== 'vec' &&
@@ -993,7 +1053,9 @@ Page(
 
       const distM = this.state.nextStepDistM
       const action = this.state.nextStepAction || 'Continue'
-      const isUrgent = !this.state.arrivedNotified && this.state.nextStepActionable && distM <= 80
+      const urgentThreshM = this.state.halfUrgent ? 95 : 80
+      const isUrgent = !this.state.arrivedNotified && this.state.nextStepActionable && distM <= urgentThreshM
+      this.state.halfUrgent = isUrgent
       const bgColor = isUrgent ? 0x064e3b : 0x0b132b
       const accentColor = isUrgent ? 0x34d399 : 0x00e5ff
 
@@ -1013,6 +1075,14 @@ Page(
           : distM <= HALF_TURN_TRIGGER_M
             ? Math.max(16, Math.round(266 * (1 - Math.max(0, distM) / HALF_TURN_TRIGGER_M)))
             : 24
+      const arrowText = this.state.lastHudArrow || '↑'
+      const btnText = isTxtMode ? 'MAP' : 'HIDE'
+
+      const renderKey = `${bgColor}|${accentColor}|${arrowText}|${titleText}|${roadText}|${progW}|${btnText}`
+      if (!changed && renderKey === this.state.lastHalfRenderKey) {
+        return
+      }
+      this.state.lastHalfRenderKey = renderKey
 
       if (this.state.widgets.halfBg) {
         this.state.widgets.halfBg.setProperty(prop.COLOR, bgColor)
@@ -1022,7 +1092,7 @@ Page(
       }
       if (this.state.widgets.halfArrow) {
         this.state.widgets.halfArrow.setProperty(prop.MORE, {
-          text: this.state.lastHudArrow || '↑',
+          text: arrowText,
           color: accentColor
         })
       }
@@ -1039,7 +1109,7 @@ Page(
         })
       }
       if (this.state.widgets.halfActionBtn) {
-        this.state.widgets.halfActionBtn.setProperty(prop.TEXT, isTxtMode ? 'MAP' : 'HIDE')
+        this.state.widgets.halfActionBtn.setProperty(prop.TEXT, btnText)
       }
     },
 
@@ -1124,7 +1194,7 @@ Page(
       if (this.state.widgets.bottomMain && this.state.lastBottomMainText) {
         this.state.widgets.bottomMain.setProperty(prop.TEXT, this.state.lastBottomMainText)
       }
-      if (!this.state.wrongWayAlert) {
+      if (!this.state.wrongWayAlert && !this.state.halfTurnVisible) {
         if (this.state.widgets.turnArrow) {
           this.state.widgets.turnArrow.setProperty(prop.TEXT, this.state.lastHudArrow || '↑')
         }
@@ -1935,7 +2005,12 @@ Page(
         const nextDistTxt = formatDistance(liveStepM)
         if (nextDistTxt !== this.state.lastHudDist) {
           this.state.lastHudDist = nextDistTxt
-          if (!this.state.wrongWayAlert && !this.state.dragActive && this.state.widgets.turnDist) {
+          if (
+            !this.state.wrongWayAlert &&
+            !this.state.dragActive &&
+            !this.state.halfTurnVisible &&
+            this.state.widgets.turnDist
+          ) {
             this.state.widgets.turnDist.setProperty(prop.TEXT, nextDistTxt)
           }
         }
@@ -2504,7 +2579,7 @@ Page(
       this.state.lastHudArrow = arrow
       this.state.lastHudDist = distText
       this.state.lastHudRoad = roadText
-      if (this.state.wrongWayAlert || this.state.dragActive) return
+      if (this.state.wrongWayAlert || this.state.dragActive || this.state.halfTurnVisible) return
       if (this.state.widgets.turnArrow) this.state.widgets.turnArrow.setProperty(prop.TEXT, arrow)
       if (this.state.widgets.turnDist) this.state.widgets.turnDist.setProperty(prop.TEXT, distText)
       if (this.state.widgets.turnRoad) this.state.widgets.turnRoad.setProperty(prop.TEXT, roadText)
@@ -2871,6 +2946,9 @@ Page(
       } catch (_) {}
       try {
         offGesture()
+      } catch (_) {}
+      try {
+        setScrollLock({ lock: false })
       } catch (_) {}
       try {
         setWakeUpRelaunch({ relaunch: false })
