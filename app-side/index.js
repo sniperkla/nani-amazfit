@@ -5,6 +5,7 @@ let mapTransferSeq = 0
 let voiceTransferSeq = 0
 let activeMapTx = null
 let activeMapDl = null
+let activeVoiceDl = null
 let latestMapReqSeq = 0
 let latestMapPageToken = ''
 
@@ -69,7 +70,7 @@ function parseJsonBody(res) {
   return res.body || null
 }
 
-async function rustFetch(path, method, bodyObj) {
+async function rustFetch(path, method, bodyObj, timeoutMs) {
   const cfg = getRustConfig()
   if (!cfg.enabled) throw new Error('RUST_NOT_CONFIGURED')
 
@@ -81,7 +82,8 @@ async function rustFetch(path, method, bodyObj) {
   const opts = {
     url: `${cfg.url}${path}`,
     method: method || 'GET',
-    headers
+    headers,
+    timeout: timeoutMs || 8000
   }
   if (bodyObj !== undefined) {
     opts.body = JSON.stringify(bodyObj)
@@ -172,7 +174,7 @@ async function handleNavUpdate(params) {
 
   if (cfg.enabled) {
     const payload = Object.assign({}, params || {}, { lang: reqLang })
-    const data = await rustFetch('/v1/nav/update', 'POST', payload)
+    const data = await rustFetch('/v1/nav/update', 'POST', payload, 5500)
     return data
   }
 
@@ -463,6 +465,13 @@ AppSideService(
       }
       const lang = (params && params.lang) === 'en' ? 'en' : 'th'
 
+      if (activeVoiceDl && typeof activeVoiceDl.cancel === 'function') {
+        try {
+          activeVoiceDl.cancel()
+        } catch (_) {}
+      }
+      activeVoiceDl = null
+
       voiceTransferSeq = (voiceTransferSeq + 1) % 2
       const rawName = `nav_voice_${voiceTransferSeq}.mp3`
 
@@ -473,13 +482,36 @@ AppSideService(
 
       const url = `${cfg.url}/v1/nav/voice.mp3?${qs}`
 
+      let settled = false
+      let guardTimer = null
+      const finish = (payload) => {
+        if (settled) return
+        settled = true
+        if (guardTimer) {
+          clearTimeout(guardTimer)
+          guardTimer = null
+        }
+        res(null, payload)
+      }
+
       try {
         const dlTask = this.download(url, {
           filePath: rawName,
           timeout: 8000
         })
+        activeVoiceDl = dlTask
+
+        guardTimer = setTimeout(() => {
+          if (activeVoiceDl === dlTask) activeVoiceDl = null
+          try {
+            if (dlTask && typeof dlTask.cancel === 'function') dlTask.cancel()
+          } catch (_) {}
+          finish({ ok: false, error: 'voice_dl:timeout' })
+        }, 8500)
 
         dlTask.onSuccess = (dlData) => {
+          if (activeVoiceDl === dlTask) activeVoiceDl = null
+          if (settled) return
           try {
             const downloadedPath =
               (dlData && dlData.filePath) || `data://download/${rawName}`
@@ -487,18 +519,19 @@ AppSideService(
               type: 'voice',
               lang
             })
-            res(null, { ok: true, queued: true })
+            finish({ ok: true, queued: true })
           } catch (err) {
-            res(null, { ok: false, error: `voice_tx: ${err && err.message ? err.message : err}` })
+            finish({ ok: false, error: `voice_tx: ${err && err.message ? err.message : err}` })
           }
         }
 
         dlTask.onFail = (failData) => {
+          if (activeVoiceDl === dlTask) activeVoiceDl = null
           const code = failData && (failData.code || failData.status || failData.message)
-          res(null, { ok: false, error: `voice_dl: ${code || 'network'}` })
+          finish({ ok: false, error: `voice_dl: ${code || 'network'}` })
         }
       } catch (err) {
-        res(null, { ok: false, error: String(err && err.message ? err.message : err) })
+        finish({ ok: false, error: String(err && err.message ? err.message : err) })
       }
     },
 

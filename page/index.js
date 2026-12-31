@@ -44,7 +44,9 @@ Page(
     },
 
     onInit() {
+      this.destroyed = false
       this.holdTimer = null
+      this.lastListRenderKey = ''
       try {
         this.vibrator = new Vibrator()
       } catch (_) {
@@ -155,6 +157,7 @@ Page(
       try {
         this.geo = new Geolocation()
         this.geoCallback = () => {
+          if (this.destroyed) return
           if (this.geo.getStatus() === 'A') {
             const lat = this.geo.getLatitude()
             const lng = this.geo.getLongitude()
@@ -174,7 +177,7 @@ Page(
               }
               const app = getApp()
               if (app && app.globalData) app.globalData.lastFix = this.state.gpsFix
-              if (this.state.widgets.gpsBadge) {
+              if (firstLiveFix && this.state.widgets.gpsBadge) {
                 this.state.widgets.gpsBadge.setProperty(prop.MORE, {
                   text: 'GPS: Locked',
                   color: 0x22c55e
@@ -210,11 +213,12 @@ Page(
 
       const syncParams = { mode: this.state.travelMode }
       if (this.state.gpsFix) {
-        syncParams.lat = this.state.gpsFix.lat
-        syncParams.lng = this.state.gpsFix.lng
+        syncParams.lat = Math.round(this.state.gpsFix.lat * 1e5) / 1e5
+        syncParams.lng = Math.round(this.state.gpsFix.lng * 1e5) / 1e5
       }
       this.request({ method: 'SYNC_TELEGRAM', params: syncParams }, { timeout: 10000 })
         .then((res) => {
+          if (this.destroyed) return
           this.state.syncing = false
           if (this.state.widgets.syncBtn) {
             this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Refresh List')
@@ -244,6 +248,7 @@ Page(
           this.renderList()
         })
         .catch(() => {
+          if (this.destroyed) return
           this.state.syncing = false
           if (this.state.widgets.syncBtn) {
             this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Refresh List')
@@ -264,7 +269,9 @@ Page(
         method: 'SET_MODE',
         params: { mode: this.state.travelMode }
       })
-        .then(() => this.syncNow(false))
+        .then(() => {
+          if (!this.destroyed) this.syncNow(false)
+        })
         .catch(() => {})
     },
 
@@ -349,8 +356,28 @@ Page(
     },
 
     renderList() {
-      this.clearListWidgets()
       const list = this.state.destinations
+      const fixKey = this.state.gpsFix
+        ? `${Math.round(this.state.gpsFix.lat * 1e3)},${Math.round(this.state.gpsFix.lng * 1e3)}`
+        : ''
+      const renderKey = `${this.state.selectedDeleteId || ''}|${fixKey}|${
+        Array.isArray(list)
+          ? list
+              .map(
+                (d) =>
+                  `${d.id}:${d.name}:${d.favorite ? 1 : 0}:${
+                    d.road_distance_m != null ? d.road_distance_m : ''
+                  }:${d.road_duration_s != null ? d.road_duration_s : ''}`
+              )
+              .join(';')
+          : ''
+      }`
+      if (renderKey === this.lastListRenderKey && this.state.widgets.listWidgets.length > 0) {
+        return
+      }
+      this.lastListRenderKey = renderKey
+
+      this.clearListWidgets()
       const added = []
 
       if (!list || list.length === 0) {
@@ -536,7 +563,7 @@ Page(
           this.clearHoldTimer()
           this.holdTimer = setTimeout(() => {
             this.holdTimer = null
-            if (moved) return
+            if (this.destroyed || moved) return
             longPressed = true
             this.pulseVibrate()
             this.state.selectedDeleteId = dest.id
@@ -574,6 +601,7 @@ Page(
     },
 
     onDestroy() {
+      this.destroyed = true
       this.clearHoldTimer()
       if (this.state.hasLiveGps && this.state.gpsFix) {
         try {

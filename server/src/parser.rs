@@ -180,7 +180,43 @@ pub fn extract_coords_from_url(url_str: &str) -> Option<ParsedLocation> {
     None
 }
 
+fn no_redirect_client() -> Option<&'static Client> {
+    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(8))
+                .connect_timeout(std::time::Duration::from_secs(4))
+                .pool_idle_timeout(std::time::Duration::from_secs(30))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 pub fn extract_coords_from_text(text: &str) -> Option<ParsedLocation> {
+    if let Some((lat, lng)) = parse_dms_coords(text) {
+        let leftover = dms_coord_regex()
+            .replace(text, " ")
+            .trim_start_matches("/go")
+            .replace([':', '|'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let name = if leftover.is_empty() {
+            format!("{:.4}, {:.4}", lat, lng)
+        } else {
+            leftover
+        };
+        return Some(ParsedLocation {
+            name,
+            lat,
+            lng,
+            source: "TG",
+        });
+    }
+
     let caps = plain_coord_regex().captures(text)?;
     let full = caps.get(0)?.as_str();
     let lat: f64 = caps.get(1)?.as_str().parse().ok()?;
@@ -284,15 +320,11 @@ fn unwrap_consent_continue_url(url_str: &str) -> Option<String> {
 
 async fn resolve_map_url(client: &Client, link: &str) -> Option<ParsedLocation> {
     let mut place_hint = extract_place_name_from_url(link);
-    let no_redir = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .ok();
 
-    // Walk redirects hop-by-hop so maps.app.goo.gl 302 Location headers are parsed immediately
-    // before Google can redirect cloud IPs to a consent wall or heavy JS page.
-    if let Some(step_client) = no_redir {
+    // Reuse a shared no-redirect Client (avoids rebuilding TLS cert store per message)
+    // and walk redirects hop-by-hop so maps.app.goo.gl 302 Location headers are parsed
+    // immediately before Google redirects cloud IPs to a consent wall or heavy JS page.
+    if let Some(step_client) = no_redirect_client() {
         let mut current = link.to_string();
         for _ in 0..6 {
             if let Some(unwrapped) = unwrap_consent_continue_url(&current) {
@@ -499,7 +531,8 @@ async fn geocode_nominatim(client: &Client, query: &str) -> Option<ParsedLocatio
     let resp = client
         .get("https://nominatim.openstreetmap.org/search")
         .query(&[("format", "json"), ("limit", "1"), ("q", query)])
-        .header("User-Agent", "AmazfitTGNavRust/1.0")
+        .timeout(std::time::Duration::from_secs(5))
+        .header("User-Agent", "AmazfitTGNavRust/1.0 (personal-watch-nav)")
         .send()
         .await
         .ok()?;
@@ -538,6 +571,7 @@ pub async fn parse_user_text(client: &Client, text: &str) -> Option<ParsedLocati
         let mut parsed = extract_coords_from_url(link);
         if parsed.is_none()
             && (link.contains("google.com/maps")
+                || (link.contains(".google.") && link.contains("/maps"))
                 || link.contains("maps.google.")
                 || link.contains("maps.app.goo.gl")
                 || link.contains("goo.gl/maps")
@@ -617,4 +651,26 @@ fn percent_decode_basic(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_3d4d_pin_over_viewport_center() {
+        let url = "https://www.google.co.th/maps/place/Central+Phuket/@7.8900,98.3600,15z/data=!3m1!4b1!4m6!3m5!1s0x0:0x0!8m2!3d7.89081!4d98.36624";
+        let loc = extract_coords_from_url(url).unwrap();
+        assert!((loc.lat - 7.89081).abs() < 1e-5);
+        assert!((loc.lng - 98.36624).abs() < 1e-5);
+        assert_eq!(loc.name, "Central Phuket");
+    }
+
+    #[test]
+    fn extracts_dms_from_text() {
+        let loc = extract_coords_from_text(r#"7°52'51.0"N 98°22'23.2"E Home"#).unwrap();
+        assert!((loc.lat - 7.880833).abs() < 1e-4);
+        assert!((loc.lng - 98.373111).abs() < 1e-4);
+        assert_eq!(loc.name, "Home");
+    }
 }

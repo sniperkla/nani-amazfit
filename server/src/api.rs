@@ -1,6 +1,9 @@
 use crate::config::Config;
 use crate::db::{Database, Destination};
-use crate::geo::{bearing_deg, haversine_m, is_valid_coord, snap_to_polyline};
+use crate::geo::{
+    bearing_deg, build_cum_rem_dist, haversine_m, is_valid_coord, snap_to_polyline_forward,
+    snap_to_polyline_hint,
+};
 use crate::map_renderer::MapRenderer;
 use crate::router_engine::{compute_road_matrix, compute_route, ComputedRoute, RouteStep};
 use crate::voice::{
@@ -18,19 +21,33 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+const MAX_ACTIVE_SESSIONS: usize = 64;
+const SESSION_TTL_MS: i64 = 7_200_000;
+const REROUTE_COOLDOWN_MS: i64 = 5_000;
+const SEVERE_REROUTE_COOLDOWN_MS: i64 = 3_500;
+
 pub struct NavSession {
+    #[allow(dead_code)]
     pub id: String,
     pub dest_id: String,
+    #[allow(dead_code)]
     pub dest_name: String,
     pub dest_lat: f64,
     pub dest_lng: f64,
     pub mode: String,
-    pub route: ComputedRoute,
-    pub step_rem_m: Vec<Option<f64>>,
+    pub route: Arc<ComputedRoute>,
+    pub full_points: Arc<Vec<[f64; 2]>>,
+    pub full_rem_m: Arc<Vec<f64>>,
+    pub watch_rem_m: Arc<Vec<f64>>,
+    pub step_rem_m: Arc<Vec<Option<f64>>>,
     pub last_traveled_idx: usize,
+    pub last_watch_idx: usize,
+    pub off_route_streak: u8,
+    pub last_reroute_ms: i64,
     pub last_updated_ms: i64,
 }
 
@@ -41,12 +58,16 @@ pub struct AppState {
     pub renderer: Arc<MapRenderer>,
     pub voice: Arc<VoiceEngine>,
     pub sessions: RwLock<HashMap<String, NavSession>>,
+    pub started_at: Instant,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/v1/destinations", get(list_destinations).post(create_destination))
+        .route(
+            "/v1/destinations",
+            get(list_destinations).post(create_destination),
+        )
         .route("/v1/destinations/{id}", delete(delete_destination))
         .route("/v1/destinations/{id}/favorite", post(toggle_favorite))
         .route("/v1/mode", post(set_mode))
@@ -56,16 +77,33 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Constant-time byte comparison to prevent API key timing side-channels.
+#[inline]
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn check_auth(cfg: &Config, headers: &HeaderMap, query_key: Option<&str>) -> Result<(), StatusCode> {
-    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    let expected = cfg.api_key.as_bytes();
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         if let Some(token) = auth.strip_prefix("Bearer ") {
-            if token.trim() == cfg.api_key {
+            if ct_eq(token.trim().as_bytes(), expected) {
                 return Ok(());
             }
         }
     }
     if let Some(k) = query_key {
-        if k.trim() == cfg.api_key {
+        if ct_eq(k.trim().as_bytes(), expected) {
             return Ok(());
         }
     }
@@ -74,12 +112,20 @@ fn check_auth(cfg: &Config, headers: &HeaderMap, query_key: Option<&str>) -> Res
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let active_sessions = state
+        .sessions
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
     Json(serde_json::json!({
         "ok": true,
         "service": "tg-nav-server",
         "routing": if state.cfg.google_maps_api_key.is_some() { "google_routes_v2+osrm" } else { "osrm" },
         "telegram": state.cfg.telegram_bot_token.is_some(),
-        "voice": true
+        "voice": true,
+        "uptime_s": state.started_at.elapsed().as_secs(),
+        "active_sessions": active_sessions,
+        "cached_tiles": state.renderer.tile_cache_len()
     }))
 }
 
@@ -270,10 +316,23 @@ struct NavUpdateResponse {
 
 #[derive(Serialize)]
 struct NextTurnInfo {
+    step_idx: usize,
     r#type: String,
     r#mod: String,
     name: String,
     distance_m: i64,
+}
+
+struct ExistingSessionSnap {
+    route: Arc<ComputedRoute>,
+    full_points: Arc<Vec<[f64; 2]>>,
+    full_rem_m: Arc<Vec<f64>>,
+    watch_rem_m: Arc<Vec<f64>>,
+    step_rem_m: Arc<Vec<Option<f64>>>,
+    full_snap: Option<crate::geo::SnapResult>,
+    watch_snap: Option<crate::geo::SnapResult>,
+    off_route_streak: u8,
+    last_reroute_ms: i64,
 }
 
 async fn nav_update(
@@ -293,7 +352,9 @@ async fn nav_update(
         } else if let (Some(tl), Some(tg)) = (req.to_lat, req.to_lng) {
             (
                 did.clone(),
-                req.to_name.clone().unwrap_or_else(|| "Destination".to_string()),
+                req.to_name
+                    .clone()
+                    .unwrap_or_else(|| "Destination".to_string()),
                 tl,
                 tg,
             )
@@ -303,7 +364,9 @@ async fn nav_update(
     } else if let (Some(tl), Some(tg)) = (req.to_lat, req.to_lng) {
         (
             "inline".to_string(),
-            req.to_name.clone().unwrap_or_else(|| "Destination".to_string()),
+            req.to_name
+                .clone()
+                .unwrap_or_else(|| "Destination".to_string()),
             tl,
             tg,
         )
@@ -328,53 +391,165 @@ async fn nav_update(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let force = req.force_reroute.unwrap_or(false);
+    let now_ms = Utc::now().timestamp_millis();
 
-    // Check existing session and whether we drifted off-route
-    let mut need_route = force;
-    let existing_session = {
+    // Zero-copy read & single O(1)-windowed snap on existing session
+    let existing: Option<ExistingSessionSnap> = {
         let map = state.sessions.read().unwrap_or_else(|e| e.into_inner());
         map.get(&session_id).and_then(|s| {
             if s.dest_id == dest_id && s.mode == mode {
-                Some((s.route.clone(), s.step_rem_m.clone()))
+                let full_snap = snap_to_polyline_hint(
+                    req.lat,
+                    req.lng,
+                    &s.route.full_points,
+                    Some(&s.full_rem_m),
+                    Some(s.last_traveled_idx),
+                );
+                let watch_snap = snap_to_polyline_hint(
+                    req.lat,
+                    req.lng,
+                    &s.route.watch_points,
+                    Some(&s.watch_rem_m),
+                    Some(s.last_watch_idx),
+                );
+                Some(ExistingSessionSnap {
+                    route: Arc::clone(&s.route),
+                    full_points: Arc::clone(&s.full_points),
+                    full_rem_m: Arc::clone(&s.full_rem_m),
+                    watch_rem_m: Arc::clone(&s.watch_rem_m),
+                    step_rem_m: Arc::clone(&s.step_rem_m),
+                    full_snap,
+                    watch_snap,
+                    off_route_streak: s.off_route_streak,
+                    last_reroute_ms: s.last_reroute_ms,
+                })
             } else {
                 None
             }
         })
     };
 
-    let is_initial_route = existing_session.is_none();
+    let is_initial_route = existing.is_none();
+    let mut next_streak = 0u8;
 
-    if existing_session.is_none() {
-        need_route = true;
-    } else if let Some((ref r, _)) = existing_session {
-        if let Some(snap) = snap_to_polyline(req.lat, req.lng, &r.full_points) {
-            if snap.distance_to_route_m > state.cfg.off_route_threshold_m {
-                need_route = true;
+    let need_route = if force || existing.is_none() {
+        true
+    } else if let Some(ref ex) = existing {
+        if ex.route.is_direct && now_ms - ex.last_reroute_ms >= REROUTE_COOLDOWN_MS {
+            // Upgrade from emergency direct-line route as soon as upstream routing recovers
+            true
+        } else if let Some(snap) = ex.full_snap {
+            let off_m = snap.distance_to_route_m;
+            if off_m > state.cfg.off_route_threshold_m {
+                next_streak = ex.off_route_streak.saturating_add(1);
+                let severe = off_m > state.cfg.off_route_threshold_m * 2.2;
+                let since_reroute = now_ms - ex.last_reroute_ms;
+                if severe {
+                    since_reroute >= SEVERE_REROUTE_COOLDOWN_MS
+                } else {
+                    next_streak >= 2 && since_reroute >= REROUTE_COOLDOWN_MS
+                }
+            } else {
+                false
             }
+        } else {
+            false
         }
-    }
-
-    let (route, step_rem_m, rerouted) = if need_route {
-        let computed = compute_route(
-            &state.client,
-            &state.cfg,
-            req.lat,
-            req.lng,
-            dest_lat,
-            dest_lng,
-            &mode,
-        )
-        .await;
-        let step_rem = precompute_step_rem_m(&computed.full_points, &computed.steps);
-        (computed, step_rem, true)
     } else {
-        let (r, sr) = existing_session.unwrap();
-        (r, sr, false)
+        false
     };
 
-    // Road-snap onto watch polyline & full polyline
-    let full_snap = snap_to_polyline(req.lat, req.lng, &route.full_points);
-    let watch_snap = snap_to_polyline(req.lat, req.lng, &route.watch_points);
+    let (route, full_points, full_rem_m, watch_rem_m, step_rem_m, full_snap, watch_snap, rerouted, last_reroute_ms) =
+        if need_route {
+            let computed = compute_route(
+                &state.client,
+                &state.cfg,
+                req.lat,
+                req.lng,
+                dest_lat,
+                dest_lng,
+                &mode,
+            )
+            .await;
+
+            // Never downgrade a valid road route to a direct-line fallback on transient API failure
+            // unless force-requested or user drifted > 150m off the old route.
+            let keep_existing = computed.is_direct
+                && !force
+                && existing
+                    .as_ref()
+                    .map(|ex| {
+                        !ex.route.is_direct
+                            && ex
+                                .full_snap
+                                .map(|s| s.distance_to_route_m < 150.0)
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+
+            if keep_existing {
+                let ex = existing.unwrap();
+                (
+                    ex.route,
+                    ex.full_points,
+                    ex.full_rem_m,
+                    ex.watch_rem_m,
+                    ex.step_rem_m,
+                    ex.full_snap,
+                    ex.watch_snap,
+                    false,
+                    ex.last_reroute_ms,
+                )
+            } else {
+                let f_pts = Arc::new(computed.full_points.clone());
+                let f_rem = Arc::new(build_cum_rem_dist(&computed.full_points));
+                let w_rem = Arc::new(build_cum_rem_dist(&computed.watch_points));
+                let s_rem = Arc::new(precompute_step_rem_m(
+                    &computed.full_points,
+                    &f_rem,
+                    &computed.steps,
+                ));
+                let f_snap = snap_to_polyline_hint(
+                    req.lat,
+                    req.lng,
+                    &computed.full_points,
+                    Some(&f_rem),
+                    Some(0),
+                );
+                let w_snap = snap_to_polyline_hint(
+                    req.lat,
+                    req.lng,
+                    &computed.watch_points,
+                    Some(&w_rem),
+                    Some(0),
+                );
+                next_streak = 0;
+                (
+                    Arc::new(computed),
+                    f_pts,
+                    f_rem,
+                    w_rem,
+                    s_rem,
+                    f_snap,
+                    w_snap,
+                    true,
+                    now_ms,
+                )
+            }
+        } else {
+            let ex = existing.unwrap();
+            (
+                ex.route,
+                ex.full_points,
+                ex.full_rem_m,
+                ex.watch_rem_m,
+                ex.step_rem_m,
+                ex.full_snap,
+                ex.watch_snap,
+                false,
+                ex.last_reroute_ms,
+            )
+        };
 
     let (snapped_lat, snapped_lng, off_route_m, rem_dist_m) = match full_snap {
         Some(s) => (
@@ -391,6 +566,7 @@ async fn nav_update(
         ),
     };
 
+    let full_seg_idx = full_snap.map(|s| s.segment_index).unwrap_or(0);
     let traveled_idx = watch_snap.map(|s| s.segment_index).unwrap_or(0);
     let dist_to_dest = haversine_m(req.lat, req.lng, dest_lat, dest_lng);
     let arrived = dist_to_dest <= state.cfg.arrival_threshold_m;
@@ -402,7 +578,13 @@ async fn nav_update(
         rem_dist_m / speed
     };
 
-    let next_step = pick_next_step(snapped_lat, snapped_lng, rem_dist_m, &step_rem_m, &route.steps);
+    let next_step = pick_next_step(
+        snapped_lat,
+        snapped_lng,
+        rem_dist_m,
+        &step_rem_m,
+        &route.steps,
+    );
     let bearing = bearing_deg(snapped_lat, snapped_lng, dest_lat, dest_lng).round() as i64;
 
     let voice_lang = normalize_lang(req.lang.as_deref().unwrap_or("th"));
@@ -435,26 +617,49 @@ async fn nav_update(
         step_dist,
     );
 
-    // Save/refresh session (evict stale sessions older than 2 hours)
+    // Update session in-place (zero Vec/Route cloning on hot path) & bound session map size
     {
-        let now_ms = Utc::now().timestamp_millis();
         let mut map = state.sessions.write().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, v| now_ms - v.last_updated_ms < 7_200_000);
-        map.insert(
-            session_id.clone(),
-            NavSession {
-                id: session_id.clone(),
-                dest_id,
-                dest_name,
-                dest_lat,
-                dest_lng,
-                mode,
-                route: route.clone(),
-                step_rem_m,
-                last_traveled_idx: full_snap.map(|s| s.segment_index).unwrap_or(0),
-                last_updated_ms: now_ms,
-            },
-        );
+        if !rerouted {
+            if let Some(sess) = map.get_mut(&session_id) {
+                sess.last_traveled_idx = full_seg_idx;
+                sess.last_watch_idx = traveled_idx;
+                sess.off_route_streak = next_streak;
+                sess.last_updated_ms = now_ms;
+            }
+        } else {
+            map.retain(|_, v| now_ms - v.last_updated_ms < SESSION_TTL_MS);
+            if map.len() >= MAX_ACTIVE_SESSIONS && !map.contains_key(&session_id) {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_updated_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+            map.insert(
+                session_id.clone(),
+                NavSession {
+                    id: session_id.clone(),
+                    dest_id,
+                    dest_name,
+                    dest_lat,
+                    dest_lng,
+                    mode,
+                    route: Arc::clone(&route),
+                    full_points,
+                    full_rem_m,
+                    watch_rem_m,
+                    step_rem_m,
+                    last_traveled_idx: full_seg_idx,
+                    last_watch_idx: traveled_idx,
+                    off_route_streak: next_streak,
+                    last_reroute_ms,
+                    last_updated_ms: now_ms,
+                },
+            );
+        }
     }
 
     if rerouted || arrived {
@@ -472,7 +677,7 @@ async fn nav_update(
     Ok(Json(NavUpdateResponse {
         ok: true,
         session_id,
-        provider: route.provider,
+        provider: route.provider.clone(),
         rerouted,
         arrived,
         is_direct: route.is_direct,
@@ -487,21 +692,36 @@ async fn nav_update(
         voice_cue,
         voice_prompt,
         points: if rerouted {
-            Some(route.watch_points)
+            Some(route.watch_points.clone())
         } else {
             None
         },
     }))
 }
 
-fn precompute_step_rem_m(full_points: &[[f64; 2]], steps: &[RouteStep]) -> Vec<Option<f64>> {
+/// Monotonically snaps each ordered step along the full route polyline so loops/U-turns
+/// never mis-associate a step with the opposite leg.
+fn precompute_step_rem_m(
+    full_points: &[[f64; 2]],
+    full_rem_m: &[f64],
+    steps: &[RouteStep],
+) -> Vec<Option<f64>> {
     if full_points.len() < 2 {
         return vec![None; steps.len()];
     }
-    steps
-        .iter()
-        .map(|st| snap_to_polyline(st.lat, st.lng, full_points).map(|s| s.remaining_distance_m))
-        .collect()
+    let mut out = Vec::with_capacity(steps.len());
+    let mut min_seg = 0usize;
+    for st in steps {
+        if let Some(s) =
+            snap_to_polyline_forward(st.lat, st.lng, full_points, Some(full_rem_m), min_seg)
+        {
+            min_seg = s.segment_index;
+            out.push(Some(s.remaining_distance_m));
+        } else {
+            out.push(None);
+        }
+    }
+    out
 }
 
 fn pick_next_step(
@@ -517,6 +737,7 @@ fn pick_next_step(
     if steps.len() == 1 {
         let s = &steps[0];
         return Some(NextTurnInfo {
+            step_idx: 0,
             r#type: s.r#type.clone(),
             r#mod: s.r#mod.clone(),
             name: s.name.clone(),
@@ -524,22 +745,24 @@ fn pick_next_step(
         });
     }
 
-    // Select the first upcoming step strictly ahead of the user along the route polyline
-    // using precomputed step remaining distances (O(S) per update instead of snapping each step).
+    // Select the first upcoming non-depart step >= 3.0m ahead along the monotonic route polyline
+    // (keeps turns visible all the way to the intersection instead of vanishing 14m early).
     let mut best_ahead: Option<(usize, f64)> = None;
-    for (i, _) in steps.iter().enumerate().skip(1) {
+    for (i, st) in steps.iter().enumerate().skip(1) {
+        if st.r#type.eq_ignore_ascii_case("depart") {
+            continue;
+        }
         if let Some(st_rem) = step_rem_m.get(i).copied().flatten() {
             let road_dist = user_rem_m - st_rem;
-            if road_dist >= 15.0 {
-                if best_ahead.map(|(_, d)| road_dist < d).unwrap_or(true) {
-                    best_ahead = Some((i, road_dist));
-                }
+            if road_dist >= 3.0 && best_ahead.map(|(_, d)| road_dist < d).unwrap_or(true) {
+                best_ahead = Some((i, road_dist));
             }
         }
     }
     if let Some((idx, road_dist)) = best_ahead {
         let st = &steps[idx];
         return Some(NextTurnInfo {
+            step_idx: idx,
             r#type: st.r#type.clone(),
             r#mod: st.r#mod.clone(),
             name: st.name.clone(),
@@ -547,12 +770,17 @@ fn pick_next_step(
         });
     }
 
-    let last = &steps[steps.len() - 1];
+    let last_idx = steps.len() - 1;
+    let last = &steps[last_idx];
     Some(NextTurnInfo {
+        step_idx: last_idx,
         r#type: last.r#type.clone(),
         r#mod: last.r#mod.clone(),
         name: last.name.clone(),
-        distance_m: haversine_m(lat, lng, last.lat, last.lng).round() as i64,
+        distance_m: user_rem_m
+            .min(haversine_m(lat, lng, last.lat, last.lng))
+            .max(0.0)
+            .round() as i64,
     })
 }
 
@@ -584,19 +812,19 @@ async fn render_nav_map(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let (mut points, traveled_idx, mut dest) = if let Some(ref sid) = q.session_id {
+    let (route_pts_opt, traveled_idx, mut dest) = if let Some(ref sid) = q.session_id {
         let map = state.sessions.read().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = map.get(sid) {
             (
-                s.route.full_points.clone(),
+                Some(Arc::clone(&s.full_points)),
                 s.last_traveled_idx,
                 Some([s.dest_lat, s.dest_lng]),
             )
         } else {
-            (Vec::new(), 0, None)
+            (None, 0, None)
         }
     } else {
-        (Vec::new(), 0, None)
+        (None, 0, None)
     };
 
     let user_pos = match (q.user_lat, q.user_lng) {
@@ -611,11 +839,17 @@ async fn render_nav_map(
             }
         }
     }
-    if points.is_empty() {
-        if let (Some(u), Some(d)) = (user_pos, dest) {
-            points = vec![u, d];
+
+    let points: Arc<Vec<[f64; 2]>> = match route_pts_opt {
+        Some(p) if !p.is_empty() => p,
+        _ => {
+            if let (Some(u), Some(d)) = (user_pos, dest) {
+                Arc::new(vec![u, d])
+            } else {
+                Arc::new(Vec::new())
+            }
         }
-    }
+    };
 
     let map_style = crate::map_renderer::MapStyle::from_str(q.style.as_deref().unwrap_or("dark"));
 
@@ -629,7 +863,7 @@ async fn render_nav_map(
             map_style,
             q.heading.unwrap_or(0.0),
             q.size.unwrap_or(480),
-            &points,
+            points,
             traveled_idx,
             dest,
             user_pos,
@@ -685,4 +919,59 @@ async fn render_nav_voice(
         mp3,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ct_eq_checks_exact_equality() {
+        assert!(ct_eq(b"secret123", b"secret123"));
+        assert!(!ct_eq(b"secret123", b"secret124"));
+        assert!(!ct_eq(b"secret123", b"secret12"));
+    }
+
+    #[test]
+    fn pick_next_step_keeps_turn_visible_down_to_3m() {
+        let steps = vec![
+            RouteStep {
+                r#type: "depart".into(),
+                r#mod: "".into(),
+                name: "Start Rd".into(),
+                dist: 300,
+                lat: 7.880,
+                lng: 98.390,
+            },
+            RouteStep {
+                r#type: "turn".into(),
+                r#mod: "left".into(),
+                name: "Main Rd".into(),
+                dist: 500,
+                lat: 7.883,
+                lng: 98.390,
+            },
+            RouteStep {
+                r#type: "arrive".into(),
+                r#mod: "".into(),
+                name: "".into(),
+                dist: 0,
+                lat: 7.883,
+                lng: 98.395,
+            },
+        ];
+        let step_rem = vec![Some(800.0), Some(500.0), Some(0.0)];
+
+        // 8m before the left turn: must still show Main Rd left turn (old 15m threshold skipped it!)
+        let ns = pick_next_step(7.8829, 98.390, 508.0, &step_rem, &steps).unwrap();
+        assert_eq!(ns.step_idx, 1);
+        assert_eq!(ns.r#mod, "left");
+        assert_eq!(ns.distance_m, 8);
+
+        // 2m past the left turn: smoothly advances to arrive (498m)
+        let ns2 = pick_next_step(7.883, 98.3901, 498.0, &step_rem, &steps).unwrap();
+        assert_eq!(ns2.step_idx, 2);
+        assert_eq!(ns2.r#type, "arrive");
+        assert_eq!(ns2.distance_m, 498);
+    }
 }

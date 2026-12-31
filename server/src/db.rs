@@ -2,7 +2,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +31,9 @@ impl Database {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -8000)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
 
         conn.execute_batch(
             "
@@ -57,6 +60,16 @@ impl Database {
         })
     }
 
+    #[inline]
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn checkpoint(&self) {
+        let conn = self.lock_conn();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
     pub fn add_destination(
         &self,
         name: &str,
@@ -73,7 +86,7 @@ impl Database {
             favorite: false,
             created_at: Utc::now().timestamp_millis(),
         };
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO destinations (id, name, lat, lng, source, favorite, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -91,8 +104,8 @@ impl Database {
     }
 
     pub fn list_destinations(&self, limit: usize) -> Result<Vec<Destination>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, lat, lng, source, favorite, created_at
              FROM destinations
              ORDER BY favorite DESC, created_at DESC
@@ -118,8 +131,8 @@ impl Database {
     }
 
     pub fn get_destination(&self, id: &str) -> Result<Option<Destination>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, lat, lng, source, favorite, created_at
              FROM destinations WHERE id = ?1",
         )?;
@@ -141,7 +154,7 @@ impl Database {
     }
 
     pub fn delete_destination(&self, id: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM destinations WHERE id = ?1", params![id])?;
         Ok(changed > 0)
     }
@@ -151,7 +164,7 @@ impl Database {
         if clean.is_empty() {
             return Ok(false);
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let changed = conn.execute(
             "UPDATE destinations SET name = ?1 WHERE id = ?2",
             params![clean, id],
@@ -160,7 +173,7 @@ impl Database {
     }
 
     pub fn toggle_favorite(&self, id: &str) -> Result<Option<bool>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let current: Option<i32> = conn
             .query_row(
                 "SELECT favorite FROM destinations WHERE id = ?1",
@@ -180,22 +193,19 @@ impl Database {
     }
 
     pub fn clear_non_favorites(&self) -> Result<usize, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM destinations WHERE favorite = 0", [])
     }
 
     pub fn clear_all(&self) -> Result<usize, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM destinations", [])
     }
 
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let res = conn.query_row(
-            "SELECT value FROM kv_store WHERE key = ?1",
-            params![key],
-            |row| row.get(0),
-        );
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached("SELECT value FROM kv_store WHERE key = ?1")?;
+        let res = stmt.query_row(params![key], |row| row.get(0));
         match res {
             Ok(v) => Ok(Some(v)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -204,7 +214,7 @@ impl Database {
     }
 
     pub fn set_kv(&self, key: &str, value: &str) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO kv_store (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",

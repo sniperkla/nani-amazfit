@@ -5,12 +5,17 @@ const RAD_TO_DEG = 180 / Math.PI
 export function haversineDistance(lat1, lng1, lat2, lng2) {
   const dLat = (lat2 - lat1) * DEG_TO_RAD
   const dLng = (lng2 - lng1) * DEG_TO_RAD
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(lat1 * DEG_TO_RAD) *
-      Math.cos(lat2 * DEG_TO_RAD) *
-      Math.sin(dLng / 2) *
-      Math.sin(dLng / 2)
+  const a = Math.min(
+    1,
+    Math.max(
+      0,
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(lat1 * DEG_TO_RAD) *
+          Math.cos(lat2 * DEG_TO_RAD) *
+          Math.sin(dLng / 2) *
+          Math.sin(dLng / 2)
+    )
+  )
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
   return EARTH_RADIUS_M * c
 }

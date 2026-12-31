@@ -1,7 +1,7 @@
 # Stage 1: Build optimized release binary
 FROM rust:slim-bookworm AS builder
 WORKDIR /app
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock* ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
 
 COPY src ./src
@@ -24,5 +24,8 @@ USER appuser
 ENV BIND_ADDR=0.0.0.0:3200
 ENV DATABASE_PATH=/app/data/tg_nav.db
 EXPOSE 3200
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/tg-nav-server", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/tg-nav-server"]

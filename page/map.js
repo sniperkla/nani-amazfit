@@ -85,6 +85,10 @@ function angleDiffDeg(a, b) {
   return Math.abs((((a - b) % 360) + 540) % 360 - 180)
 }
 
+function round5(v) {
+  return Math.round(v * 1e5) / 1e5
+}
+
 function offsetCoord(lat, lng, distM, brgDeg) {
   const rad = (brgDeg * Math.PI) / 180
   const dLat = (Math.cos(rad) * distM) / 110540
@@ -222,6 +226,13 @@ Page(
       this.lastProgressUiTs = 0
       this.lastCompassTs = 0
       this.lastVibrateTs = 0
+      this.renderedSpeedKmh = -1
+      this.renderedExploreMode = null
+      this.renderedBottomSub = ''
+      this.renderedBottomMain = ''
+      this.renderedHudArrow = ''
+      this.renderedHudDist = ''
+      this.renderedHudRoad = ''
       const app = getApp()
       const gd = (app && app.globalData) || {}
       if (gd.selectedDestination) {
@@ -1385,14 +1396,20 @@ Page(
           this.state.lastHalfRenderKey = ''
           this.state.halfUrgent = false
           if (!this.state.wrongWayAlert) {
+            const a = this.state.lastHudArrow || '↑'
+            const d = this.state.lastHudDist || ''
+            const r = this.state.lastHudRoad || ''
+            this.renderedHudArrow = a
+            this.renderedHudDist = d
+            this.renderedHudRoad = r
             if (this.state.widgets.turnArrow) {
-              this.state.widgets.turnArrow.setProperty(prop.TEXT, this.state.lastHudArrow || '↑')
+              this.state.widgets.turnArrow.setProperty(prop.TEXT, a)
             }
             if (this.state.widgets.turnDist) {
-              this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
+              this.state.widgets.turnDist.setProperty(prop.TEXT, d)
             }
             if (this.state.widgets.turnRoad) {
-              this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
+              this.state.widgets.turnRoad.setProperty(prop.TEXT, r)
             }
           }
         }
@@ -1668,7 +1685,10 @@ Page(
     updateExploreBtn() {
       const btn = this.state.widgets.exploreBtn
       if (!btn) return
-      if (this.state.freePan || this.state.overviewMode) {
+      const isExplore = Boolean(this.state.freePan || this.state.overviewMode)
+      if (isExplore === this.renderedExploreMode) return
+      this.renderedExploreMode = isExplore
+      if (isExplore) {
         btn.setProperty(prop.MORE, { normal_color: 0xd97706, color: 0xffffff })
         btn.setProperty(prop.TEXT, 'LIVE')
       } else {
@@ -1705,18 +1725,29 @@ Page(
       this.updateSpeedBadge()
       this.updateExploreBtn()
       this.updateBottomSub()
-      if (this.state.widgets.bottomMain && this.state.lastBottomMainText) {
+      if (
+        this.state.widgets.bottomMain &&
+        this.state.lastBottomMainText &&
+        this.state.lastBottomMainText !== this.renderedBottomMain
+      ) {
+        this.renderedBottomMain = this.state.lastBottomMainText
         this.state.widgets.bottomMain.setProperty(prop.TEXT, this.state.lastBottomMainText)
       }
       if (!this.state.wrongWayAlert && !this.state.halfTurnVisible) {
-        if (this.state.widgets.turnArrow) {
-          this.state.widgets.turnArrow.setProperty(prop.TEXT, this.state.lastHudArrow || '↑')
+        const a = this.state.lastHudArrow || '↑'
+        const d = this.state.lastHudDist || ''
+        const r = this.state.lastHudRoad || ''
+        if (this.state.widgets.turnArrow && a !== this.renderedHudArrow) {
+          this.renderedHudArrow = a
+          this.state.widgets.turnArrow.setProperty(prop.TEXT, a)
         }
-        if (this.state.widgets.turnDist) {
-          this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
+        if (this.state.widgets.turnDist && d !== this.renderedHudDist) {
+          this.renderedHudDist = d
+          this.state.widgets.turnDist.setProperty(prop.TEXT, d)
         }
-        if (this.state.widgets.turnRoad) {
-          this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
+        if (this.state.widgets.turnRoad && r !== this.renderedHudRoad) {
+          this.renderedHudRoad = r
+          this.state.widgets.turnRoad.setProperty(prop.TEXT, r)
         }
       }
       this.updateHalfScreenTurnHud()
@@ -2225,7 +2256,8 @@ Page(
         centerFix = offsetCoord(liveFix.lat, liveFix.lng, lookAheadM, lookBrg)
       }
 
-      const navHeading = Math.round(this.getNavHeading(lookBrg))
+      const rawNavHeading = this.getNavHeading(lookBrg)
+      const navHeading = (Math.round(rawNavHeading / 5) * 5) % 360
       const reqHeading = this.state.overviewMode
         ? 0
         : this.state.freePan
@@ -2354,8 +2386,8 @@ Page(
 
       const reqParams = {
         session_id: this.state.sessionId || '',
-        lat: centerFix.lat,
-        lng: centerFix.lng,
+        lat: round5(centerFix.lat),
+        lng: round5(centerFix.lng),
         zoom: reqZoom,
         style,
         heading: reqHeading,
@@ -2366,13 +2398,13 @@ Page(
         tilt: useTilt ? 1 : 0
       }
       if (liveFix) {
-        reqParams.user_lat = liveFix.lat
-        reqParams.user_lng = liveFix.lng
+        reqParams.user_lat = round5(liveFix.lat)
+        reqParams.user_lng = round5(liveFix.lng)
         reqParams.user_heading = navHeading
       }
       if (destObj) {
-        reqParams.dest_lat = destObj.lat
-        reqParams.dest_lng = destObj.lng
+        reqParams.dest_lat = round5(destObj.lat)
+        reqParams.dest_lng = round5(destObj.lng)
       }
 
       this.request(
@@ -2573,10 +2605,12 @@ Page(
       const refFix = this.state.lastMapUserFix || this.state.lastMapFetchFix
       const movedM = refFix ? haversineDistance(refFix.lat, refFix.lng, lat, lng) : 9999
 
+      const liveFix = this.state.snappedFix || this.state.gpsFix || { lat, lng }
+      const navHdg = this.getNavHeading(this.getRouteLookAheadBearing(liveFix))
       if (
-        this.state.headingUp &&
+        (this.state.headingUp || this.state.tilt25d) &&
         elapsed >= 2000 &&
-        angleDiffDeg(this.state.headingDeg, this.state.tileHeading) >= 28
+        angleDiffDeg(navHdg, this.state.tileHeading) >= 25
       ) {
         return true
       }
@@ -2633,8 +2667,10 @@ Page(
             !this.state.wrongWayAlert &&
             !this.state.dragActive &&
             !this.state.halfTurnVisible &&
-            this.state.widgets.turnDist
+            this.state.widgets.turnDist &&
+            nextDistTxt !== this.renderedHudDist
           ) {
+            this.renderedHudDist = nextDistTxt
             this.state.widgets.turnDist.setProperty(prop.TEXT, nextDistTxt)
           }
         }
@@ -2906,6 +2942,8 @@ Page(
     updateSpeedBadge() {
       if (this.state.dragActive || !this.state.widgets.speedVal) return
       const spd = this.state.speedKmh
+      if (spd === this.renderedSpeedKmh) return
+      this.renderedSpeedKmh = spd
       let color = 0xffffff
       if (spd >= 100) color = 0xef4444
       else if (spd >= 80) color = 0xf59e0b
@@ -3037,7 +3075,11 @@ Page(
         this.currentStyle() === 'vec'
           ? this.state.provider || this.state.travelMode.toUpperCase()
           : this.state.mapStatusTag
-      this.state.widgets.bottomSub.setProperty(prop.TEXT, `${styleLbl} · ${zLbl} · ${tag}`)
+      const text = `${styleLbl} · ${zLbl} · ${tag}`
+      if (text !== this.renderedBottomSub) {
+        this.renderedBottomSub = text
+        this.state.widgets.bottomSub.setProperty(prop.TEXT, text)
+      }
       this.updateMapLoadingUi()
     },
 
@@ -3064,11 +3106,11 @@ Page(
           params: {
             session_id: this.state.sessionId || undefined,
             dest_id: this.state.dest.id,
-            to_lat: this.state.dest.lat,
-            to_lng: this.state.dest.lng,
+            to_lat: round5(this.state.dest.lat),
+            to_lng: round5(this.state.dest.lng),
             to_name: this.state.dest.name,
-            lat: this.state.gpsFix.lat,
-            lng: this.state.gpsFix.lng,
+            lat: round5(this.state.gpsFix.lat),
+            lng: round5(this.state.gpsFix.lng),
             mode: this.state.travelMode,
             lang: this.state.voiceLang === 'en' ? 'en' : 'th',
             force_reroute: Boolean(forceReroute)
@@ -3137,7 +3179,7 @@ Page(
             this.state.nextStepActionable = false
             if (!this.state.arrivedNotified) {
               this.state.arrivedNotified = true
-              this.pushTurnNotification('★ Arrived', this.state.dest.name || 'Destination reached', 3)
+              this.pushTurnNotification('★ Arrived', this.state.dest.name || 'Destination reached')
               this.pulseVibrate()
               showToast({ content: `Arrived: ${this.state.dest.name}` })
             }
@@ -3153,7 +3195,10 @@ Page(
               const arrow = maneuverArrow(ns.type, ns.mod)
               const actionText = maneuverActionText(ns.type, ns.mod)
               const label = maneuverLabel(ns.type, ns.mod, ns.name)
-              const stepKey = `${ns.type}_${ns.mod}_${ns.name}`
+              const stepKey =
+                typeof ns.step_idx === 'number'
+                  ? `${ns.step_idx}_${ns.type}_${ns.mod}_${ns.name}`
+                  : `${ns.type}_${ns.mod}_${ns.name}`
               const isTurnAction = this.isActionableTurn(ns.type, ns.mod)
               if (stepKey !== this.state.nextStepKey) {
                 this.state.halfDismissedStepKey = ''
@@ -3172,8 +3217,7 @@ Page(
                   const distTxt = formatDistance(ns.distance_m)
                   this.pushTurnNotification(
                     `${arrow} ${actionText} in ${distTxt}`,
-                    `${roadName}${etaTail}`,
-                    5
+                    `${roadName}${etaTail}`
                   )
                   this.pulseVibrate()
                 }
@@ -3183,8 +3227,7 @@ Page(
                   const distTxt = formatDistance(ns.distance_m)
                   this.pushTurnNotification(
                     `${arrow} ${actionText.toUpperCase()} NOW (${distTxt})`,
-                    roadName,
-                    3
+                    roadName
                   )
                   this.pulseVibrate()
                 }
@@ -3252,9 +3295,18 @@ Page(
       this.state.lastHudDist = distText
       this.state.lastHudRoad = roadText
       if (this.state.wrongWayAlert || this.state.dragActive || this.state.halfTurnVisible) return
-      if (this.state.widgets.turnArrow) this.state.widgets.turnArrow.setProperty(prop.TEXT, arrow)
-      if (this.state.widgets.turnDist) this.state.widgets.turnDist.setProperty(prop.TEXT, distText)
-      if (this.state.widgets.turnRoad) this.state.widgets.turnRoad.setProperty(prop.TEXT, roadText)
+      if (this.state.widgets.turnArrow && arrow !== this.renderedHudArrow) {
+        this.renderedHudArrow = arrow
+        this.state.widgets.turnArrow.setProperty(prop.TEXT, arrow)
+      }
+      if (this.state.widgets.turnDist && distText !== this.renderedHudDist) {
+        this.renderedHudDist = distText
+        this.state.widgets.turnDist.setProperty(prop.TEXT, distText)
+      }
+      if (this.state.widgets.turnRoad && roadText !== this.renderedHudRoad) {
+        this.renderedHudRoad = roadText
+        this.state.widgets.turnRoad.setProperty(prop.TEXT, roadText)
+      }
     },
 
     evaluateWrongWay(now) {
@@ -3377,7 +3429,7 @@ Page(
         }
 
         if (!wasOn) {
-          this.pushTurnNotification('↺ WRONG WAY', detailText || 'Turn back onto route', 5)
+          this.pushTurnNotification('↺ WRONG WAY', detailText || 'Turn back onto route')
           this.pulseVibrate()
         }
         if (!this.wrongWayVibTimer) {
@@ -3410,17 +3462,23 @@ Page(
         if (this.state.widgets.turnArrowBg) {
           this.state.widgets.turnArrowBg.setProperty(prop.COLOR, 0x13263d)
         }
+        const a = this.state.lastHudArrow || '↑'
+        const d = this.state.lastHudDist || ''
+        const r = this.state.lastHudRoad || ''
+        this.renderedHudArrow = a
+        this.renderedHudDist = d
+        this.renderedHudRoad = r
         if (this.state.widgets.turnArrow) {
           this.state.widgets.turnArrow.setProperty(prop.MORE, {
-            text: this.state.lastHudArrow || '↑',
+            text: a,
             color: 0x00d4ff
           })
         }
         if (this.state.widgets.turnDist) {
-          this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
+          this.state.widgets.turnDist.setProperty(prop.TEXT, d)
         }
         if (this.state.widgets.turnRoad) {
-          this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
+          this.state.widgets.turnRoad.setProperty(prop.TEXT, r)
         }
         this.updateHalfScreenTurnHud()
       }
@@ -3428,7 +3486,8 @@ Page(
 
     setBottomMain(text) {
       this.state.lastBottomMainText = text
-      if (!this.state.dragActive && this.state.widgets.bottomMain) {
+      if (!this.state.dragActive && this.state.widgets.bottomMain && text !== this.renderedBottomMain) {
+        this.renderedBottomMain = text
         this.state.widgets.bottomMain.setProperty(prop.TEXT, text)
       }
     },
@@ -3611,6 +3670,9 @@ Page(
     onDestroy() {
       this.destroyed = true
       this.persistMapTileCache(true)
+      this.state.routePoints = []
+      this.state.routeRemDist = []
+      this.state.mapReqMeta = {}
       this.stopMapLoadAnim()
       this.clearTurnNotification()
       this.clearMapWatchdog()

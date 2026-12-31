@@ -1,8 +1,19 @@
 use crate::config::Config;
 use crate::geo::{downsample_polyline, haversine_m};
+use lru::LruCache;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tracing::warn;
+
+const ROUTE_TIMEOUT_SECS: u64 = 6;
+const MATRIX_TIMEOUT_SECS: u64 = 4;
+const ROUTE_CACHE_TTL_SECS: u64 = 30;
+const MATRIX_CACHE_TTL_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteStep {
@@ -27,6 +38,38 @@ pub struct ComputedRoute {
     pub steps: Vec<RouteStep>,
 }
 
+type RouteCacheKey = (i32, i32, i32, i32, String);
+type MatrixCacheKey = (i32, i32, String, u64);
+type MatrixEntry = (Instant, Vec<Option<(f64, f64)>>);
+type MatrixCache = Mutex<LruCache<MatrixCacheKey, MatrixEntry>>;
+
+fn route_cache() -> &'static Mutex<LruCache<RouteCacheKey, (Instant, ComputedRoute)>> {
+    static CACHE: OnceLock<Mutex<LruCache<RouteCacheKey, (Instant, ComputedRoute)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())))
+}
+
+fn matrix_cache() -> &'static MatrixCache {
+    static CACHE: OnceLock<MatrixCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())))
+}
+
+/// Quantizes lat/lng to a grid cell (~25m for `scale=4000`, ~150m for `scale=700`).
+#[inline]
+fn quant_coord(v: f64, scale: f64) -> i32 {
+    (v * scale).round() as i32
+}
+
+fn hash_destinations(destinations: &[[f64; 2]]) -> u64 {
+    let mut h = DefaultHasher::new();
+    destinations.len().hash(&mut h);
+    for d in destinations {
+        (d[0] * 1e5).round().to_bits().hash(&mut h);
+        (d[1] * 1e5).round().to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
 pub async fn compute_route(
     client: &Client,
     cfg: &Config,
@@ -36,21 +79,60 @@ pub async fn compute_route(
     to_lng: f64,
     mode: &str,
 ) -> ComputedRoute {
+    // Check short-TTL route cache (~25m origin/dest grid) to prevent duplicate API calls on watch retries
+    let cache_key = (
+        quant_coord(from_lat, 4000.0),
+        quant_coord(from_lng, 4000.0),
+        quant_coord(to_lat, 4000.0),
+        quant_coord(to_lng, 4000.0),
+        mode.to_string(),
+    );
+    {
+        let mut guard = route_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, cached)) = guard.get(&cache_key) {
+            if ts.elapsed() < Duration::from_secs(ROUTE_CACHE_TTL_SECS) {
+                return cached.clone();
+            }
+        }
+    }
+
     // 1. Prefer Google Routes API v2 if API key is configured (supports TWO_WHEELER motorbike in Thailand)
     if let Some(api_key) = cfg.google_maps_api_key.as_deref() {
         match fetch_google_route(client, api_key, from_lat, from_lng, to_lat, to_lng, mode).await {
-            Ok(route) => return route,
+            Ok(route) => {
+                route_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put(cache_key, (Instant::now(), route.clone()));
+                return route;
+            }
             Err(err) => warn!(error = %err, "Google Routes API failed; falling back to OSRM"),
         }
     }
 
     // 2. Free OSRM routing fallback
-    match fetch_osrm_route(client, &cfg.osrm_base_url, from_lat, from_lng, to_lat, to_lng, mode).await {
-        Ok(route) => return route,
+    match fetch_osrm_route(
+        client,
+        &cfg.osrm_base_url,
+        from_lat,
+        from_lng,
+        to_lat,
+        to_lng,
+        mode,
+    )
+    .await
+    {
+        Ok(route) => {
+            route_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(cache_key, (Instant::now(), route.clone()));
+            return route;
+        }
         Err(err) => warn!(error = %err, "OSRM routing failed; falling back to direct line"),
     }
 
-    // 3. Direct-line emergency fallback
+    // 3. Direct-line emergency fallback (not cached so next tick retries real routing)
     let direct_dist = haversine_m(from_lat, from_lng, to_lat, to_lng);
     let speed = if mode == "foot" { 1.35 } else { 10.5 };
     let pts = vec![[from_lat, from_lng], [to_lat, to_lng]];
@@ -127,6 +209,7 @@ async fn fetch_osrm_route(
 
     let resp = client
         .get(&url)
+        .timeout(Duration::from_secs(ROUTE_TIMEOUT_SECS))
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -165,6 +248,7 @@ async fn fetch_osrm_route(
                 name: st
                     .name
                     .unwrap_or_default()
+                    .trim()
                     .chars()
                     .take(28)
                     .collect(),
@@ -237,6 +321,47 @@ struct GoogleNavInstruction {
     instructions: Option<String>,
 }
 
+/// Extracts a concise road/place name from verbose Google Routes navigation instructions
+/// (strips secondary "\nPass by..." lines and redundant leading action verbs like "Turn left onto ").
+fn clean_google_instruction_road(raw: &str) -> String {
+    let first_line = raw.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return String::new();
+    }
+    let lower = first_line.to_lowercase();
+    for marker in [
+        " onto ",
+        " to stay on ",
+        " toward ",
+        " on ",
+        " into ",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let after = first_line[(pos + marker.len())..].trim();
+            if !after.is_empty() {
+                return after.chars().take(32).collect();
+            }
+        }
+    }
+    // Avoid duplicating generic maneuver-only phrases ("Turn left", "Make a U-turn") as road name
+    if matches!(
+        lower.as_str(),
+        "turn left"
+            | "turn right"
+            | "slight left"
+            | "slight right"
+            | "sharp left"
+            | "sharp right"
+            | "keep left"
+            | "keep right"
+            | "make a u-turn"
+            | "continue straight"
+    ) {
+        return String::new();
+    }
+    first_line.chars().take(32).collect()
+}
+
 async fn fetch_google_route(
     client: &Client,
     api_key: &str,
@@ -264,6 +389,7 @@ async fn fetch_google_route(
 
     let resp = client
         .post("https://routes.googleapis.com/directions/v2:computeRoutes")
+        .timeout(Duration::from_secs(ROUTE_TIMEOUT_SECS))
         .header("X-Goog-Api-Key", api_key)
         .header(
             "X-Goog-FieldMask",
@@ -321,17 +447,15 @@ async fn fetch_google_route(
                             .and_then(|n| n.maneuver.as_deref())
                             .unwrap_or(""),
                     );
-                    let instr = st
+                    let raw_instr = st
                         .navigation_instruction
                         .and_then(|n| n.instructions)
-                        .unwrap_or_default()
-                        .chars()
-                        .take(32)
-                        .collect();
+                        .unwrap_or_default();
+                    let road_name = clean_google_instruction_road(&raw_instr);
                     steps.push(RouteStep {
                         r#type: m_type.to_string(),
                         r#mod: m_mod.to_string(),
-                        name: instr,
+                        name: road_name,
                         dist: st.distance_meters.unwrap_or(0.0).round() as i64,
                         lat: (lat * 1e5).round() / 1e5,
                         lng: (lng * 1e5).round() / 1e5,
@@ -339,6 +463,19 @@ async fn fetch_google_route(
                 }
             }
         }
+    }
+
+    // Google Routes API v2 ends on the final road segment (without a trailing "arrive" step).
+    // Append a synthetic arrive step at the destination so final approach counts cleanly down to 0m.
+    if steps.last().map(|s| s.r#type.as_str()) != Some("arrive") {
+        steps.push(RouteStep {
+            r#type: "arrive".to_string(),
+            r#mod: String::new(),
+            name: String::new(),
+            dist: 0,
+            lat: (to_lat * 1e5).round() / 1e5,
+            lng: (to_lng * 1e5).round() / 1e5,
+        });
     }
 
     Ok(ComputedRoute {
@@ -390,7 +527,11 @@ fn decode_google_polyline(encoded: &str) -> Vec<[f64; 2]> {
                 break;
             }
         }
-        lat += if (result & 1) != 0 { !(result >> 1) } else { result >> 1 };
+        lat += if (result & 1) != 0 {
+            !(result >> 1)
+        } else {
+            result >> 1
+        };
 
         shift = 0;
         result = 0;
@@ -406,7 +547,11 @@ fn decode_google_polyline(encoded: &str) -> Vec<[f64; 2]> {
                 break;
             }
         }
-        lng += if (result & 1) != 0 { !(result >> 1) } else { result >> 1 };
+        lng += if (result & 1) != 0 {
+            !(result >> 1)
+        } else {
+            result >> 1
+        };
 
         coords.push([lat as f64 / 1e5, lng as f64 / 1e5]);
     }
@@ -430,7 +575,7 @@ struct GoogleMatrixElement {
 }
 
 /// Computes real road distances & durations from `(from_lat, from_lng)` to all destinations
-/// in a single batch HTTP call (Google Routes Matrix v2 if key is set, else OSRM Table API).
+/// in a single batch HTTP call (cached for 60s on a ~150m grid to save quota & latency).
 pub async fn compute_road_matrix(
     client: &Client,
     cfg: &Config,
@@ -443,15 +588,37 @@ pub async fn compute_road_matrix(
         return Vec::new();
     }
 
-    if let Some(api_key) = cfg.google_maps_api_key.as_deref() {
-        if let Ok(res) =
-            fetch_google_matrix(client, api_key, from_lat, from_lng, destinations, mode).await
-        {
-            return res;
+    let cache_key = (
+        quant_coord(from_lat, 700.0),
+        quant_coord(from_lng, 700.0),
+        mode.to_string(),
+        hash_destinations(destinations),
+    );
+    {
+        let mut guard = matrix_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, cached)) = guard.get(&cache_key) {
+            if ts.elapsed() < Duration::from_secs(MATRIX_CACHE_TTL_SECS)
+                && cached.len() == destinations.len()
+            {
+                return cached.clone();
+            }
         }
     }
 
-    if let Ok(res) = fetch_osrm_matrix(
+    if let Some(api_key) = cfg.google_maps_api_key.as_deref() {
+        match fetch_google_matrix(client, api_key, from_lat, from_lng, destinations, mode).await {
+            Ok(res) => {
+                matrix_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put(cache_key, (Instant::now(), res.clone()));
+                return res;
+            }
+            Err(err) => warn!(error = %err, "Google Matrix API failed; falling back to OSRM Table"),
+        }
+    }
+
+    match fetch_osrm_matrix(
         client,
         &cfg.osrm_base_url,
         from_lat,
@@ -461,7 +628,14 @@ pub async fn compute_road_matrix(
     )
     .await
     {
-        return res;
+        Ok(res) => {
+            matrix_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(cache_key, (Instant::now(), res.clone()));
+            return res;
+        }
+        Err(err) => warn!(error = %err, "OSRM Table API failed"),
     }
 
     vec![None; destinations.len()]
@@ -509,7 +683,7 @@ async fn fetch_google_matrix(
 
     let resp = client
         .post("https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix")
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(Duration::from_secs(MATRIX_TIMEOUT_SECS))
         .header("X-Goog-Api-Key", api_key)
         .header(
             "X-Goog-FieldMask",
@@ -567,7 +741,7 @@ async fn fetch_osrm_matrix(
 
     let resp = client
         .get(&url)
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(Duration::from_secs(MATRIX_TIMEOUT_SECS))
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -591,12 +765,38 @@ async fn fetch_osrm_matrix(
         .unwrap_or_default();
 
     let mut out = vec![None; destinations.len()];
-    for i in 0..destinations.len() {
+    for (i, slot) in out.iter_mut().enumerate() {
         let col = i + 1;
         if let Some(Some(dist_m)) = dist_row.get(col) {
             let dur_s = dur_row.get(col).and_then(|v| *v).unwrap_or(0.0);
-            out[i] = Some((*dist_m, dur_s));
+            *slot = Some((*dist_m, dur_s));
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_google_instructions_to_concise_road_name() {
+        assert_eq!(
+            clean_google_instruction_road("Turn left onto Thepkrasattri Rd\nPass by 7-Eleven"),
+            "Thepkrasattri Rd"
+        );
+        assert_eq!(
+            clean_google_instruction_road("Head north on Soi Ta-iad toward Chao Fa"),
+            "Chao Fa"
+        );
+        assert_eq!(clean_google_instruction_road("Turn left"), "");
+    }
+
+    #[test]
+    fn decodes_google_polyline() {
+        let pts = decode_google_polyline("_p~iF~ps|U_ulLnnqC_mqNvxq`@");
+        assert_eq!(pts.len(), 3);
+        assert!((pts[0][0] - 38.5).abs() < 1e-4);
+        assert!((pts[0][1] - (-120.2)).abs() < 1e-4);
+    }
 }

@@ -36,7 +36,13 @@ impl VoiceEngine {
         text: &str,
         lang: &str,
     ) -> Result<Vec<u8>, String> {
-        let clean: String = text.trim().chars().take(180).collect();
+        let clean: String = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(180)
+            .collect();
         if clean.is_empty() {
             return Err("Empty text".to_string());
         }
@@ -51,6 +57,7 @@ impl VoiceEngine {
 
         let resp = client
             .get("https://translate.google.com/translate_tts")
+            .timeout(std::time::Duration::from_secs(5))
             .header(
                 "User-Agent",
                 "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36",
@@ -138,11 +145,18 @@ fn format_thai_road(raw: &str) -> String {
     let lower = s.to_lowercase();
     if s.starts_with("ถนน")
         || s.starts_with("ซอย")
-        || s.starts_with("ทางหลวง")
+        || s.starts_with("ทาง")
         || s.starts_with("สะพาน")
+        || s.starts_with("แยก")
+        || s.starts_with("วงเวียน")
         || lower.starts_with("soi ")
+        || lower.starts_with("thanon ")
         || lower.starts_with("route ")
         || lower.starts_with("highway ")
+        || lower.ends_with(" rd")
+        || lower.ends_with(" road")
+        || lower.ends_with(" st")
+        || lower.ends_with(" hwy")
     {
         s.to_string()
     } else {
@@ -347,6 +361,7 @@ fn capitalize_first(s: &str) -> String {
 /// Hybrid voice cue:
 /// - Urgent alerts (arrived, reroute, now, 100m): prefer_stream = false -> 0ms bundled watch MP3!
 /// - Advance road-name alerts (300m, 500m, 1km, start): prefer_stream = true -> full road-name MP3 with bundled fallback!
+#[allow(clippy::too_many_arguments)]
 pub fn build_auto_voice_cue(
     lang: &str,
     arrived: bool,

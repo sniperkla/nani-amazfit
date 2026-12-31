@@ -44,6 +44,10 @@ AppSettingsPage({
     }
     const lat = parseFloat(m[1])
     const lng = parseFloat(m[2])
+    if (isNaN(lat) || isNaN(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      this.state.statusMsg = 'Coordinates out of range (-90..90, -180..180)'
+      return
+    }
     const name = cleanValue(this.state.manualName) || `${lat.toFixed(4)}, ${lng.toFixed(4)}`
     const list = this.getDestinations(props)
     list.unshift({
@@ -271,7 +275,7 @@ AppSettingsPage({
             }
           },
           [
-            Text({ style: { fontWeight: '700', fontSize: '15px', marginBottom: '8px' } }, '3. Quick Add (Local Cache)'),
+            Text({ style: { fontWeight: '700', fontSize: '15px', marginBottom: '8px' } }, '4. Quick Add (Local Cache)'),
             TextInput({
               label: 'Place Name',
               placeholder: 'e.g. Uoteru Kohkeaw',

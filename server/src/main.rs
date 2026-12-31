@@ -9,27 +9,104 @@ mod telegram;
 mod voice;
 
 use api::{build_router, AppState};
+use axum::http::{Request, StatusCode};
 use config::Config;
 use db::Database;
 use map_renderer::MapRenderer;
-use voice::VoiceEngine;
 use reqwest::Client;
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tower_http::{
+    compression::CompressionLayer,
     cors::CorsLayer,
     timeout::TimeoutLayer,
-    trace::{DefaultMakeSpan, DefaultOnFailure, DefaultOnRequest, DefaultOnResponse, TraceLayer},
+    trace::{DefaultOnFailure, DefaultOnRequest, DefaultOnResponse, TraceLayer},
     LatencyUnit,
 };
-use tracing::{error, info, Level};
+use tracing::{error, info, info_span, Level};
 use tracing_subscriber::EnvFilter;
+use voice::VoiceEngine;
+
+/// Redacts `?key=...` / `&key=...` from logged URIs so API keys never leak into Docker logs.
+fn redact_uri_key(uri: &str) -> String {
+    if !uri.contains("key=") {
+        return uri.to_string();
+    }
+    let Some((path, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let clean_q: Vec<String> = query
+        .split('&')
+        .map(|part| {
+            if part.starts_with("key=") {
+                "key=[REDACTED]".to_string()
+            } else {
+                part.to_string()
+            }
+        })
+        .collect();
+    format!("{}?{}", path, clean_q.join("&"))
+}
+
+/// Lightweight built-in Docker HEALTHCHECK probe (avoids installing curl in minimal runtime image).
+fn run_healthcheck() -> ! {
+    let addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:3200".to_string());
+    let port = addr.rsplit(':').next().unwrap_or("3200");
+    let target = format!("127.0.0.1:{}", port);
+    let ok = TcpStream::connect_timeout(
+        &target.parse().unwrap_or_else(|_| "127.0.0.1:3200".parse().unwrap()),
+        Duration::from_secs(2),
+    )
+    .and_then(|mut s| {
+        s.set_read_timeout(Some(Duration::from_secs(2)))?;
+        s.set_write_timeout(Some(Duration::from_secs(2)))?;
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf)?;
+        Ok(std::str::from_utf8(&buf[..n])
+            .map(|head| head.contains("200 OK"))
+            .unwrap_or(false))
+    })
+    .unwrap_or(false);
+    std::process::exit(if ok { 0 } else { 1 });
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|a| a == "--healthcheck") {
+        run_healthcheck();
+    }
+
     let _ = dotenvy::dotenv();
 
     tracing_subscriber::fmt()
@@ -57,6 +134,11 @@ async fn main() {
 
     let client = Client::builder()
         .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(16)
+        .tcp_keepalive(Duration::from_secs(30))
+        .gzip(true)
         .user_agent("AmazfitTGNavRust/1.0")
         .build()
         .expect("Failed to build HTTP client");
@@ -71,6 +153,7 @@ async fn main() {
         renderer,
         voice,
         sessions: RwLock::new(HashMap::new()),
+        started_at: Instant::now(),
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -84,8 +167,11 @@ async fn main() {
     ));
 
     let trace_layer = TraceLayer::new_for_http()
-        .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
-        .on_request(DefaultOnRequest::new().level(Level::INFO))
+        .make_span_with(|req: &Request<_>| {
+            let safe_uri = redact_uri_key(&req.uri().to_string());
+            info_span!("request", method = %req.method(), uri = %safe_uri)
+        })
+        .on_request(DefaultOnRequest::new().level(Level::DEBUG))
         .on_response(
             DefaultOnResponse::new()
                 .level(Level::INFO)
@@ -94,9 +180,13 @@ async fn main() {
         .on_failure(DefaultOnFailure::new().level(Level::ERROR));
 
     let app = build_router(state)
+        .layer(CompressionLayer::new())
         .layer(trace_layer)
         .layer(CorsLayer::permissive())
-        .layer(TimeoutLayer::new(Duration::from_secs(20)));
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(20),
+        ));
 
     let listener = TcpListener::bind(&cfg.bind_addr)
         .await
@@ -110,7 +200,7 @@ async fn main() {
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            wait_for_shutdown_signal().await;
             info!("Shutdown signal received");
             let _ = shutdown_tx.send(true);
         })
@@ -118,5 +208,20 @@ async fn main() {
         .expect("Server error");
 
     let _ = tg_handle.await;
+    db.checkpoint();
     info!("TG Nav Rust server stopped cleanly");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_api_key_in_uri_logs() {
+        assert_eq!(
+            redact_uri_key("/v1/nav/map.png?lat=7.88&key=super-secret&zoom=16"),
+            "/v1/nav/map.png?lat=7.88&key=[REDACTED]&zoom=16"
+        );
+        assert_eq!(redact_uri_key("/health"), "/health");
+    }
 }
