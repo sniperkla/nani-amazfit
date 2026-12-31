@@ -187,6 +187,15 @@ async function handleNavUpdate(params) {
       const r = data.routes[0]
       const raw = (r.geometry && r.geometry.coordinates) || []
       const pts = raw.map((c) => [Math.round(c[1] * 1e5) / 1e5, Math.round(c[0] * 1e5) / 1e5])
+      let sampledPts = pts
+      if (pts.length > 110) {
+        sampledPts = [pts[0]]
+        const step = (pts.length - 1) / 109
+        for (let i = 1; i < 109; i++) {
+          sampledPts.push(pts[Math.round(i * step)])
+        }
+        sampledPts.push(pts[pts.length - 1])
+      }
       const legSteps = (r.legs && r.legs[0] && r.legs[0].steps) || []
       const next = legSteps.length > 1 ? legSteps[1] : legSteps[0]
       return {
@@ -213,7 +222,7 @@ async function handleNavUpdate(params) {
           : null,
         voice_cue: null,
         voice_prompt: '',
-        points: pts.slice(0, 110)
+        points: sampledPts
       }
     }
   } catch (_) {}
@@ -473,32 +482,59 @@ AppSideService(
 
       const url = `${cfg.url}/v1/nav/voice.mp3?${qs}`
 
+      let settled = false
+      let dlGuardTimer = null
+      const finish = (payload) => {
+        if (settled) return
+        settled = true
+        if (dlGuardTimer) {
+          clearTimeout(dlGuardTimer)
+          dlGuardTimer = null
+        }
+        res(null, payload)
+      }
+
       try {
         const dlTask = this.download(url, {
           filePath: rawName,
           timeout: 8000
         })
 
-        dlTask.onSuccess = (dlData) => {
+        dlGuardTimer = setTimeout(() => {
           try {
+            if (dlTask && typeof dlTask.cancel === 'function') dlTask.cancel()
+          } catch (_) {}
+          finish({ ok: false, error: 'voice_dl:timeout' })
+        }, 9000)
+
+        dlTask.onSuccess = (dlData) => {
+          if (settled) return
+          try {
+            const httpStatus = dlData && (dlData.statusCode || dlData.status)
+            if (typeof httpStatus === 'number' && httpStatus >= 400) {
+              finish({ ok: false, error: `voice_http:${httpStatus}` })
+              return
+            }
             const downloadedPath =
-              (dlData && dlData.filePath) || `data://download/${rawName}`
+              dlData && typeof dlData.filePath === 'string' && dlData.filePath.startsWith('data://')
+                ? dlData.filePath
+                : `data://download/${rawName}`
             this.sendFile(downloadedPath, {
               type: 'voice',
               lang
             })
-            res(null, { ok: true, queued: true })
+            finish({ ok: true, queued: true })
           } catch (err) {
-            res(null, { ok: false, error: `voice_tx: ${err && err.message ? err.message : err}` })
+            finish({ ok: false, error: `voice_tx: ${err && err.message ? err.message : err}` })
           }
         }
 
         dlTask.onFail = (failData) => {
           const code = failData && (failData.code || failData.status || failData.message)
-          res(null, { ok: false, error: `voice_dl: ${code || 'network'}` })
+          finish({ ok: false, error: `voice_dl: ${code || 'network'}` })
         }
       } catch (err) {
-        res(null, { ok: false, error: String(err && err.message ? err.message : err) })
+        finish({ ok: false, error: String(err && err.message ? err.message : err) })
       }
     },
 

@@ -44,6 +44,8 @@ Page(
     },
 
     onInit() {
+      this.destroyed = false
+      this.gpsPaused = false
       this.holdTimer = null
       try {
         this.vibrator = new Vibrator()
@@ -51,7 +53,6 @@ Page(
         this.vibrator = null
       }
       this.loadCachedDestinations()
-      this.initGps()
     },
 
     build() {
@@ -121,7 +122,14 @@ Page(
       })
 
       this.renderList()
+      this.initGps()
       this.syncNow(false)
+    },
+
+    onResume() {
+      if (this.destroyed) return
+      this.gpsPaused = false
+      if (!this.geo) this.initGps()
     },
 
     loadCachedDestinations() {
@@ -151,10 +159,23 @@ Page(
       } catch (_) {}
     },
 
+    stopGps() {
+      try {
+        if (this.geo && this.geoCallback) {
+          this.geo.offChange(this.geoCallback)
+          this.geo.stop()
+        }
+      } catch (_) {}
+      this.geo = null
+      this.geoCallback = null
+    },
+
     initGps() {
+      if (this.destroyed || this.gpsPaused || this.geo) return
       try {
         this.geo = new Geolocation()
         this.geoCallback = () => {
+          if (this.destroyed || this.gpsPaused || !this.geo) return
           if (this.geo.getStatus() === 'A') {
             const lat = this.geo.getLatitude()
             const lng = this.geo.getLongitude()
@@ -166,7 +187,7 @@ Page(
                 !prevSynced || haversineDistance(prevSynced.lat, prevSynced.lng, lat, lng) >= 100
               this.state.hasLiveGps = true
               this.state.gpsFix = { lat, lng, ts: now }
-              if (firstLiveFix || now - (this.lastSavedFixTs || 0) >= 15000) {
+              if (firstLiveFix || now - (this.lastSavedFixTs || 0) >= 60000) {
                 this.lastSavedFixTs = now
                 try {
                   storage.setItem('tg_nav_last_fix', this.state.gpsFix)
@@ -216,6 +237,7 @@ Page(
       this.request({ method: 'SYNC_TELEGRAM', params: syncParams }, { timeout: 10000 })
         .then((res) => {
           this.state.syncing = false
+          if (this.destroyed) return
           if (this.state.widgets.syncBtn) {
             this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Refresh List')
           }
@@ -237,6 +259,7 @@ Page(
           }
           this.saveCachedDestinations()
 
+          if (this.gpsPaused) return
           const tag = res.backend === 'rust' ? 'Rust OK' : 'Local'
           const msg = `${tag} · ${this.state.destinations.length} places`
           this.setStatus(msg)
@@ -245,6 +268,7 @@ Page(
         })
         .catch(() => {
           this.state.syncing = false
+          if (this.destroyed || this.gpsPaused) return
           if (this.state.widgets.syncBtn) {
             this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Refresh List')
           }
@@ -310,6 +334,8 @@ Page(
           app.globalData.lastFix = null
         }
       }
+      this.gpsPaused = true
+      this.stopGps()
       push({ url: 'page/map' })
     },
 
@@ -574,6 +600,8 @@ Page(
     },
 
     onDestroy() {
+      this.destroyed = true
+      this.gpsPaused = true
       this.clearHoldTimer()
       if (this.state.hasLiveGps && this.state.gpsFix) {
         try {
@@ -583,12 +611,9 @@ Page(
       try {
         if (this.vibrator) this.vibrator.stop()
       } catch (_) {}
-      try {
-        if (this.geo && this.geoCallback) {
-          this.geo.offChange(this.geoCallback)
-          this.geo.stop()
-        }
-      } catch (_) {}
+      this.vibrator = null
+      this.stopGps()
+      this.state.widgets.listWidgets = []
     }
   })
 )

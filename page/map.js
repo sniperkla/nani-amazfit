@@ -262,7 +262,7 @@ Page(
         if (Array.isArray(savedTiles) && savedTiles.length > 0) {
           const now = Date.now()
           const restoredTiles = []
-          for (let i = 0; i < savedTiles.length && restoredTiles.length < 24; i++) {
+          for (let i = 0; i < savedTiles.length && restoredTiles.length < 12; i++) {
             const it = savedTiles[i]
             if (
               it &&
@@ -3653,21 +3653,31 @@ Page(
           if (typeof this.player.release === 'function') this.player.release()
         }
       } catch (_) {}
+      this.player = null
       try {
         if (this.geo && this.geoCallback) {
           this.geo.offChange(this.geoCallback)
           this.geo.stop()
         }
       } catch (_) {}
+      this.geo = null
+      this.geoCallback = null
       try {
         if (this.compass && this.compassCallback) {
           this.compass.offChange(this.compassCallback)
           this.compass.stop()
         }
       } catch (_) {}
+      this.compass = null
+      this.compassCallback = null
       try {
         if (this.vibrator) this.vibrator.stop()
       } catch (_) {}
+      this.vibrator = null
+      this.state.widgets = {}
+      this.state.routePoints = []
+      this.state.routeRemDist = []
+      this.state.mapReqMeta = {}
     }
   })
 )
