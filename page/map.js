@@ -213,6 +213,8 @@ Page(
       this.pageToken = String(Date.now())
       this.tileCacheDirty = false
       this.lastTileCacheSaveTs = 0
+      this.mapLoadCardVisible = false
+      this.mapMiniLoadVisible = false
       const app = getApp()
       const gd = (app && app.globalData) || {}
       if (gd.selectedDestination) {
@@ -948,6 +950,11 @@ Page(
         mapLoadBarTrack,
         this.state.widgets.mapLoadBarFill
       ]
+      for (let i = 0; i < this.state.widgets.mapLoadGroup.length; i++) {
+        try {
+          this.state.widgets.mapLoadGroup[i].setProperty(prop.VISIBLE, false)
+        } catch (_) {}
+      }
 
       const mapMiniBg = createWidget(widget.FILL_RECT, {
         x: 164,
@@ -1414,6 +1421,7 @@ Page(
         ) {
           this.setMapImgOffset(0, shouldShow ? HALF_TURN_MAP_SHIFT_Y : 0)
         }
+        this.updateMapLoadingUi()
       }
 
       if (!shouldShow) return
@@ -1817,8 +1825,13 @@ Page(
       this.state.suppressSwipeBack = false
       if (Math.sqrt(dx * dx + dy * dy) >= DRAG_MIN_PX) {
         this.commitMapDrag(dx, dy, Boolean(immediate))
-      } else if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) {
-        this.setMapImgOffset(this.state.dragBaseOffX, this.state.dragBaseOffY)
+      } else {
+        if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) {
+          this.setMapImgOffset(this.state.dragBaseOffX, this.state.dragBaseOffY)
+        }
+        if (this.state.pendingMapReload && !this.state.mapFetchInFlight) {
+          this.flushPendingMapReload()
+        }
       }
       this.refreshHud()
     },
