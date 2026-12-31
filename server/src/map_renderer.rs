@@ -461,11 +461,16 @@ impl MapRenderer {
                 }
             }
 
-            // Apply 2.5D perspective camera tilt if requested, then draw crisp undistorted arrow & pin
+            // Apply 2.5D perspective camera tilt in-place if requested, then draw crisp arrow & pin
             let mut pixmap = if tilt_25d {
-                let warped = warp_perspective_25d(flat_pixmap.data(), flat_size, map_size, style);
                 let mut out_pm = Pixmap::new(map_size, map_size).ok_or("Pixmap alloc failed")?;
-                out_pm.data_mut().copy_from_slice(&warped);
+                warp_perspective_25d_into(
+                    flat_pixmap.data(),
+                    flat_size,
+                    out_pm.data_mut(),
+                    map_size,
+                    style,
+                );
                 out_pm
             } else {
                 flat_pixmap
@@ -601,8 +606,8 @@ impl MapRenderer {
             let mut png_out = Vec::with_capacity(16 * 1024);
             let encoder = PngEncoder::new_with_quality(
                 &mut png_out,
-                CompressionType::Default,
-                FilterType::Paeth,
+                CompressionType::Best,
+                FilterType::Adaptive,
             );
             encoder
                 .write_image(&rgb_bytes, map_size, map_size, ColorType::Rgb8.into())
@@ -1058,14 +1063,15 @@ fn project_25d(dx_flat: f64, dy_flat: f64, out_size: u32) -> Option<(f32, f32)> 
     Some((ox as f32, oy as f32))
 }
 
-/// Fast (< 1.5ms) inverse perspective warp turning a flat rotated road+route image into a 2.5D
-/// driving view with a sky gradient at the top horizon and smooth distance fog.
-fn warp_perspective_25d(
+/// Fast (< 1.5ms) in-place inverse perspective warp turning a flat rotated road+route image into
+/// a 2.5D driving view with a sky gradient at the top horizon and smooth distance fog.
+fn warp_perspective_25d_into(
     flat_rgba: &[u8],
     flat_size: u32,
+    out: &mut [u8],
     out_size: u32,
     style: MapStyle,
-) -> Vec<u8> {
+) {
     let fw = flat_size as i32;
     let fh = flat_size as i32;
     let f_stride = (flat_size as usize) * 4;
@@ -1079,8 +1085,6 @@ fn warp_perspective_25d(
         MapStyle::Street => ([148.0f32, 163.0, 184.0], [203.0f32, 213.0, 225.0]),
         _ => ([6.0f32, 11.0, 22.0], [16.0f32, 32.0, 58.0]),
     };
-
-    let mut out = vec![0u8; (out_size * out_size * 4) as usize];
 
     for oy in 0..out_size {
         let v = (oy as f64) / (out_size as f64);
@@ -1164,8 +1168,6 @@ fn warp_perspective_25d(
             sx += inv_z;
         }
     }
-
-    out
 }
 
 /// Hue-preserving AMOLED dark-mode transform (exact HSL lightness inversion in integer math):

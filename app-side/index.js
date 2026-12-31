@@ -189,6 +189,15 @@ async function handleNavUpdate(params) {
       const r = data.routes[0]
       const raw = (r.geometry && r.geometry.coordinates) || []
       const pts = raw.map((c) => [Math.round(c[1] * 1e5) / 1e5, Math.round(c[0] * 1e5) / 1e5])
+      let sampledPts = pts
+      if (pts.length > 110) {
+        sampledPts = [pts[0]]
+        const step = (pts.length - 1) / 109
+        for (let i = 1; i < 109; i++) {
+          sampledPts.push(pts[Math.round(i * step)])
+        }
+        sampledPts.push(pts[pts.length - 1])
+      }
       const legSteps = (r.legs && r.legs[0] && r.legs[0].steps) || []
       const next = legSteps.length > 1 ? legSteps[1] : legSteps[0]
       return {
@@ -215,7 +224,7 @@ async function handleNavUpdate(params) {
           : null,
         voice_cue: null,
         voice_prompt: '',
-        points: pts.slice(0, 110)
+        points: sampledPts
       }
     }
   } catch (_) {}
@@ -483,13 +492,13 @@ AppSideService(
       const url = `${cfg.url}/v1/nav/voice.mp3?${qs}`
 
       let settled = false
-      let guardTimer = null
+      let dlGuardTimer = null
       const finish = (payload) => {
         if (settled) return
         settled = true
-        if (guardTimer) {
-          clearTimeout(guardTimer)
-          guardTimer = null
+        if (dlGuardTimer) {
+          clearTimeout(dlGuardTimer)
+          dlGuardTimer = null
         }
         res(null, payload)
       }
@@ -501,20 +510,27 @@ AppSideService(
         })
         activeVoiceDl = dlTask
 
-        guardTimer = setTimeout(() => {
+        dlGuardTimer = setTimeout(() => {
           if (activeVoiceDl === dlTask) activeVoiceDl = null
           try {
             if (dlTask && typeof dlTask.cancel === 'function') dlTask.cancel()
           } catch (_) {}
           finish({ ok: false, error: 'voice_dl:timeout' })
-        }, 8500)
+        }, 9000)
 
         dlTask.onSuccess = (dlData) => {
           if (activeVoiceDl === dlTask) activeVoiceDl = null
           if (settled) return
           try {
+            const httpStatus = dlData && (dlData.statusCode || dlData.status)
+            if (typeof httpStatus === 'number' && httpStatus >= 400) {
+              finish({ ok: false, error: `voice_http:${httpStatus}` })
+              return
+            }
             const downloadedPath =
-              (dlData && dlData.filePath) || `data://download/${rawName}`
+              dlData && typeof dlData.filePath === 'string' && dlData.filePath.startsWith('data://')
+                ? dlData.filePath
+                : `data://download/${rawName}`
             this.sendFile(downloadedPath, {
               type: 'voice',
               lang

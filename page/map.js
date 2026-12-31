@@ -100,118 +100,123 @@ function offsetCoord(lat, lng, distM, brgDeg) {
   }
 }
 
+function createInitialMapState() {
+  return {
+    dest: null,
+    travelMode: 'moto',
+    voiceLang: 'th',
+    sessionId: '',
+    gpsFix: null,
+    hasLiveGps: false,
+    snappedFix: null,
+    prevGpsTs: 0,
+    speedKmh: 0,
+    headingDeg: 0,
+    compassReady: false,
+    // Orientation modes: N-UP -> HDG -> 2.5D perspective driving view
+    headingUp: false,
+    tilt25d: false,
+    zoomIdx: 1,
+    customZoom: null,
+    mapStyleIdx: 0,
+    // Single-flight map transfer state
+    hasRealMapImg: false,
+    mapFetchInFlight: false,
+    pendingMapReload: false,
+    mapStatusTag: 'LOAD',
+    mapReqSeq: 0,
+    lastMapFetchTs: 0,
+    lastMapFetchFix: null,
+    lastMapUserFix: null,
+    lastMapFetchHeading: 0,
+    lastMapFetchStyle: 'dark',
+    lastMapFetchTilt: false,
+    bypassMapCacheOnce: false,
+    mapTileCache: [],
+    routeVer: 0,
+    lastBottomMainText: '-- km · -- min',
+    tileCenterFix: null,
+    tileZoom: 16,
+    tileHeading: 0,
+    // Pan, Whole-Route & Driving Auto-Focus state
+    freePan: false,
+    overviewMode: false,
+    panCenter: null,
+    panHeading: 0,
+    lastExploreTs: 0,
+    manualZoomUntil: 0,
+    autoZoomTargetIdx: -1,
+    autoZoomTargetSince: 0,
+    dragActive: false,
+    dragStartX: 0,
+    dragStartY: 0,
+    dragLastX: 0,
+    dragLastY: 0,
+    dragBaseOffX: 0,
+    dragBaseOffY: 0,
+    mapImgOffX: 0,
+    mapImgOffY: 0,
+    lastDragRenderTs: 0,
+    tileImgSize: MAP_IMG_SIZE,
+    lastMapImgSize: MAP_IMG_SIZE,
+    mapReqMeta: {},
+    suppressSwipeBack: false,
+    exitConfirmOpen: false,
+    // Route, Wrong-Way & Voice state
+    nextStepDistM: 9999,
+    offRouteM: 0,
+    gpsMoveBearing: null,
+    courseAnchorFix: null,
+    lastGpsMoveTs: 0,
+    wrongWayAlert: false,
+    wrongWayStreak: 0,
+    wrongWaySince: 0,
+    offRouteStreak: 0,
+    offRouteSince: 0,
+    wrongWayMutedUntil: 0,
+    lastWrongWayVoiceTs: 0,
+    lastRerouteTs: 0,
+    lastLiveShiftTs: 0,
+    lastSyncRemDistM: null,
+    lastSyncStepDistM: null,
+    lastSyncEtaS: null,
+    lastHudArrow: '↑',
+    lastHudDist: 'Routing...',
+    lastHudRoad: '',
+    nextStepAction: 'Continue',
+    nextStepRoad: '',
+    nextStepKey: '',
+    nextStepActionable: false,
+    halfTurnVisible: false,
+    hudPinnedHalf: false,
+    halfUrgent: false,
+    lastHalfRenderKey: '',
+    halfDismissedStepKey: '',
+    routePoints: [],
+    routeRemDist: [],
+    traveledIdx: 0,
+    provider: '',
+    syncInFlight: false,
+    lastNavSyncTs: 0,
+    lastNavSyncFix: null,
+    arrivedNotified: false,
+    lastTurn200Key: '',
+    lastTurnAlertKey: '',
+    lastVoiceCueKey: '',
+    currentVoicePrompt: '',
+    voiceInFlight: false,
+    pendingFallbackClip: '',
+    lastDrawTs: 0,
+    widgets: {}
+  }
+}
+
 Page(
   BasePage({
-    state: {
-      dest: null,
-      travelMode: 'moto',
-      voiceLang: 'th',
-      sessionId: '',
-      gpsFix: null,
-      hasLiveGps: false,
-      snappedFix: null,
-      prevGpsTs: 0,
-      speedKmh: 0,
-      headingDeg: 0,
-      compassReady: false,
-      // Orientation modes: N-UP -> HDG -> 2.5D perspective driving view
-      headingUp: false,
-      tilt25d: false,
-      zoomIdx: 1,
-      customZoom: null,
-      mapStyleIdx: 0,
-      // Single-flight map transfer state
-      hasRealMapImg: false,
-      mapFetchInFlight: false,
-      pendingMapReload: false,
-      mapStatusTag: 'LOAD',
-      mapReqSeq: 0,
-      lastMapFetchTs: 0,
-      lastMapFetchFix: null,
-      lastMapUserFix: null,
-      lastMapFetchHeading: 0,
-      lastMapFetchStyle: 'dark',
-      lastMapFetchTilt: false,
-      bypassMapCacheOnce: false,
-      mapTileCache: [],
-      routeVer: 0,
-      lastBottomMainText: '-- km · -- min',
-      tileCenterFix: null,
-      tileZoom: 16,
-      tileHeading: 0,
-      // Pan, Whole-Route & Driving Auto-Focus state
-      freePan: false,
-      overviewMode: false,
-      panCenter: null,
-      panHeading: 0,
-      lastExploreTs: 0,
-      manualZoomUntil: 0,
-      autoZoomTargetIdx: -1,
-      autoZoomTargetSince: 0,
-      dragActive: false,
-      dragStartX: 0,
-      dragStartY: 0,
-      dragLastX: 0,
-      dragLastY: 0,
-      dragBaseOffX: 0,
-      dragBaseOffY: 0,
-      mapImgOffX: 0,
-      mapImgOffY: 0,
-      lastDragRenderTs: 0,
-      tileImgSize: MAP_IMG_SIZE,
-      lastMapImgSize: MAP_IMG_SIZE,
-      mapReqMeta: {},
-      suppressSwipeBack: false,
-      exitConfirmOpen: false,
-      // Route, Wrong-Way & Voice state
-      nextStepDistM: 9999,
-      offRouteM: 0,
-      gpsMoveBearing: null,
-      courseAnchorFix: null,
-      lastGpsMoveTs: 0,
-      wrongWayAlert: false,
-      wrongWayStreak: 0,
-      wrongWaySince: 0,
-      offRouteStreak: 0,
-      offRouteSince: 0,
-      wrongWayMutedUntil: 0,
-      lastWrongWayVoiceTs: 0,
-      lastRerouteTs: 0,
-      lastLiveShiftTs: 0,
-      lastSyncRemDistM: null,
-      lastSyncStepDistM: null,
-      lastSyncEtaS: null,
-      lastHudArrow: '↑',
-      lastHudDist: 'Routing...',
-      lastHudRoad: '',
-      nextStepAction: 'Continue',
-      nextStepRoad: '',
-      nextStepKey: '',
-      nextStepActionable: false,
-      halfTurnVisible: false,
-      hudPinnedHalf: false,
-      halfUrgent: false,
-      lastHalfRenderKey: '',
-      halfDismissedStepKey: '',
-      routePoints: [],
-      routeRemDist: [],
-      traveledIdx: 0,
-      provider: '',
-      syncInFlight: false,
-      lastNavSyncTs: 0,
-      lastNavSyncFix: null,
-      arrivedNotified: false,
-      lastTurn200Key: '',
-      lastTurnAlertKey: '',
-      lastVoiceCueKey: '',
-      currentVoicePrompt: '',
-      voiceInFlight: false,
-      pendingFallbackClip: '',
-      lastDrawTs: 0,
-      widgets: {}
-    },
+    state: createInitialMapState(),
 
     onInit() {
+      this.state = createInitialMapState()
       this.destroyed = false
       this.mapRetryCount = 0
       this.pageToken = String(Date.now())
@@ -222,17 +227,13 @@ Page(
       this.navSyncSeq = 0
       this.pendingBypassMapCache = false
       this.canvasVisible = false
+      this.mapImgVisible = false
       this.activeMapFilePath = ''
       this.lastProgressUiTs = 0
       this.lastCompassTs = 0
       this.lastVibrateTs = 0
-      this.renderedSpeedKmh = -1
-      this.renderedExploreMode = null
-      this.renderedBottomSub = ''
-      this.renderedBottomMain = ''
-      this.renderedHudArrow = ''
-      this.renderedHudDist = ''
-      this.renderedHudRoad = ''
+      this.voiceInFlightSince = 0
+      this.uiCache = {}
       const app = getApp()
       const gd = (app && app.globalData) || {}
       if (gd.selectedDestination) {
@@ -273,7 +274,7 @@ Page(
         if (Array.isArray(savedTiles) && savedTiles.length > 0) {
           const now = Date.now()
           const restoredTiles = []
-          for (let i = 0; i < savedTiles.length && restoredTiles.length < 24; i++) {
+          for (let i = 0; i < savedTiles.length && restoredTiles.length < 12; i++) {
             const it = savedTiles[i]
             if (
               it &&
@@ -389,12 +390,16 @@ Page(
 
     // On-demand TTS (only invoked when user taps Top HUD so it never clogs map BLE transfers)
     requestVoiceSpeak(text, lang, fallbackClip) {
-      if (!text || this.state.voiceLang === 'off') return
+      if (this.destroyed || !text || this.state.voiceLang === 'off') return
+      if (this.state.voiceInFlight && Date.now() - (this.voiceInFlightSince || 0) > 10000) {
+        this.state.voiceInFlight = false
+      }
       if (this.state.voiceInFlight || this.state.mapFetchInFlight) {
         if (fallbackClip) this.playBundledVoice(fallbackClip)
         return
       }
       this.state.voiceInFlight = true
+      this.voiceInFlightSince = Date.now()
       this.state.pendingFallbackClip = fallbackClip || ''
       const useLang = lang === 'en' || lang === 'th' ? lang : this.state.voiceLang
 
@@ -406,6 +411,7 @@ Page(
         { timeout: 6000 }
       )
         .then((res) => {
+          if (this.destroyed) return
           if (!res || !res.ok) {
             this.state.voiceInFlight = false
             if (this.state.pendingFallbackClip) {
@@ -415,6 +421,7 @@ Page(
           }
         })
         .catch(() => {
+          if (this.destroyed) return
           this.state.voiceInFlight = false
           if (this.state.pendingFallbackClip) {
             this.playBundledVoice(this.state.pendingFallbackClip)
@@ -1289,8 +1296,8 @@ Page(
           if (this.state.widgets.mapImg) {
             this.setMapImgOffset(0, 0)
             this.activeMapFilePath = initHit.entry.filePath
+            this.setMapImgVisible(true)
             try {
-              this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
               this.state.widgets.mapImg.setProperty(prop.SRC, initHit.entry.filePath)
             } catch (_) {}
           }
@@ -1396,20 +1403,14 @@ Page(
           this.state.lastHalfRenderKey = ''
           this.state.halfUrgent = false
           if (!this.state.wrongWayAlert) {
-            const a = this.state.lastHudArrow || '↑'
-            const d = this.state.lastHudDist || ''
-            const r = this.state.lastHudRoad || ''
-            this.renderedHudArrow = a
-            this.renderedHudDist = d
-            this.renderedHudRoad = r
             if (this.state.widgets.turnArrow) {
-              this.state.widgets.turnArrow.setProperty(prop.TEXT, a)
+              this.state.widgets.turnArrow.setProperty(prop.TEXT, this.state.lastHudArrow || '↑')
             }
             if (this.state.widgets.turnDist) {
-              this.state.widgets.turnDist.setProperty(prop.TEXT, d)
+              this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
             }
             if (this.state.widgets.turnRoad) {
-              this.state.widgets.turnRoad.setProperty(prop.TEXT, r)
+              this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
             }
           }
         }
@@ -1447,12 +1448,13 @@ Page(
       }
 
       const roadText = this.state.nextStepRoad || (this.state.dest && this.state.dest.name) || ''
-      const progW =
+      const rawProgW =
         this.state.arrivedNotified
           ? 274
           : distM <= HALF_TURN_TRIGGER_M
             ? Math.max(16, Math.round(274 * (1 - Math.max(0, distM) / HALF_TURN_TRIGGER_M)))
             : 24
+      const progW = rawProgW >= 272 ? 274 : Math.max(16, Math.round(rawProgW / 4) * 4)
       const arrowText = this.state.lastHudArrow || '↑'
       const btnText = isTxtMode ? '▴ MAP' : '▴ HIDE'
 
@@ -1461,38 +1463,49 @@ Page(
         return
       }
       this.state.lastHalfRenderKey = renderKey
+      const c = this.uiCache || (this.uiCache = {})
 
-      if (this.state.widgets.halfBg) {
+      if (this.state.widgets.halfBg && (changed || c.halfBg !== bgColor)) {
+        c.halfBg = bgColor
         this.state.widgets.halfBg.setProperty(prop.COLOR, bgColor)
       }
-      if (this.state.widgets.halfDivider) {
+      if (this.state.widgets.halfDivider && (changed || c.halfAccent !== accentColor)) {
         this.state.widgets.halfDivider.setProperty(prop.COLOR, accentColor)
       }
-      if (this.state.widgets.halfArrowBg) {
+      if (this.state.widgets.halfArrowBg && (changed || c.halfBadgeBg !== badgeBg)) {
+        c.halfBadgeBg = badgeBg
         this.state.widgets.halfArrowBg.setProperty(prop.COLOR, badgeBg)
       }
-      if (this.state.widgets.halfArrowStroke) {
+      if (this.state.widgets.halfArrowStroke && (changed || c.halfAccent !== accentColor)) {
         this.state.widgets.halfArrowStroke.setProperty(prop.COLOR, accentColor)
       }
-      if (this.state.widgets.halfArrow) {
+      c.halfAccent = accentColor
+      const arrowKey = `${arrowText}|${accentColor}`
+      if (this.state.widgets.halfArrow && (changed || c.halfArrow !== arrowKey)) {
+        c.halfArrow = arrowKey
         this.state.widgets.halfArrow.setProperty(prop.MORE, {
           text: arrowText,
           color: accentColor
         })
       }
-      if (this.state.widgets.halfTitle) {
+      if (this.state.widgets.halfTitle && (changed || c.halfTitle !== titleText)) {
+        c.halfTitle = titleText
         this.state.widgets.halfTitle.setProperty(prop.TEXT, titleText)
       }
-      if (this.state.widgets.halfRoad) {
+      if (this.state.widgets.halfRoad && (changed || c.halfRoad !== roadText)) {
+        c.halfRoad = roadText
         this.state.widgets.halfRoad.setProperty(prop.TEXT, roadText)
       }
-      if (this.state.widgets.halfProgFill) {
+      const progKey = `${progW}|${accentColor}`
+      if (this.state.widgets.halfProgFill && (changed || c.halfProg !== progKey)) {
+        c.halfProg = progKey
         this.state.widgets.halfProgFill.setProperty(prop.MORE, {
           w: progW,
           color: accentColor
         })
       }
-      if (this.state.widgets.halfActionBtn) {
+      if (this.state.widgets.halfActionBtn && (changed || c.halfBtn !== btnText)) {
+        c.halfBtn = btnText
         this.state.widgets.halfActionBtn.setProperty(prop.TEXT, btnText)
       }
     },
@@ -1504,20 +1517,31 @@ Page(
       return TILE_ZOOMS[this.state.zoomIdx] || 16
     },
 
+    setMapImgVisible(visible) {
+      const v = Boolean(visible)
+      const mapImg = this.state.widgets.mapImg
+      if (!mapImg || this.mapImgVisible === v) return
+      this.mapImgVisible = v
+      try {
+        mapImg.setProperty(prop.VISIBLE, v)
+      } catch (_) {}
+    },
+
     // Strictly enforce mutually exclusive map layers (real PNG vs vector canvas)
     syncLayerVisibility() {
       const isVec = this.currentStyle() === 'vec'
       const canvas = this.state.widgets.canvas
-      const mapImg = this.state.widgets.mapImg
 
       if (isVec) {
-        if (mapImg) mapImg.setProperty(prop.VISIBLE, false)
+        this.startCompass()
+        this.setMapImgVisible(false)
         if (canvas) {
           this.canvasVisible = true
           canvas.setProperty(prop.VISIBLE, true)
           this.drawVectorMap()
         }
       } else {
+        this.stopCompass()
         if (canvas && this.canvasVisible) {
           this.canvasVisible = false
           try {
@@ -1525,9 +1549,7 @@ Page(
             canvas.setProperty(prop.VISIBLE, false)
           } catch (_) {}
         }
-        if (mapImg) {
-          mapImg.setProperty(prop.VISIBLE, this.state.hasRealMapImg)
-        }
+        this.setMapImgVisible(this.state.hasRealMapImg)
       }
       this.updateMapLoadingUi()
     },
@@ -1685,10 +1707,11 @@ Page(
     updateExploreBtn() {
       const btn = this.state.widgets.exploreBtn
       if (!btn) return
-      const isExplore = Boolean(this.state.freePan || this.state.overviewMode)
-      if (isExplore === this.renderedExploreMode) return
-      this.renderedExploreMode = isExplore
-      if (isExplore) {
+      const mode = this.state.freePan || this.state.overviewMode ? 'LIVE' : 'ALL'
+      const c = this.uiCache || (this.uiCache = {})
+      if (c.exploreMode === mode) return
+      c.exploreMode = mode
+      if (mode === 'LIVE') {
         btn.setProperty(prop.MORE, { normal_color: 0xd97706, color: 0xffffff })
         btn.setProperty(prop.TEXT, 'LIVE')
       } else {
@@ -1725,30 +1748,15 @@ Page(
       this.updateSpeedBadge()
       this.updateExploreBtn()
       this.updateBottomSub()
-      if (
-        this.state.widgets.bottomMain &&
-        this.state.lastBottomMainText &&
-        this.state.lastBottomMainText !== this.renderedBottomMain
-      ) {
-        this.renderedBottomMain = this.state.lastBottomMainText
-        this.state.widgets.bottomMain.setProperty(prop.TEXT, this.state.lastBottomMainText)
+      if (this.state.lastBottomMainText) {
+        this.setBottomMain(this.state.lastBottomMainText)
       }
       if (!this.state.wrongWayAlert && !this.state.halfTurnVisible) {
-        const a = this.state.lastHudArrow || '↑'
-        const d = this.state.lastHudDist || ''
-        const r = this.state.lastHudRoad || ''
-        if (this.state.widgets.turnArrow && a !== this.renderedHudArrow) {
-          this.renderedHudArrow = a
-          this.state.widgets.turnArrow.setProperty(prop.TEXT, a)
-        }
-        if (this.state.widgets.turnDist && d !== this.renderedHudDist) {
-          this.renderedHudDist = d
-          this.state.widgets.turnDist.setProperty(prop.TEXT, d)
-        }
-        if (this.state.widgets.turnRoad && r !== this.renderedHudRoad) {
-          this.renderedHudRoad = r
-          this.state.widgets.turnRoad.setProperty(prop.TEXT, r)
-        }
+        this.setTopHud(
+          this.state.lastHudArrow || '↑',
+          this.state.lastHudDist || '',
+          this.state.lastHudRoad || ''
+        )
       }
       this.updateHalfScreenTurnHud()
     },
@@ -2200,11 +2208,12 @@ Page(
 
     scheduleMapRetry() {
       if (this.destroyed || this.currentStyle() === 'vec') return
-      if (this.mapRetryCount >= 3) return
+      if (this.mapRetryCount >= 3 && this.state.hasRealMapImg) return
       this.clearMapRetry()
-      const delays = [2500, 4500, 7000]
-      const waitMs = delays[this.mapRetryCount] || 7000
-      this.mapRetryCount += 1
+      const delays = [2500, 4500, 7000, 12000]
+      const idx = Math.min(this.mapRetryCount, delays.length - 1)
+      const waitMs = delays[idx]
+      this.mapRetryCount = Math.min(this.mapRetryCount + 1, 10)
       this.mapRetryTimer = setTimeout(() => {
         this.mapRetryTimer = null
         if (this.destroyed || this.currentStyle() === 'vec') return
@@ -2296,8 +2305,8 @@ Page(
           const hitY = this.state.freePan ? Math.max(-220, Math.min(220, cachedHit.offY)) : this.liveMapBaseY()
           this.setMapImgOffset(hitX, hitY)
           this.activeMapFilePath = cachedHit.entry.filePath
+          this.setMapImgVisible(true)
           try {
-            this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
             this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
           } catch (_) {}
         }
@@ -2319,8 +2328,8 @@ Page(
         this.state.tileImgSize = previewHit.entry.size || MAP_IMG_SIZE
         this.setMapImgOffset(preX, preY)
         this.activeMapFilePath = previewHit.entry.filePath
+        this.setMapImgVisible(true)
         try {
-          this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
           this.state.widgets.mapImg.setProperty(prop.SRC, previewHit.entry.filePath)
         } catch (_) {}
       }
@@ -2555,8 +2564,8 @@ Page(
                 }
                 this.setMapImgOffset(offX, offY)
                 this.activeMapFilePath = file.filePath
+                this.setMapImgVisible(true)
                 try {
-                  this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
                   this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
                 } catch (_) {}
               }
@@ -2605,20 +2614,18 @@ Page(
       const refFix = this.state.lastMapUserFix || this.state.lastMapFetchFix
       const movedM = refFix ? haversineDistance(refFix.lat, refFix.lng, lat, lng) : 9999
 
-      const liveFix = this.state.snappedFix || this.state.gpsFix || { lat, lng }
-      const navHdg = this.getNavHeading(this.getRouteLookAheadBearing(liveFix))
       if (
-        (this.state.headingUp || this.state.tilt25d) &&
+        this.state.headingUp &&
         elapsed >= 2000 &&
-        angleDiffDeg(navHdg, this.state.tileHeading) >= 25
+        angleDiffDeg(this.state.headingDeg, this.state.tileHeading) >= 28
       ) {
         return true
       }
 
       const dTurn = this.state.nextStepDistM
-      if (dTurn <= 300) return elapsed >= 1800 && movedM >= 12
-      if (dTurn <= 800 || this.state.speedKmh >= 30) return elapsed >= 3000 && movedM >= 25
-      return elapsed >= 4500 && movedM >= 45
+      if (dTurn <= 300) return elapsed >= 2200 && movedM >= 18
+      if (dTurn <= 800 || this.state.speedKmh >= 30) return elapsed >= 3500 && movedM >= 35
+      return elapsed >= 5000 && movedM >= 55
     },
 
     updateLocalRouteProgress(lat, lng, now) {
@@ -2667,10 +2674,9 @@ Page(
             !this.state.wrongWayAlert &&
             !this.state.dragActive &&
             !this.state.halfTurnVisible &&
-            this.state.widgets.turnDist &&
-            nextDistTxt !== this.renderedHudDist
+            this.state.widgets.turnDist
           ) {
-            this.renderedHudDist = nextDistTxt
+            if (this.uiCache) this.uiCache.topDist = nextDistTxt
             this.state.widgets.turnDist.setProperty(prop.TEXT, nextDistTxt)
           }
         }
@@ -2911,10 +2917,17 @@ Page(
         if (this.geo.getStatus() === 'A') this.geoCallback()
       } catch (_) {}
 
+      if (this.currentStyle() === 'vec') {
+        this.startCompass()
+      }
+    },
+
+    startCompass() {
+      if (this.destroyed || this.compass) return
       try {
         this.compass = new Compass()
         this.compassCallback = () => {
-          if (this.destroyed || this.state.speedKmh >= 3) return
+          if (this.destroyed || !this.compass || this.state.speedKmh >= 3 || this.currentStyle() !== 'vec') return
           const now = Date.now()
           if (now - (this.lastCompassTs || 0) < 500) return
           this.lastCompassTs = now
@@ -2936,17 +2949,33 @@ Page(
         }
         this.compass.start()
         this.compass.onChange(this.compassCallback)
+      } catch (_) {
+        this.compass = null
+        this.compassCallback = null
+      }
+    },
+
+    stopCompass() {
+      try {
+        if (this.compass && this.compassCallback) {
+          this.compass.offChange(this.compassCallback)
+          this.compass.stop()
+        }
       } catch (_) {}
+      this.compass = null
+      this.compassCallback = null
     },
 
     updateSpeedBadge() {
       if (this.state.dragActive || !this.state.widgets.speedVal) return
       const spd = this.state.speedKmh
-      if (spd === this.renderedSpeedKmh) return
-      this.renderedSpeedKmh = spd
       let color = 0xffffff
       if (spd >= 100) color = 0xef4444
       else if (spd >= 80) color = 0xf59e0b
+      const key = `${spd}|${color}`
+      const c = this.uiCache || (this.uiCache = {})
+      if (c.speedKey === key) return
+      c.speedKey = key
       this.state.widgets.speedVal.setProperty(prop.MORE, {
         text: String(spd),
         color
@@ -3075,10 +3104,11 @@ Page(
         this.currentStyle() === 'vec'
           ? this.state.provider || this.state.travelMode.toUpperCase()
           : this.state.mapStatusTag
-      const text = `${styleLbl} · ${zLbl} · ${tag}`
-      if (text !== this.renderedBottomSub) {
-        this.renderedBottomSub = text
-        this.state.widgets.bottomSub.setProperty(prop.TEXT, text)
+      const nextText = `${styleLbl} · ${zLbl} · ${tag}`
+      const c = this.uiCache || (this.uiCache = {})
+      if (c.bottomSubText !== nextText) {
+        c.bottomSubText = nextText
+        this.state.widgets.bottomSub.setProperty(prop.TEXT, nextText)
       }
       this.updateMapLoadingUi()
     },
@@ -3179,7 +3209,7 @@ Page(
             this.state.nextStepActionable = false
             if (!this.state.arrivedNotified) {
               this.state.arrivedNotified = true
-              this.pushTurnNotification('★ Arrived', this.state.dest.name || 'Destination reached')
+              this.pushTurnNotification('★ Arrived', this.state.dest.name || 'Destination reached', 3)
               this.pulseVibrate()
               showToast({ content: `Arrived: ${this.state.dest.name}` })
             }
@@ -3217,7 +3247,8 @@ Page(
                   const distTxt = formatDistance(ns.distance_m)
                   this.pushTurnNotification(
                     `${arrow} ${actionText} in ${distTxt}`,
-                    `${roadName}${etaTail}`
+                    `${roadName}${etaTail}`,
+                    5
                   )
                   this.pulseVibrate()
                 }
@@ -3227,7 +3258,8 @@ Page(
                   const distTxt = formatDistance(ns.distance_m)
                   this.pushTurnNotification(
                     `${arrow} ${actionText.toUpperCase()} NOW (${distTxt})`,
-                    roadName
+                    roadName,
+                    3
                   )
                   this.pulseVibrate()
                 }
@@ -3295,16 +3327,17 @@ Page(
       this.state.lastHudDist = distText
       this.state.lastHudRoad = roadText
       if (this.state.wrongWayAlert || this.state.dragActive || this.state.halfTurnVisible) return
-      if (this.state.widgets.turnArrow && arrow !== this.renderedHudArrow) {
-        this.renderedHudArrow = arrow
+      const c = this.uiCache || (this.uiCache = {})
+      if (this.state.widgets.turnArrow && c.topArrow !== arrow) {
+        c.topArrow = arrow
         this.state.widgets.turnArrow.setProperty(prop.TEXT, arrow)
       }
-      if (this.state.widgets.turnDist && distText !== this.renderedHudDist) {
-        this.renderedHudDist = distText
+      if (this.state.widgets.turnDist && c.topDist !== distText) {
+        c.topDist = distText
         this.state.widgets.turnDist.setProperty(prop.TEXT, distText)
       }
-      if (this.state.widgets.turnRoad && roadText !== this.renderedHudRoad) {
-        this.renderedHudRoad = roadText
+      if (this.state.widgets.turnRoad && c.topRoad !== roadText) {
+        c.topRoad = roadText
         this.state.widgets.turnRoad.setProperty(prop.TEXT, roadText)
       }
     },
@@ -3394,6 +3427,11 @@ Page(
     },
 
     setWrongWayAlert(active, detailText, isUturn) {
+      if (this.uiCache) {
+        this.uiCache.topArrow = null
+        this.uiCache.topDist = null
+        this.uiCache.topRoad = null
+      }
       const on = Boolean(active)
       if (on) {
         const wasOn = this.state.wrongWayAlert
@@ -3429,7 +3467,7 @@ Page(
         }
 
         if (!wasOn) {
-          this.pushTurnNotification('↺ WRONG WAY', detailText || 'Turn back onto route')
+          this.pushTurnNotification('↺ WRONG WAY', detailText || 'Turn back onto route', 5)
           this.pulseVibrate()
         }
         if (!this.wrongWayVibTimer) {
@@ -3462,23 +3500,17 @@ Page(
         if (this.state.widgets.turnArrowBg) {
           this.state.widgets.turnArrowBg.setProperty(prop.COLOR, 0x13263d)
         }
-        const a = this.state.lastHudArrow || '↑'
-        const d = this.state.lastHudDist || ''
-        const r = this.state.lastHudRoad || ''
-        this.renderedHudArrow = a
-        this.renderedHudDist = d
-        this.renderedHudRoad = r
         if (this.state.widgets.turnArrow) {
           this.state.widgets.turnArrow.setProperty(prop.MORE, {
-            text: a,
+            text: this.state.lastHudArrow || '↑',
             color: 0x00d4ff
           })
         }
         if (this.state.widgets.turnDist) {
-          this.state.widgets.turnDist.setProperty(prop.TEXT, d)
+          this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
         }
         if (this.state.widgets.turnRoad) {
-          this.state.widgets.turnRoad.setProperty(prop.TEXT, r)
+          this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
         }
         this.updateHalfScreenTurnHud()
       }
@@ -3486,9 +3518,12 @@ Page(
 
     setBottomMain(text) {
       this.state.lastBottomMainText = text
-      if (!this.state.dragActive && this.state.widgets.bottomMain && text !== this.renderedBottomMain) {
-        this.renderedBottomMain = text
-        this.state.widgets.bottomMain.setProperty(prop.TEXT, text)
+      if (!this.state.dragActive && this.state.widgets.bottomMain) {
+        const c = this.uiCache || (this.uiCache = {})
+        if (c.bottomMainText !== text) {
+          c.bottomMainText = text
+          this.state.widgets.bottomMain.setProperty(prop.TEXT, text)
+        }
       }
     },
 
@@ -3670,9 +3705,6 @@ Page(
     onDestroy() {
       this.destroyed = true
       this.persistMapTileCache(true)
-      this.state.routePoints = []
-      this.state.routeRemDist = []
-      this.state.mapReqMeta = {}
       this.stopMapLoadAnim()
       this.clearTurnNotification()
       this.clearMapWatchdog()
@@ -3715,21 +3747,25 @@ Page(
           if (typeof this.player.release === 'function') this.player.release()
         }
       } catch (_) {}
+      this.player = null
       try {
         if (this.geo && this.geoCallback) {
           this.geo.offChange(this.geoCallback)
           this.geo.stop()
         }
       } catch (_) {}
-      try {
-        if (this.compass && this.compassCallback) {
-          this.compass.offChange(this.compassCallback)
-          this.compass.stop()
-        }
-      } catch (_) {}
+      this.geo = null
+      this.geoCallback = null
+      this.stopCompass()
       try {
         if (this.vibrator) this.vibrator.stop()
       } catch (_) {}
+      this.vibrator = null
+      this.uiCache = {}
+      this.state.widgets = {}
+      this.state.routePoints = []
+      this.state.routeRemDist = []
+      this.state.mapReqMeta = {}
     }
   })
 )
