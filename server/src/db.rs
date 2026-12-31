@@ -73,7 +73,7 @@ impl Database {
             favorite: false,
             created_at: Utc::now().timestamp_millis(),
         };
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO destinations (id, name, lat, lng, source, favorite, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -91,7 +91,7 @@ impl Database {
     }
 
     pub fn list_destinations(&self, limit: usize) -> Result<Vec<Destination>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, name, lat, lng, source, favorite, created_at
              FROM destinations
@@ -118,7 +118,7 @@ impl Database {
     }
 
     pub fn get_destination(&self, id: &str) -> Result<Option<Destination>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, name, lat, lng, source, favorite, created_at
              FROM destinations WHERE id = ?1",
@@ -141,7 +141,7 @@ impl Database {
     }
 
     pub fn delete_destination(&self, id: &str) -> Result<bool, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let changed = conn.execute("DELETE FROM destinations WHERE id = ?1", params![id])?;
         Ok(changed > 0)
     }
@@ -151,7 +151,7 @@ impl Database {
         if clean.is_empty() {
             return Ok(false);
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let changed = conn.execute(
             "UPDATE destinations SET name = ?1 WHERE id = ?2",
             params![clean, id],
@@ -160,7 +160,7 @@ impl Database {
     }
 
     pub fn toggle_favorite(&self, id: &str) -> Result<Option<bool>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let current: Option<i32> = conn
             .query_row(
                 "SELECT favorite FROM destinations WHERE id = ?1",
@@ -180,17 +180,17 @@ impl Database {
     }
 
     pub fn clear_non_favorites(&self) -> Result<usize, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM destinations WHERE favorite = 0", [])
     }
 
     pub fn clear_all(&self) -> Result<usize, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM destinations", [])
     }
 
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let res = conn.query_row(
             "SELECT value FROM kv_store WHERE key = ?1",
             params![key],
@@ -204,7 +204,7 @@ impl Database {
     }
 
     pub fn set_kv(&self, key: &str, value: &str) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO kv_store (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",

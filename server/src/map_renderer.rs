@@ -288,16 +288,59 @@ impl MapRenderer {
             ..Stroke::default()
         };
 
+        let build_visible_route_path = |pts: &[[f64; 2]]| -> Option<tiny_skia::Path> {
+            if pts.len() < 2 {
+                return None;
+            }
+            let min_c = -32.0f32;
+            let max_c = flat_size as f32 + 32.0;
+            let mut pb = PathBuilder::new();
+            let mut has_seg = false;
+            let mut pen_down = false;
+            let mut last_drawn_x = 0.0f32;
+            let mut last_drawn_y = 0.0f32;
+            let (mut prev_x, mut prev_y) = project_flat(pts[0][0], pts[0][1]);
+            for pt in &pts[1..] {
+                let (x, y) = project_flat(pt[0], pt[1]);
+                let seg_visible = prev_x.max(x) >= min_c
+                    && prev_x.min(x) <= max_c
+                    && prev_y.max(y) >= min_c
+                    && prev_y.min(y) <= max_c;
+                if seg_visible {
+                    if !pen_down {
+                        pb.move_to(prev_x, prev_y);
+                        last_drawn_x = prev_x;
+                        last_drawn_y = prev_y;
+                        pen_down = true;
+                    }
+                    let dx = x - last_drawn_x;
+                    let dy = y - last_drawn_y;
+                    if dx * dx + dy * dy >= 2.25 {
+                        pb.line_to(x, y);
+                        last_drawn_x = x;
+                        last_drawn_y = y;
+                        has_seg = true;
+                    }
+                } else {
+                    pen_down = false;
+                }
+                prev_x = x;
+                prev_y = y;
+            }
+            if pen_down {
+                let dx = prev_x - last_drawn_x;
+                let dy = prev_y - last_drawn_y;
+                if dx * dx + dy * dy > 0.01 {
+                    pb.line_to(prev_x, prev_y);
+                    has_seg = true;
+                }
+            }
+            if has_seg { pb.finish() } else { None }
+        };
+
         if route_points.len() >= 2 && traveled_idx > 0 {
             let end = traveled_idx.min(route_points.len() - 1);
-            let mut pb = PathBuilder::new();
-            let (x0, y0) = project_flat(route_points[0][0], route_points[0][1]);
-            pb.move_to(x0, y0);
-            for pt in &route_points[1..=end] {
-                let (x, y) = project_flat(pt[0], pt[1]);
-                pb.line_to(x, y);
-            }
-            if let Some(path) = pb.finish() {
+            if let Some(path) = build_visible_route_path(&route_points[..=end]) {
                 let mut paint = Paint::default();
                 paint.set_color(Color::from_rgba8(100, 116, 139, 220));
                 paint.anti_alias = true;
@@ -313,14 +356,7 @@ impl MapRenderer {
 
         if route_points.len() >= 2 {
             let start = traveled_idx.min(route_points.len() - 1);
-            let mut pb = PathBuilder::new();
-            let (x0, y0) = project_flat(route_points[start][0], route_points[start][1]);
-            pb.move_to(x0, y0);
-            for pt in &route_points[(start + 1)..] {
-                let (x, y) = project_flat(pt[0], pt[1]);
-                pb.line_to(x, y);
-            }
-            if let Some(path) = pb.finish() {
+            if let Some(path) = build_visible_route_path(&route_points[start..]) {
                 let (cr, cg, cb) = style.casing_color();
                 let mut casing = Paint::default();
                 casing.set_color(Color::from_rgba8(cr, cg, cb, 255));
@@ -349,11 +385,10 @@ impl MapRenderer {
             }
         }
 
-        // 3b. Apply 2.5D perspective camera tilt if requested, then draw crisp undistorted arrow & pin
+        // 3b. Apply 2.5D perspective camera tilt in-place if requested, then draw crisp undistorted arrow & pin
         let mut pixmap = if tilt_25d {
-            let warped = warp_perspective_25d(flat_pixmap.data(), flat_size, map_size, style);
             let mut out_pm = Pixmap::new(map_size, map_size).ok_or("Pixmap alloc failed")?;
-            out_pm.data_mut().copy_from_slice(&warped);
+            warp_perspective_25d_into(flat_pixmap.data(), flat_size, out_pm.data_mut(), map_size, style);
             out_pm
         } else {
             flat_pixmap
@@ -782,12 +817,13 @@ fn project_25d(dx_flat: f64, dy_flat: f64, out_size: u32) -> Option<(f32, f32)> 
 
 /// Fast (< 2ms) inverse perspective warp turning a flat rotated road+route image into a 2.5D driving view
 /// with a sky gradient at the top horizon and smooth distance fog.
-fn warp_perspective_25d(
+fn warp_perspective_25d_into(
     flat_rgba: &[u8],
     flat_size: u32,
+    out: &mut [u8],
     out_size: u32,
     style: MapStyle,
-) -> Vec<u8> {
+) {
     let fw = flat_size as i32;
     let fh = flat_size as i32;
     let flat_half = (flat_size as f64) * 0.5;
@@ -800,8 +836,6 @@ fn warp_perspective_25d(
         MapStyle::Street => ([148.0f32, 163.0, 184.0], [203.0f32, 213.0, 225.0]),
         _ => ([6.0f32, 11.0, 22.0], [16.0f32, 32.0, 58.0]),
     };
-
-    let mut out = vec![0u8; (out_size * out_size * 4) as usize];
 
     for oy in 0..out_size {
         let v = (oy as f64) / (out_size as f64);
@@ -881,8 +915,6 @@ fn warp_perspective_25d(
             out[idx + 3] = 255;
         }
     }
-
-    out
 }
 
 /// Converts a bright OSM street tile into a crisp AMOLED dark-navy navigation map in < 0.5ms.

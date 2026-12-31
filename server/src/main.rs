@@ -57,6 +57,9 @@ async fn main() {
 
     let client = Client::builder()
         .timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
         .user_agent("AmazfitTGNavRust/1.0")
         .build()
         .expect("Failed to build HTTP client");
