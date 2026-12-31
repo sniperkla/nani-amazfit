@@ -1,4 +1,4 @@
-use crate::geo::lat_lng_to_tile_xy;
+use crate::geo::{haversine_m, lat_lng_to_tile_xy};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, ImageEncoder, RgbaImage};
 use lru::LruCache;
@@ -214,8 +214,16 @@ impl MapRenderer {
             }
         }
 
-        // Background-warm adjacent pan tiles and z-1 / z+1 zoom tiles so next pan/zoom is instant
-        self.spawn_neighbor_prefetch(client.clone(), center_lat, center_lng, z, style);
+        // Background-warm upcoming route tiles, adjacent pan tiles, and z-1 / z+1 zoom tiles
+        self.spawn_neighbor_prefetch(
+            client.clone(),
+            center_lat,
+            center_lng,
+            z,
+            style,
+            route_points,
+            traveled_idx,
+        );
 
         // 2. If Heading-Up is active, rotate base tiles by -heading so direction of travel points UP
         let flat_base: RgbaImage = if rotate {
@@ -428,8 +436,9 @@ impl MapRenderer {
             }
         }
 
-        // 4. Mask off-screen circular bezel corners + 4-bit-align RGB for ultra-fast BLE & Zepp RLE
-        let mut rgba_bytes = pixmap.take();
+        // 4. Mask off-screen circular bezel corners, 4-bit-align RGB, and drop constant alpha (RGB8)
+        let rgba_bytes = pixmap.take();
+        let mut rgb_bytes = Vec::with_capacity((map_size * map_size * 3) as usize);
         let half_i = (map_size / 2) as i32;
         let max_r2 = (half_i + 2) * (half_i + 2);
         for y in 0..map_size {
@@ -440,28 +449,27 @@ impl MapRenderer {
                 let dx = x as i32 - half_i;
                 let idx = row + (x * 4) as usize;
                 if dx * dx + dy2 > max_r2 {
-                    rgba_bytes[idx] = 0;
-                    rgba_bytes[idx + 1] = 0;
-                    rgba_bytes[idx + 2] = 16;
-                    rgba_bytes[idx + 3] = 255;
+                    rgb_bytes.push(0);
+                    rgb_bytes.push(0);
+                    rgb_bytes.push(16);
                 } else {
-                    rgba_bytes[idx] &= 0xF0;
-                    rgba_bytes[idx + 1] &= 0xF0;
-                    rgba_bytes[idx + 2] &= 0xF0;
-                    rgba_bytes[idx + 3] = 255;
+                    rgb_bytes.push(rgba_bytes[idx] & 0xF0);
+                    rgb_bytes.push(rgba_bytes[idx + 1] & 0xF0);
+                    rgb_bytes.push(rgba_bytes[idx + 2] & 0xF0);
                 }
             }
         }
 
-        let mut png_out = Vec::with_capacity(24 * 1024);
+        let mut png_out = Vec::with_capacity(16 * 1024);
         let encoder =
-            PngEncoder::new_with_quality(&mut png_out, CompressionType::Fast, FilterType::Sub);
+            PngEncoder::new_with_quality(&mut png_out, CompressionType::Default, FilterType::Paeth);
         encoder
-            .write_image(&rgba_bytes, map_size, map_size, ColorType::Rgba8.into())
+            .write_image(&rgb_bytes, map_size, map_size, ColorType::Rgb8.into())
             .map_err(|e| e.to_string())?;
         Ok(png_out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_neighbor_prefetch(
         &self,
         client: Client,
@@ -469,6 +477,8 @@ impl MapRenderer {
         center_lng: f64,
         z: u8,
         style: MapStyle,
+        route_points: &[[f64; 2]],
+        traveled_idx: usize,
     ) {
         // At most 1 background prefetch task at a time to avoid upstream OSM rate-limiting
         if self
@@ -479,12 +489,44 @@ impl MapRenderer {
             return;
         }
 
-        let mut candidates: Vec<(u8, i32, i32)> = Vec::with_capacity(10);
+        let mut candidates: Vec<(u8, i32, i32)> = Vec::with_capacity(14);
+        let push_unique = |list: &mut Vec<(u8, i32, i32)>, cand: (u8, i32, i32)| {
+            if !list.contains(&cand) {
+                list.push(cand);
+            }
+        };
+
+        let n = 1i32 << z;
+        // 1. Prioritize upcoming tiles along the remaining route polyline (~250m, 600m, 1100m ahead)
+        if route_points.len() >= 2 {
+            let start = traveled_idx.min(route_points.len() - 1);
+            let targets = [250.0_f64, 600.0_f64, 1100.0_f64];
+            let mut target_idx = 0usize;
+            let mut acc_m = 0.0_f64;
+            for i in start..(route_points.len() - 1) {
+                acc_m += haversine_m(
+                    route_points[i][0],
+                    route_points[i][1],
+                    route_points[i + 1][0],
+                    route_points[i + 1][1],
+                );
+                while target_idx < targets.len() && acc_m >= targets[target_idx] {
+                    let (rx, ry) = lat_lng_to_tile_xy(route_points[i + 1][0], route_points[i + 1][1], z);
+                    let rtx = (rx.floor() as i32).rem_euclid(n);
+                    let rty = (ry.floor() as i32).clamp(0, n - 1);
+                    push_unique(&mut candidates, (z, rtx, rty));
+                    target_idx += 1;
+                }
+                if target_idx >= targets.len() {
+                    break;
+                }
+            }
+        }
+
         let (cx, cy) = lat_lng_to_tile_xy(center_lat, center_lng, z);
         let ctx = cx.floor() as i32;
         let cty = cy.floor() as i32;
-        let n = 1i32 << z;
-        // Prefetch all 8 surrounding tiles (cardinal + diagonal) so panning in any direction hits cache
+        // 2. Prefetch surrounding tiles (cardinal + diagonal) so panning in any direction hits cache
         for (dx, dy) in [
             (-1, 0),
             (1, 0),
@@ -497,20 +539,20 @@ impl MapRenderer {
         ] {
             let ny = cty + dy;
             if ny >= 0 && ny < n {
-                candidates.push((z, (ctx + dx).rem_euclid(n), ny));
+                push_unique(&mut candidates, (z, (ctx + dx).rem_euclid(n), ny));
             }
         }
         if z < 18 {
             let (zx, zy) = lat_lng_to_tile_xy(center_lat, center_lng, z + 1);
             let n_up = 1i32 << (z + 1);
             let ty = (zy.floor() as i32).clamp(0, n_up - 1);
-            candidates.push((z + 1, (zx.floor() as i32).rem_euclid(n_up), ty));
+            push_unique(&mut candidates, (z + 1, (zx.floor() as i32).rem_euclid(n_up), ty));
         }
         if z > 3 {
             let (zx, zy) = lat_lng_to_tile_xy(center_lat, center_lng, z - 1);
             let n_dn = 1i32 << (z - 1);
             let ty = (zy.floor() as i32).clamp(0, n_dn - 1);
-            candidates.push((z - 1, (zx.floor() as i32).rem_euclid(n_dn), ty));
+            push_unique(&mut candidates, (z - 1, (zx.floor() as i32).rem_euclid(n_dn), ty));
         }
 
         let to_fetch: Vec<(u8, i32, i32)> = {

@@ -63,6 +63,7 @@ const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC', txt:
 const VOICE_MODES = ['th', 'en', 'off']
 const VOICE_LABELS = { th: 'TH', en: 'EN', off: 'MUTE' }
 const MAX_CACHED_FIX_AGE_MS = 5 * 60 * 1000
+const MAX_CACHED_TILE_AGE_MS = 24 * 60 * 60 * 1000
 
 const storage = new LocalStorage()
 
@@ -194,6 +195,7 @@ Page(
       provider: '',
       syncInFlight: false,
       lastNavSyncTs: 0,
+      lastNavSyncFix: null,
       arrivedNotified: false,
       lastTurn200Key: '',
       lastTurnAlertKey: '',
@@ -242,6 +244,41 @@ Page(
           }
         } catch (_) {}
       }
+
+      try {
+        const savedTiles = storage.getItem('tg_nav_tile_cache')
+        if (Array.isArray(savedTiles) && savedTiles.length > 0) {
+          const now = Date.now()
+          const restoredTiles = []
+          for (let i = 0; i < savedTiles.length && restoredTiles.length < 24; i++) {
+            const it = savedTiles[i]
+            if (
+              it &&
+              typeof it.filePath === 'string' &&
+              typeof it.lat === 'number' &&
+              typeof it.lng === 'number' &&
+              typeof it.zoom === 'number' &&
+              typeof it.ts === 'number' &&
+              now - it.ts <= MAX_CACHED_TILE_AGE_MS
+            ) {
+              restoredTiles.push({
+                filePath: it.filePath,
+                lat: it.lat,
+                lng: it.lng,
+                zoom: it.zoom,
+                style: it.style || 'dark',
+                heading: it.heading || 0,
+                tilt: Boolean(it.tilt),
+                size: it.size || MAP_IMG_SIZE,
+                routeVer: 0,
+                destId: it.destId || '',
+                ts: it.ts
+              })
+            }
+          }
+          this.state.mapTileCache = restoredTiles
+        }
+      } catch (_) {}
 
       this.startDisplayKeepAlive()
       this.initMediaPlayer()
@@ -1216,6 +1253,42 @@ Page(
         })
       } catch (_) {}
 
+      if (this.currentStyle() !== 'vec' && this.state.mapTileCache.length > 0) {
+        const initCenter =
+          this.state.gpsFix ||
+          (this.state.dest && typeof this.state.dest.lat === 'number'
+            ? { lat: this.state.dest.lat, lng: this.state.dest.lng }
+            : null)
+        if (initCenter) {
+          const initHit = this.findCachedMapTile(
+            initCenter,
+            this.activeTileZoom(),
+            this.effectiveTileStyle(),
+            0,
+            false,
+            true
+          )
+          const curDestId = this.currentDestKey()
+          if (
+            initHit &&
+            initHit.distPx <= 135 &&
+            (!initHit.entry.destId || !curDestId || initHit.entry.destId === curDestId)
+          ) {
+            this.state.hasRealMapImg = true
+            this.state.tileCenterFix = { lat: initHit.entry.lat, lng: initHit.entry.lng }
+            this.state.tileZoom = initHit.entry.zoom
+            this.state.tileHeading = initHit.entry.heading || 0
+            this.state.tileImgSize = initHit.entry.size || MAP_IMG_SIZE
+            this.state.mapStatusTag = 'CACHE'
+            if (this.state.widgets.mapImg) {
+              this.setMapImgOffset(0, 0)
+              this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+              this.state.widgets.mapImg.setProperty(prop.SRC, initHit.entry.filePath)
+            }
+          }
+        }
+      }
+
       this.syncLayerVisibility()
       if (this.state.gpsFix) {
         // Compute route session first so the initial map PNG includes the full cyan route
@@ -1657,6 +1730,16 @@ Page(
       this.updateHalfScreenTurnHud()
     },
 
+    currentDestKey() {
+      const d = this.state.dest
+      if (!d) return ''
+      if (d.id) return String(d.id)
+      if (typeof d.lat === 'number' && typeof d.lng === 'number') {
+        return `${d.lat.toFixed(4)},${d.lng.toFixed(4)}`
+      }
+      return ''
+    },
+
     cacheMapTile(entry) {
       if (!entry || !entry.filePath) return
       const list = Array.isArray(this.state.mapTileCache) ? this.state.mapTileCache : []
@@ -1664,6 +1747,9 @@ Page(
       filtered.unshift(entry)
       if (filtered.length > 24) filtered.length = 24
       this.state.mapTileCache = filtered
+      try {
+        storage.setItem('tg_nav_tile_cache', filtered)
+      } catch (_) {}
     },
 
     calcTileScreenOffset(tileEntry, targetFix) {
@@ -1685,7 +1771,7 @@ Page(
       return { offX, offY, distPx: Math.sqrt(offX * offX + offY * offY) }
     },
 
-    findCachedMapTile(centerFix, zoom, style, heading, tilt) {
+    findCachedMapTile(centerFix, zoom, style, heading, tilt, allowTiltFallback) {
       const list = this.state.mapTileCache
       if (!Array.isArray(list) || list.length === 0 || !centerFix) return null
       const maxHeadingDiff = this.state.freePan ? 22 : 8
@@ -1693,7 +1779,7 @@ Page(
       for (let i = 0; i < list.length; i++) {
         const it = list[i]
         if (!it || it.style !== style || it.zoom !== zoom) continue
-        if (Boolean(it.tilt) !== Boolean(tilt)) continue
+        if (!allowTiltFallback && Boolean(it.tilt) !== Boolean(tilt)) continue
         if (it.routeVer !== this.state.routeVer) continue
         if (angleDiffDeg(it.heading || 0, heading || 0) > maxHeadingDiff) continue
         const off = this.calcTileScreenOffset(it, centerFix)
@@ -2123,7 +2209,7 @@ Page(
 
       // Reuse already-transferred watch tile immediately when panning back to a visited area
       const cachedHit = !bypassCache
-        ? this.findCachedMapTile(centerFix, reqZoom, style, reqHeading, useTilt)
+        ? this.findCachedMapTile(centerFix, reqZoom, style, reqHeading, useTilt, false)
         : null
       const instantHitPx = this.state.freePan ? 135 : 72
       if (cachedHit && cachedHit.distPx <= instantHitPx) {
@@ -2153,16 +2239,22 @@ Page(
         this.refreshHud()
         return
       }
-      if (cachedHit && cachedHit.distPx <= 220 && this.state.freePan && this.state.widgets.mapImg && !this.state.dragActive) {
-        const preX = Math.max(-220, Math.min(220, cachedHit.offX))
-        const preY = Math.max(-220, Math.min(220, cachedHit.offY))
-        this.state.tileCenterFix = { lat: cachedHit.entry.lat, lng: cachedHit.entry.lng }
-        this.state.tileZoom = cachedHit.entry.zoom
-        this.state.tileHeading = cachedHit.entry.heading || 0
-        this.state.tileImgSize = cachedHit.entry.size || MAP_IMG_SIZE
+      // When panning (including from 2.5D mode), pre-show a nearby cached tile while the crisp 2D tile transfers
+      const previewHit =
+        cachedHit ||
+        (!bypassCache && this.state.freePan
+          ? this.findCachedMapTile(centerFix, reqZoom, style, reqHeading, useTilt, true)
+          : null)
+      if (previewHit && previewHit.distPx <= 220 && this.state.freePan && this.state.widgets.mapImg && !this.state.dragActive) {
+        const preX = Math.max(-220, Math.min(220, previewHit.offX))
+        const preY = Math.max(-220, Math.min(220, previewHit.offY))
+        this.state.tileCenterFix = { lat: previewHit.entry.lat, lng: previewHit.entry.lng }
+        this.state.tileZoom = previewHit.entry.zoom
+        this.state.tileHeading = previewHit.entry.heading || 0
+        this.state.tileImgSize = previewHit.entry.size || MAP_IMG_SIZE
         this.setMapImgOffset(preX, preY)
         this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
-        this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
+        this.state.widgets.mapImg.setProperty(prop.SRC, previewHit.entry.filePath)
       }
 
       // Skip duplicate back-to-back request for the exact same pan/view target
@@ -2339,6 +2431,7 @@ Page(
                 tilt: rxTilt,
                 size: rxSize,
                 routeVer: rxRouteVer,
+                destId: this.currentDestKey(),
                 ts: Date.now()
               })
             }
@@ -2651,8 +2744,26 @@ Page(
                 } catch (_) {}
               }
 
-              const navInterval =
-                this.state.nextStepDistM <= 350 || this.state.offRouteM >= 25 ? 1200 : 2500
+              const movedSinceSyncM = this.state.lastNavSyncFix
+                ? haversineDistance(
+                    this.state.lastNavSyncFix.lat,
+                    this.state.lastNavSyncFix.lng,
+                    lat,
+                    lng
+                  )
+                : 9999
+              const isStationary =
+                !firstLiveFix &&
+                Boolean(this.state.sessionId) &&
+                this.state.speedKmh < 2 &&
+                movedSinceSyncM < 5 &&
+                this.state.offRouteM < 20 &&
+                this.state.nextStepDistM > 60
+              const navInterval = isStationary
+                ? 6500
+                : this.state.nextStepDistM <= 350 || this.state.offRouteM >= 25
+                  ? 1200
+                  : 2500
               const urgentSync =
                 (this.state.offRouteM >= 40 && now - this.state.lastNavSyncTs >= 1000) ||
                 (this.state.nextStepDistM <= 12 && now - this.state.lastNavSyncTs >= 800)
@@ -2887,6 +2998,7 @@ Page(
       }
       this.state.syncInFlight = true
       this.state.lastNavSyncTs = now
+      this.state.lastNavSyncFix = { lat: this.state.gpsFix.lat, lng: this.state.gpsFix.lng }
 
       this.request(
         {
