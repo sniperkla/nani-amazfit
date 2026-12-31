@@ -1716,9 +1716,6 @@ Page(
         this.commitMapDrag(dx, dy, Boolean(immediate))
       } else if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) {
         this.setMapImgOffset(this.state.dragBaseOffX, this.state.dragBaseOffY)
-        if (this.state.freePan && (this.state.mapImgOffX !== 0 || this.state.mapImgOffY !== 0)) {
-          this.schedulePanTileFetch(false)
-        }
       }
       this.refreshHud()
     },
@@ -1731,8 +1728,8 @@ Page(
       const runFetch = () => {
         this.panTimer = null
         if (this.destroyed || this.currentStyle() === 'vec') return
-        // Preempt an older in-flight pan request quickly so chained drags never stall behind stale BLE transfers
-        if (this.state.mapFetchInFlight && Date.now() - this.state.lastMapFetchTs >= 350) {
+        // Only preempt a stalled transfer (>1.2s); active BLE transfers finish cleanly then flush pendingMapReload
+        if (this.state.mapFetchInFlight && Date.now() - this.state.lastMapFetchTs >= 1200) {
           this.state.mapFetchInFlight = false
           this.clearMapWatchdog()
         }
@@ -2168,6 +2165,35 @@ Page(
         this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
       }
 
+      // Skip duplicate back-to-back request for the exact same pan/view target
+      if (
+        !bypassCache &&
+        this.state.hasRealMapImg &&
+        this.state.lastMapFetchFix &&
+        Date.now() - this.state.lastMapFetchTs < 4000 &&
+        this.state.lastMapFetchStyle === style &&
+        Boolean(this.state.lastMapFetchTilt) === Boolean(useTilt) &&
+        this.state.tileZoom === reqZoom &&
+        angleDiffDeg(this.state.lastMapFetchHeading || 0, reqHeading || 0) <= 5
+      ) {
+        const dupOff = this.calcTileScreenOffset(
+          {
+            lat: this.state.lastMapFetchFix.lat,
+            lng: this.state.lastMapFetchFix.lng,
+            zoom: reqZoom,
+            heading: reqHeading,
+            size: reqSize
+          },
+          centerFix
+        )
+        if (dupOff && dupOff.distPx <= 12) {
+          this.state.pendingMapReload = false
+          this.state.mapStatusTag = this.state.overviewMode ? 'ALL' : this.state.freePan ? 'PAN' : 'LIVE'
+          this.updateBottomSub()
+          return
+        }
+      }
+
       this.state.mapReqSeq += 1
       const reqSeq = this.state.mapReqSeq
 
@@ -2266,6 +2292,8 @@ Page(
         if (this.destroyed) return
         const params = file.params || {}
         if (params.type === 'map' && prog && prog.data && prog.data.fileSize > 0) {
+          const rxSeq = parseInt(params.req_seq, 10) || 0
+          if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) return
           const pct = Math.round((prog.data.loadedSize / prog.data.fileSize) * 100)
           this.state.mapStatusTag = `TX ${pct}%`
           this.updateBottomSub()
@@ -2378,6 +2406,8 @@ Page(
               this.state.pendingFallbackClip = ''
             }
           } else if (params.type === 'map') {
+            const rxSeq = parseInt(params.req_seq, 10) || 0
+            if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) return
             this.clearMapWatchdog()
             this.state.mapFetchInFlight = false
             this.state.mapStatusTag = `TX:${st}`
