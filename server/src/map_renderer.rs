@@ -88,7 +88,7 @@ impl MapStyle {
     }
 }
 
-type TileCache = Arc<Mutex<LruCache<(MapStyle, u8, i32, i32), RgbaImage>>>;
+type TileCache = Arc<Mutex<LruCache<(MapStyle, u8, i32, i32), Arc<RgbaImage>>>>;
 
 pub struct MapRenderer {
     tile_url_template: String,
@@ -119,7 +119,7 @@ impl MapRenderer {
         style: MapStyle,
         heading_deg: f64,
         out_size_req: u32,
-        route_points: &[[f64; 2]],
+        route_points: Arc<Vec<[f64; 2]>>,
         traveled_idx: usize,
         dest: Option<[f64; 2]>,
         user_pos: Option<[f64; 2]>,
@@ -157,10 +157,10 @@ impl MapRenderer {
             MapStyle::Street => image::Rgba([226, 232, 240, 255]),
             _ => image::Rgba([6, 11, 22, 255]),
         };
-        let mut base = RgbaImage::from_pixel(buf_size, buf_size, bg_pixel);
 
-        // 1. Collect cached tiles immediately and fetch misses in parallel via JoinSet
+        // 1. Collect cached tile Arcs in nanoseconds (zero pixel work under lock) and fetch misses in parallel
         let n = 1i32 << z;
+        let mut tiles_to_blit: Vec<(i64, i64, Arc<RgbaImage>)> = Vec::with_capacity(16);
         let mut missing = Vec::new();
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -175,7 +175,7 @@ impl MapRenderer {
                             (tx as f64 * TILE_SIZE as f64 - (center_px_x - half)).round() as i64;
                         let oy =
                             (ty as f64 * TILE_SIZE as f64 - (center_px_y - half)).round() as i64;
-                        image::imageops::overlay(&mut base, hit, ox, oy);
+                        tiles_to_blit.push((ox, oy, Arc::clone(hit)));
                     } else {
                         missing.push((tx, ty, wx));
                     }
@@ -197,7 +197,7 @@ impl MapRenderer {
                 let cli = client.clone();
                 set.spawn(async move {
                     let img = fetch_single_tile(&cli, &url, fallback_url.as_deref(), apply_dark_filter, 2500).await?;
-                    Some((tx, ty, wx, img))
+                    Some((tx, ty, wx, Arc::new(img)))
                 });
             }
 
@@ -205,7 +205,7 @@ impl MapRenderer {
                 if let Ok(Some((tx, ty, wx, img))) = res {
                     let ox = (tx as f64 * TILE_SIZE as f64 - (center_px_x - half)).round() as i64;
                     let oy = (ty as f64 * TILE_SIZE as f64 - (center_px_y - half)).round() as i64;
-                    image::imageops::overlay(&mut base, &img, ox, oy);
+                    tiles_to_blit.push((ox, oy, Arc::clone(&img)));
                     self.cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -221,14 +221,17 @@ impl MapRenderer {
             center_lng,
             z,
             style,
-            route_points,
+            &route_points,
             traveled_idx,
         );
 
-        // Offload CPU-bound rotation, vector rasterization, 2.5D warp, and PNG encoding off Tokio workers
-        let route_pts: Vec<[f64; 2]> = route_points.to_vec();
+        // Offload tile blitting, rotation, vector rasterization, 2.5D warp, and PNG encoding off Tokio workers
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let route_points = route_pts.as_slice();
+        let mut base = RgbaImage::from_pixel(buf_size, buf_size, bg_pixel);
+        for (ox, oy, tile) in &tiles_to_blit {
+            blit_opaque_rgba(&mut base, tile, *ox, *oy);
+        }
+        let route_points = route_points.as_slice();
 
         // 2. If Heading-Up is active, rotate base tiles by -heading so direction of travel points UP
         let flat_base: RgbaImage = if rotate {
@@ -613,11 +616,44 @@ impl MapRenderer {
                     cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .put((style, tz, tx, ty), img);
+                        .put((style, tz, tx, ty), Arc::new(img));
                 }
             }
             busy.store(false, Ordering::SeqCst);
         });
+    }
+}
+
+/// Fast row-slice copy for 100% opaque map tiles (avoids per-pixel alpha blending in imageops::overlay).
+fn blit_opaque_rgba(dst: &mut RgbaImage, src: &RgbaImage, ox: i64, oy: i64) {
+    let dst_w = dst.width() as i64;
+    let dst_h = dst.height() as i64;
+    let src_w = src.width() as i64;
+    let src_h = src.height() as i64;
+
+    let x0 = ox.max(0);
+    let y0 = oy.max(0);
+    let x1 = (ox + src_w).min(dst_w);
+    let y1 = (oy + src_h).min(dst_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let copy_w = (x1 - x0) as usize;
+    let row_bytes = copy_w * 4;
+    let src_x0 = (x0 - ox) as usize;
+    let dst_x0 = x0 as usize;
+    let src_stride = src.width() as usize * 4;
+    let dst_stride = dst.width() as usize * 4;
+    let src_raw = src.as_raw();
+    let dst_raw = dst.as_mut();
+
+    for y in y0..y1 {
+        let sy = (y - oy) as usize;
+        let dy = y as usize;
+        let s_off = sy * src_stride + src_x0 * 4;
+        let d_off = dy * dst_stride + dst_x0 * 4;
+        dst_raw[d_off..d_off + row_bytes].copy_from_slice(&src_raw[s_off..s_off + row_bytes]);
     }
 }
 

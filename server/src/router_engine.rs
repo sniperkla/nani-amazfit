@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::geo::{downsample_polyline, haversine_m};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tracing::warn;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,14 +15,14 @@ pub struct RouteStep {
     pub lng: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ComputedRoute {
     pub provider: String,
     pub is_direct: bool,
     pub distance_m: f64,
     pub duration_s: f64,
-    /// Full high-res polyline for server-side snapping & map tile rendering
-    pub full_points: Vec<[f64; 2]>,
+    /// Full high-res polyline for zero-copy server-side snapping & map tile rendering
+    pub full_points: Arc<Vec<[f64; 2]>>,
     /// Compact polyline (<= 110 points) for fast watch BLE transfer
     pub watch_points: Vec<[f64; 2]>,
     pub steps: Vec<RouteStep>,
@@ -59,7 +60,7 @@ pub async fn compute_route(
         is_direct: true,
         distance_m: direct_dist,
         duration_s: direct_dist / speed,
-        full_points: pts.clone(),
+        full_points: Arc::new(pts.clone()),
         watch_points: pts,
         steps: vec![RouteStep {
             r#type: "arrive".to_string(),
@@ -180,7 +181,7 @@ async fn fetch_osrm_route(
         is_direct: false,
         distance_m: route.distance,
         duration_s: route.duration,
-        full_points,
+        full_points: Arc::new(full_points),
         watch_points,
         steps,
     })
@@ -346,7 +347,7 @@ async fn fetch_google_route(
         is_direct: false,
         distance_m: route.distance_meters.unwrap_or(0.0),
         duration_s,
-        full_points,
+        full_points: Arc::new(full_points),
         watch_points,
         steps,
     })

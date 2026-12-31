@@ -223,6 +223,7 @@ Page(
       this.navSyncSeq = 0
       this.pendingBypassMapCache = false
       this.canvasVisible = false
+      this.mapImgVisible = false
       this.activeMapFilePath = ''
       this.lastProgressUiTs = 0
       this.lastCompassTs = 0
@@ -1291,8 +1292,8 @@ Page(
           if (this.state.widgets.mapImg) {
             this.setMapImgOffset(0, 0)
             this.activeMapFilePath = initHit.entry.filePath
+            this.setMapImgVisible(true)
             try {
-              this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
               this.state.widgets.mapImg.setProperty(prop.SRC, initHit.entry.filePath)
             } catch (_) {}
           }
@@ -1512,15 +1513,24 @@ Page(
       return TILE_ZOOMS[this.state.zoomIdx] || 16
     },
 
+    setMapImgVisible(visible) {
+      const v = Boolean(visible)
+      const mapImg = this.state.widgets.mapImg
+      if (!mapImg || this.mapImgVisible === v) return
+      this.mapImgVisible = v
+      try {
+        mapImg.setProperty(prop.VISIBLE, v)
+      } catch (_) {}
+    },
+
     // Strictly enforce mutually exclusive map layers (real PNG vs vector canvas)
     syncLayerVisibility() {
       const isVec = this.currentStyle() === 'vec'
       const canvas = this.state.widgets.canvas
-      const mapImg = this.state.widgets.mapImg
 
       if (isVec) {
         this.startCompass()
-        if (mapImg) mapImg.setProperty(prop.VISIBLE, false)
+        this.setMapImgVisible(false)
         if (canvas) {
           this.canvasVisible = true
           canvas.setProperty(prop.VISIBLE, true)
@@ -1535,9 +1545,7 @@ Page(
             canvas.setProperty(prop.VISIBLE, false)
           } catch (_) {}
         }
-        if (mapImg) {
-          mapImg.setProperty(prop.VISIBLE, this.state.hasRealMapImg)
-        }
+        this.setMapImgVisible(this.state.hasRealMapImg)
       }
       this.updateMapLoadingUi()
     },
@@ -1736,19 +1744,15 @@ Page(
       this.updateSpeedBadge()
       this.updateExploreBtn()
       this.updateBottomSub()
-      if (this.state.widgets.bottomMain && this.state.lastBottomMainText) {
-        this.state.widgets.bottomMain.setProperty(prop.TEXT, this.state.lastBottomMainText)
+      if (this.state.lastBottomMainText) {
+        this.setBottomMain(this.state.lastBottomMainText)
       }
       if (!this.state.wrongWayAlert && !this.state.halfTurnVisible) {
-        if (this.state.widgets.turnArrow) {
-          this.state.widgets.turnArrow.setProperty(prop.TEXT, this.state.lastHudArrow || '↑')
-        }
-        if (this.state.widgets.turnDist) {
-          this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
-        }
-        if (this.state.widgets.turnRoad) {
-          this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
-        }
+        this.setTopHud(
+          this.state.lastHudArrow || '↑',
+          this.state.lastHudDist || '',
+          this.state.lastHudRoad || ''
+        )
       }
       this.updateHalfScreenTurnHud()
     },
@@ -2296,8 +2300,8 @@ Page(
           const hitY = this.state.freePan ? Math.max(-220, Math.min(220, cachedHit.offY)) : this.liveMapBaseY()
           this.setMapImgOffset(hitX, hitY)
           this.activeMapFilePath = cachedHit.entry.filePath
+          this.setMapImgVisible(true)
           try {
-            this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
             this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
           } catch (_) {}
         }
@@ -2319,8 +2323,8 @@ Page(
         this.state.tileImgSize = previewHit.entry.size || MAP_IMG_SIZE
         this.setMapImgOffset(preX, preY)
         this.activeMapFilePath = previewHit.entry.filePath
+        this.setMapImgVisible(true)
         try {
-          this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
           this.state.widgets.mapImg.setProperty(prop.SRC, previewHit.entry.filePath)
         } catch (_) {}
       }
@@ -2555,8 +2559,8 @@ Page(
                 }
                 this.setMapImgOffset(offX, offY)
                 this.activeMapFilePath = file.filePath
+                this.setMapImgVisible(true)
                 try {
-                  this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
                   this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
                 } catch (_) {}
               }
@@ -2667,6 +2671,7 @@ Page(
             !this.state.halfTurnVisible &&
             this.state.widgets.turnDist
           ) {
+            if (this.uiCache) this.uiCache.topDist = nextDistTxt
             this.state.widgets.turnDist.setProperty(prop.TEXT, nextDistTxt)
           }
         }
@@ -3743,18 +3748,12 @@ Page(
       } catch (_) {}
       this.geo = null
       this.geoCallback = null
-      try {
-        if (this.compass && this.compassCallback) {
-          this.compass.offChange(this.compassCallback)
-          this.compass.stop()
-        }
-      } catch (_) {}
-      this.compass = null
-      this.compassCallback = null
+      this.stopCompass()
       try {
         if (this.vibrator) this.vibrator.stop()
       } catch (_) {}
       this.vibrator = null
+      this.uiCache = {}
       this.state.widgets = {}
       this.state.routePoints = []
       this.state.routeRemDist = []

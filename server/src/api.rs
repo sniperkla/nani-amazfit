@@ -588,15 +588,15 @@ async fn render_nav_map(
         let map = state.sessions.read().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = map.get(sid) {
             (
-                s.route.full_points.clone(),
+                Arc::clone(&s.route.full_points),
                 s.last_traveled_idx,
                 Some([s.dest_lat, s.dest_lng]),
             )
         } else {
-            (Vec::new(), 0, None)
+            (Arc::new(Vec::new()), 0, None)
         }
     } else {
-        (Vec::new(), 0, None)
+        (Arc::new(Vec::new()), 0, None)
     };
 
     let user_pos = match (q.user_lat, q.user_lng) {
@@ -613,7 +613,7 @@ async fn render_nav_map(
     }
     if points.is_empty() {
         if let (Some(u), Some(d)) = (user_pos, dest) {
-            points = vec![u, d];
+            points = Arc::new(vec![u, d]);
         }
     }
 
@@ -629,7 +629,7 @@ async fn render_nav_map(
             map_style,
             q.heading.unwrap_or(0.0),
             q.size.unwrap_or(480),
-            &points,
+            points,
             traveled_idx,
             dest,
             user_pos,
