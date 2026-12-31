@@ -43,7 +43,8 @@ const TILE_ZOOMS = [17, 16, 15, 14, 13, 12]
 const RING_RADIUS_PX = 180
 const MAP_WATCHDOG_MS = 8500
 const DRAG_MIN_PX = 20
-const PAN_DEBOUNCE_MS = 180
+const DRAG_IDLE_COMMIT_MS = 220
+const PAN_DEBOUNCE_MS = 120
 const ZOOM_DEBOUNCE_MS = 350
 
 const MAP_STYLES = ['dark', 'street', 'sat', 'vec']
@@ -117,6 +118,8 @@ Page(
       dragActive: false,
       dragStartX: 0,
       dragStartY: 0,
+      dragLastX: 0,
+      dragLastY: 0,
       dragBaseOffX: 0,
       dragBaseOffY: 0,
       mapImgOffX: 0,
@@ -358,9 +361,12 @@ Page(
           clearTimeout(this.panTimer)
           this.panTimer = null
         }
+        this.clearDragIdleTimer()
         this.state.dragActive = true
         this.state.dragStartX = info.x
         this.state.dragStartY = info.y
+        this.state.dragLastX = info.x
+        this.state.dragLastY = info.y
         this.state.dragBaseOffX = this.state.mapImgOffX || 0
         this.state.dragBaseOffY = this.state.mapImgOffY || 0
         this.state.lastDragRenderTs = 0
@@ -369,39 +375,38 @@ Page(
       })
       touchLayer.addEventListener(event.MOVE, (info) => {
         if (!this.state.dragActive || !info || typeof info.x !== 'number') return
+        this.state.dragLastX = info.x
+        this.state.dragLastY = info.y
+        // Zepp OS often suppresses CLICK_UP after a drag; commit automatically once MOVE stops
+        this.clearDragIdleTimer()
+        this.dragIdleTimer = setTimeout(() => {
+          this.dragIdleTimer = null
+          if (this.destroyed || !this.state.dragActive) return
+          this.finishMapDrag(this.state.dragLastX, this.state.dragLastY, true)
+        }, DRAG_IDLE_COMMIT_MS)
         const now = Date.now()
         if (now - this.state.lastDragRenderTs < 33) return
         this.state.lastDragRenderTs = now
-        if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg && this.state.widgets.mapImg) {
+        if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) {
           const nx = Math.max(-360, Math.min(360, Math.round(this.state.dragBaseOffX + (info.x - this.state.dragStartX))))
           const ny = Math.max(-360, Math.min(360, Math.round(this.state.dragBaseOffY + (info.y - this.state.dragStartY))))
-          this.state.mapImgOffX = nx
-          this.state.mapImgOffY = ny
-          this.state.widgets.mapImg.setProperty(prop.MORE, { x: nx, y: ny })
+          this.setMapImgOffset(nx, ny)
         }
       })
       touchLayer.addEventListener(event.CLICK_UP, (info) => {
         if (!this.state.dragActive) return
-        const endX = info && typeof info.x === 'number' ? info.x : this.state.dragStartX
-        const endY = info && typeof info.y === 'number' ? info.y : this.state.dragStartY
-        const dx = endX - this.state.dragStartX
-        const dy = endY - this.state.dragStartY
-        this.state.dragActive = false
-        this.state.suppressSwipeBack = false
-        if (Math.sqrt(dx * dx + dy * dy) >= DRAG_MIN_PX) {
-          this.commitMapDrag(dx, dy)
-        } else if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg && this.state.widgets.mapImg) {
-          this.state.mapImgOffX = this.state.dragBaseOffX
-          this.state.mapImgOffY = this.state.dragBaseOffY
-          this.state.widgets.mapImg.setProperty(prop.MORE, {
-            x: this.state.mapImgOffX,
-            y: this.state.mapImgOffY
-          })
-          if (this.state.freePan && (this.state.mapImgOffX !== 0 || this.state.mapImgOffY !== 0)) {
-            this.schedulePanTileFetch()
-          }
-        }
+        const endX = info && typeof info.x === 'number' ? info.x : this.state.dragLastX
+        const endY = info && typeof info.y === 'number' ? info.y : this.state.dragLastY
+        this.finishMapDrag(endX, endY, false)
       })
+      if (event.MOVE_OUT !== undefined) {
+        touchLayer.addEventListener(event.MOVE_OUT, (info) => {
+          if (!this.state.dragActive) return
+          const endX = info && typeof info.x === 'number' ? info.x : this.state.dragLastX
+          const endY = info && typeof info.y === 'number' ? info.y : this.state.dragLastY
+          this.finishMapDrag(endX, endY, false)
+        })
+      }
 
       // 4. Top Turn-by-Turn HUD (tap to speak road name + force route/map refresh)
       this.state.widgets.topHudBg = createWidget(widget.FILL_RECT, {
@@ -814,24 +819,68 @@ Page(
       }
     },
 
-    schedulePanTileFetch() {
+    clearDragIdleTimer() {
+      if (this.dragIdleTimer) {
+        clearTimeout(this.dragIdleTimer)
+        this.dragIdleTimer = null
+      }
+    },
+
+    setMapImgOffset(x, y) {
+      this.state.mapImgOffX = x
+      this.state.mapImgOffY = y
+      const img = this.state.widgets.mapImg
+      if (!img) return
+      try {
+        img.setProperty(prop.X, x)
+        img.setProperty(prop.Y, y)
+      } catch (_) {
+        try {
+          img.setProperty(prop.MORE, { x, y })
+        } catch (_) {}
+      }
+    },
+
+    finishMapDrag(endX, endY, immediate) {
+      if (!this.state.dragActive) return
+      this.clearDragIdleTimer()
+      const dx = endX - this.state.dragStartX
+      const dy = endY - this.state.dragStartY
+      this.state.dragActive = false
+      this.state.suppressSwipeBack = false
+      if (Math.sqrt(dx * dx + dy * dy) >= DRAG_MIN_PX) {
+        this.commitMapDrag(dx, dy, Boolean(immediate))
+      } else if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) {
+        this.setMapImgOffset(this.state.dragBaseOffX, this.state.dragBaseOffY)
+        if (this.state.freePan && (this.state.mapImgOffX !== 0 || this.state.mapImgOffY !== 0)) {
+          this.schedulePanTileFetch(false)
+        }
+      }
+    },
+
+    schedulePanTileFetch(immediate) {
       if (this.panTimer) {
         clearTimeout(this.panTimer)
         this.panTimer = null
       }
-      this.panTimer = setTimeout(() => {
+      const runFetch = () => {
         this.panTimer = null
         if (this.destroyed || this.currentStyle() === 'vec') return
         // Preempt an older in-flight pan request so chained drags don't stall behind stale BLE transfers
-        if (this.state.mapFetchInFlight && Date.now() - this.state.lastMapFetchTs >= 1200) {
+        if (this.state.mapFetchInFlight && Date.now() - this.state.lastMapFetchTs >= 1000) {
           this.state.mapFetchInFlight = false
           this.clearMapWatchdog()
         }
         this.queueMapTile(true)
-      }, PAN_DEBOUNCE_MS)
+      }
+      if (immediate) {
+        runFetch()
+      } else {
+        this.panTimer = setTimeout(runFetch, PAN_DEBOUNCE_MS)
+      }
     },
 
-    commitMapDrag(dx, dy) {
+    commitMapDrag(dx, dy, immediate) {
       const baseCenter =
         this.state.panCenter ||
         this.state.tileCenterFix ||
@@ -883,6 +932,9 @@ Page(
       this.state.panCenter = { lat: newLat, lng: newLng }
       this.state.panHeading = hdg
       this.state.lastExploreTs = Date.now()
+      if (this.currentStyle() !== 'vec') {
+        this.state.mapStatusTag = 'PAN...'
+      }
       this.updateExploreBtn()
       this.updateBottomSub()
 
@@ -891,12 +943,10 @@ Page(
       } else {
         const nx = Math.max(-360, Math.min(360, Math.round(this.state.dragBaseOffX + dx)))
         const ny = Math.max(-360, Math.min(360, Math.round(this.state.dragBaseOffY + dy)))
-        this.state.mapImgOffX = nx
-        this.state.mapImgOffY = ny
-        if (this.state.hasRealMapImg && this.state.widgets.mapImg) {
-          this.state.widgets.mapImg.setProperty(prop.MORE, { x: nx, y: ny })
+        if (this.state.hasRealMapImg) {
+          this.setMapImgOffset(nx, ny)
         }
-        this.schedulePanTileFetch()
+        this.schedulePanTileFetch(Boolean(immediate))
       }
     },
 
@@ -905,16 +955,14 @@ Page(
         clearTimeout(this.panTimer)
         this.panTimer = null
       }
+      this.clearDragIdleTimer()
+      this.state.dragActive = false
       this.state.freePan = false
       this.state.overviewMode = false
       this.state.panCenter = null
       this.state.panHeading = 0
       this.state.customZoom = null
-      this.state.mapImgOffX = 0
-      this.state.mapImgOffY = 0
-      if (this.state.widgets.mapImg) {
-        this.state.widgets.mapImg.setProperty(prop.MORE, { x: 0, y: 0 })
-      }
+      this.setMapImgOffset(0, 0)
       this.updateExploreBtn()
       this.updateBottomSub()
       if (toastText) showToast({ content: toastText })
@@ -1314,9 +1362,9 @@ Page(
               }
               this.syncLayerVisibility()
               if (this.state.widgets.mapImg) {
-                this.state.mapImgOffX = 0
-                this.state.mapImgOffY = 0
-                this.state.widgets.mapImg.setProperty(prop.MORE, { x: 0, y: 0 })
+                if (!this.state.dragActive) {
+                  this.setMapImgOffset(0, 0)
+                }
                 this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
                 this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
               }
@@ -2148,6 +2196,7 @@ Page(
         clearTimeout(this.panTimer)
         this.panTimer = null
       }
+      this.clearDragIdleTimer()
       try {
         offDigitalCrown()
       } catch (_) {}
