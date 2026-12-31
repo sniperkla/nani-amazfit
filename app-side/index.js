@@ -140,6 +140,26 @@ async function handleGetDestinations(params) {
   }
 }
 
+async function handleDeleteDestination(params) {
+  const id = String((params && params.id) || '').trim()
+  if (!id) return { ok: false, error: 'MISSING_ID' }
+
+  const cfg = getRustConfig()
+  let serverDeleted = false
+  if (cfg.enabled) {
+    try {
+      await rustFetch(`/v1/destinations/${encodeURIComponent(id)}`, 'DELETE')
+      serverDeleted = true
+    } catch (err) {
+      return { ok: false, error: String(err && err.message ? err.message : err) }
+    }
+  }
+
+  const remaining = getStoredDestinations().filter((d) => d && String(d.id) !== id)
+  saveStoredDestinations(remaining)
+  return { ok: true, deleted: true, serverDeleted, destinations: remaining }
+}
+
 async function handleNavUpdate(params) {
   const cfg = getRustConfig()
   const settingLang = getVoiceLang()
@@ -477,6 +497,18 @@ AppSideService(
         const v = raw === 'en' || raw === 'off' || raw === 'th' ? raw : 'th'
         settings.settingsStorage.setItem('voice_lang', v)
         res(null, { ok: true, voiceLang: v })
+        return
+      }
+
+      if (method === 'DELETE_DESTINATION') {
+        handleDeleteDestination(req.params)
+          .then((result) => res(null, result))
+          .catch((err) =>
+            res(null, {
+              ok: false,
+              error: String(err && err.message ? err.message : err)
+            })
+          )
         return
       }
 

@@ -1,7 +1,7 @@
 import { createWidget, deleteWidget, widget, prop, align, text_style, event } from '@zos/ui'
 import { push } from '@zos/router'
 import { showToast } from '@zos/interaction'
-import { Geolocation } from '@zos/sensor'
+import { Geolocation, Vibrator } from '@zos/sensor'
 import { LocalStorage } from '@zos/storage'
 import { BasePage } from '@zeppos/zml/base-page'
 import { haversineDistance, formatDistance, formatEta } from '../utils/geo'
@@ -19,6 +19,7 @@ Page(
       voiceLang: 'th',
       syncing: false,
       gpsFix: null,
+      selectedDeleteId: null,
       statusText: 'Syncing with Rust server...',
       widgets: {
         gpsBadge: null,
@@ -30,6 +31,12 @@ Page(
     },
 
     onInit() {
+      this.holdTimer = null
+      try {
+        this.vibrator = new Vibrator()
+      } catch (_) {
+        this.vibrator = null
+      }
       this.loadCachedDestinations()
       this.initGps()
     },
@@ -245,7 +252,28 @@ Page(
       }
     },
 
+    clearHoldTimer() {
+      if (this.holdTimer) {
+        clearTimeout(this.holdTimer)
+        this.holdTimer = null
+      }
+    },
+
+    pulseVibrate() {
+      try {
+        if (this.vibrator) {
+          this.vibrator.stop()
+          this.vibrator.start()
+        }
+      } catch (_) {}
+    },
+
     openDestination(dest) {
+      if (this.state.selectedDeleteId) {
+        this.state.selectedDeleteId = null
+        this.renderList()
+        return
+      }
       const app = getApp()
       if (app && app.globalData) {
         app.globalData.selectedDestination = dest
@@ -254,6 +282,31 @@ Page(
         if (this.state.gpsFix) app.globalData.lastFix = this.state.gpsFix
       }
       push({ url: 'page/map' })
+    },
+
+    deleteDestination(dest) {
+      if (!dest || !dest.id) return
+      const targetId = String(dest.id)
+      const targetName = dest.name || 'place'
+      this.state.selectedDeleteId = null
+      this.state.destinations = this.state.destinations.filter(
+        (d) => d && String(d.id) !== targetId
+      )
+      this.saveCachedDestinations()
+      this.setStatus(`Deleted · ${this.state.destinations.length} places`)
+      this.renderList()
+      showToast({ content: `Deleted ${targetName}` })
+
+      this.request({ method: 'DELETE_DESTINATION', params: { id: targetId } }, { timeout: 8000 })
+        .then((res) => {
+          if (res && !res.ok) {
+            showToast({ content: 'Delete sync failed' })
+            this.syncNow(false)
+          }
+        })
+        .catch(() => {
+          showToast({ content: 'Offline: deleted locally' })
+        })
     },
 
     clearListWidgets() {
@@ -307,6 +360,67 @@ Page(
       for (let i = 0; i < list.length; i++) {
         const dest = list[i]
         const y = startY + i * (cardH + gap)
+        const isDeleteSelected =
+          this.state.selectedDeleteId !== null &&
+          String(this.state.selectedDeleteId) === String(dest.id)
+
+        if (isDeleteSelected) {
+          const bg = createWidget(widget.FILL_RECT, {
+            x: 44,
+            y,
+            w: SCREEN_W - 88,
+            h: cardH,
+            radius: 22,
+            color: 0x450a0a
+          })
+
+          const prompt = createWidget(widget.TEXT, {
+            x: 62,
+            y: y + 8,
+            w: SCREEN_W - 124,
+            h: 30,
+            color: 0xfef08a,
+            text_size: 20,
+            align_h: align.CENTER_H,
+            align_v: align.CENTER_V,
+            text_style: text_style.ELLIPSIS,
+            text: `Remove ${dest.name || 'place'}?`
+          })
+
+          const cancelBtn = createWidget(widget.BUTTON, {
+            x: 60,
+            y: y + 42,
+            w: 170,
+            h: 44,
+            radius: 22,
+            normal_color: 0x334155,
+            press_color: 0x475569,
+            color: 0xffffff,
+            text_size: 20,
+            text: 'Cancel',
+            click_func: () => {
+              this.state.selectedDeleteId = null
+              this.renderList()
+            }
+          })
+
+          const delBtn = createWidget(widget.BUTTON, {
+            x: 250,
+            y: y + 42,
+            w: 170,
+            h: 44,
+            radius: 22,
+            normal_color: 0xdc2626,
+            press_color: 0xb91c1c,
+            color: 0xffffff,
+            text_size: 20,
+            text: 'Delete',
+            click_func: () => this.deleteDestination(dest)
+          })
+
+          added.push(bg, prompt, cancelBtn, delBtn)
+          continue
+        }
 
         let subText = `${dest.lat.toFixed(4)}, ${dest.lng.toFixed(4)}`
         if (typeof dest.road_distance_m === 'number' && dest.road_distance_m >= 0) {
@@ -381,7 +495,37 @@ Page(
           h: cardH,
           src: ''
         })
-        hit.addEventListener(event.CLICK_UP, () => this.openDestination(dest))
+        let pressStartX = 0
+        let pressStartY = 0
+        let moved = false
+        let longPressed = false
+        hit.addEventListener(event.CLICK_DOWN, (info) => {
+          moved = false
+          longPressed = false
+          pressStartX = info && typeof info.x === 'number' ? info.x : 0
+          pressStartY = info && typeof info.y === 'number' ? info.y : 0
+          this.clearHoldTimer()
+          this.holdTimer = setTimeout(() => {
+            this.holdTimer = null
+            if (moved) return
+            longPressed = true
+            this.pulseVibrate()
+            this.state.selectedDeleteId = dest.id
+            this.renderList()
+          }, 500)
+        })
+        hit.addEventListener(event.MOVE, (info) => {
+          if (!info || typeof info.x !== 'number') return
+          if (Math.abs(info.x - pressStartX) > 16 || Math.abs(info.y - pressStartY) > 16) {
+            moved = true
+            this.clearHoldTimer()
+          }
+        })
+        hit.addEventListener(event.CLICK_UP, () => {
+          this.clearHoldTimer()
+          if (longPressed || moved) return
+          this.openDestination(dest)
+        })
 
         added.push(bg, title, subtitle, arrow, hit)
       }
@@ -401,6 +545,10 @@ Page(
     },
 
     onDestroy() {
+      this.clearHoldTimer()
+      try {
+        if (this.vibrator) this.vibrator.stop()
+      } catch (_) {}
       try {
         if (this.geo && this.geoCallback) {
           this.geo.offChange(this.geoCallback)
