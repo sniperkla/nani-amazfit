@@ -460,34 +460,54 @@ Page(
         })
       }
 
-      // 4. Top Turn-by-Turn HUD (tap to speak road name + force route/map refresh)
+      // 4. Top Turn-by-Turn Cockpit Card (tap to toggle Compact <-> Half-Screen HUD)
       this.state.widgets.topHudBg = createWidget(widget.FILL_RECT, {
-        x: 74,
-        y: 18,
-        w: 332,
-        h: 90,
-        radius: 26,
-        color: 0x0f172a
+        x: 88,
+        y: 22,
+        w: 304,
+        h: 86,
+        radius: 34,
+        color: 0x0b1220,
+        alpha: 244
+      })
+
+      this.state.widgets.topHudStroke = createWidget(widget.STROKE_RECT, {
+        x: 88,
+        y: 22,
+        w: 304,
+        h: 86,
+        radius: 34,
+        line_width: 2,
+        color: 0x24344d
+      })
+
+      this.state.widgets.turnArrowBg = createWidget(widget.FILL_RECT, {
+        x: 98,
+        y: 31,
+        w: 64,
+        h: 68,
+        radius: 22,
+        color: 0x13263d
       })
 
       this.state.widgets.turnArrow = createWidget(widget.TEXT, {
-        x: 86,
-        y: 26,
-        w: 62,
-        h: 74,
-        color: 0x00e5ff,
-        text_size: 46,
+        x: 98,
+        y: 31,
+        w: 64,
+        h: 68,
+        color: 0x00d4ff,
+        text_size: 42,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text: '↑'
       })
 
       this.state.widgets.turnDist = createWidget(widget.TEXT, {
-        x: 152,
-        y: 26,
-        w: 238,
+        x: 172,
+        y: 29,
+        w: 186,
         h: 40,
-        color: 0xffffff,
+        color: 0xf8fafc,
         text_size: 30,
         align_h: align.LEFT,
         align_v: align.CENTER_V,
@@ -496,23 +516,35 @@ Page(
       })
 
       this.state.widgets.turnRoad = createWidget(widget.TEXT, {
-        x: 152,
-        y: 66,
-        w: 238,
-        h: 32,
+        x: 172,
+        y: 69,
+        w: 186,
+        h: 28,
         color: 0x94a3b8,
-        text_size: 20,
+        text_size: 19,
         align_h: align.LEFT,
         align_v: align.CENTER_V,
         text_style: text_style.ELLIPSIS,
         text: this.state.dest.name || 'Destination'
       })
 
+      const topExpandHint = createWidget(widget.TEXT, {
+        x: 360,
+        y: 46,
+        w: 22,
+        h: 36,
+        color: 0x64748b,
+        text_size: 20,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: '▾'
+      })
+
       const topHit = createWidget(widget.IMG, {
-        x: 74,
-        y: 18,
-        w: 332,
-        h: 90,
+        x: 88,
+        y: 22,
+        w: 304,
+        h: 86,
         src: ''
       })
       topHit.addEventListener(event.CLICK_UP, () => {
@@ -526,201 +558,297 @@ Page(
 
       this.state.widgets.topHudGroup = [
         this.state.widgets.topHudBg,
+        this.state.widgets.topHudStroke,
+        this.state.widgets.turnArrowBg,
         this.state.widgets.turnArrow,
         this.state.widgets.turnDist,
         this.state.widgets.turnRoad,
+        topExpandHint,
         topHit
       ]
 
-      // 5. Left Controls: Zoom + / - & Speedometer
+      // 5. Left Control Rail: Unified Zoom Rocker + Speedometer Pod
+      createWidget(widget.FILL_RECT, {
+        x: 16,
+        y: 138,
+        w: 58,
+        h: 124,
+        radius: 29,
+        color: 0x0b1220,
+        alpha: 238
+      })
+      createWidget(widget.STROKE_RECT, {
+        x: 16,
+        y: 138,
+        w: 58,
+        h: 124,
+        radius: 29,
+        line_width: 2,
+        color: 0x24344d
+      })
+
       createWidget(widget.BUTTON, {
-        x: 28,
-        y: 144,
-        w: 64,
-        h: 60,
-        radius: 30,
-        normal_color: 0x1e293b,
-        press_color: 0x0284c7,
-        color: 0x38bdf8,
-        text_size: 36,
+        x: 18,
+        y: 140,
+        w: 54,
+        h: 58,
+        radius: 27,
+        normal_color: 0x0b1220,
+        press_color: 0x1e3a5f,
+        color: 0xe2e8f0,
+        text_size: 32,
         text: '+',
         click_func: () => this.changeZoom(-1)
       })
 
-      createWidget(widget.BUTTON, {
+      createWidget(widget.FILL_RECT, {
         x: 28,
-        y: 212,
-        w: 64,
-        h: 60,
-        radius: 30,
-        normal_color: 0x1e293b,
-        press_color: 0x0284c7,
-        color: 0x38bdf8,
-        text_size: 36,
-        text: '-',
+        y: 199,
+        w: 34,
+        h: 2,
+        color: 0x1e293b
+      })
+
+      createWidget(widget.BUTTON, {
+        x: 18,
+        y: 202,
+        w: 54,
+        h: 58,
+        radius: 27,
+        normal_color: 0x0b1220,
+        press_color: 0x1e3a5f,
+        color: 0xe2e8f0,
+        text_size: 32,
+        text: '−',
         click_func: () => this.changeZoom(1)
       })
 
       createWidget(widget.FILL_RECT, {
-        x: 12,
-        y: 284,
-        w: 84,
-        h: 78,
-        radius: 22,
-        color: 0x0f172a
+        x: 18,
+        y: 276,
+        w: 72,
+        h: 72,
+        radius: 24,
+        color: 0x0b1220,
+        alpha: 242
+      })
+      createWidget(widget.STROKE_RECT, {
+        x: 18,
+        y: 276,
+        w: 72,
+        h: 72,
+        radius: 24,
+        line_width: 2,
+        color: 0x24344d
       })
 
       this.state.widgets.speedVal = createWidget(widget.TEXT, {
-        x: 14,
-        y: 288,
-        w: 80,
-        h: 44,
-        color: 0xffffff,
-        text_size: 34,
+        x: 20,
+        y: 281,
+        w: 68,
+        h: 40,
+        color: 0xf8fafc,
+        text_size: 32,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text: '0'
       })
 
       createWidget(widget.TEXT, {
-        x: 14,
-        y: 332,
-        w: 80,
-        h: 22,
-        color: 0x38bdf8,
-        text_size: 16,
+        x: 20,
+        y: 320,
+        w: 68,
+        h: 20,
+        color: 0x64748b,
+        text_size: 14,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text: 'km/h'
       })
 
-      // 6. Right Controls: Map Style, Voice Language (TH/EN/MUTE), Orientation (N-UP/HDG)
+      // 6. Right Control Rail: Glass Action Pills (Style, Voice, Orientation)
       this.state.widgets.styleBtn = createWidget(widget.BUTTON, {
-        x: 398,
-        y: 148,
-        w: 68,
-        h: 56,
-        radius: 28,
-        normal_color: 0x0284c7,
-        press_color: 0x0369a1,
-        color: 0xffffff,
-        text_size: 18,
+        x: 402,
+        y: 144,
+        w: 62,
+        h: 52,
+        radius: 26,
+        normal_color: 0x0b1220,
+        press_color: 0x1e3a5f,
+        color: 0x38bdf8,
+        text_size: 16,
         text: STYLE_LABELS[this.currentStyle()],
         click_func: () => this.cycleMapStyle()
       })
+      createWidget(widget.STROKE_RECT, {
+        x: 402,
+        y: 144,
+        w: 62,
+        h: 52,
+        radius: 26,
+        line_width: 2,
+        color: 0x24344d
+      })
 
       this.state.widgets.voiceBtn = createWidget(widget.BUTTON, {
-        x: 398,
-        y: 214,
-        w: 68,
-        h: 56,
-        radius: 28,
-        normal_color: this.state.voiceLang === 'off' ? 0x334155 : 0x059669,
-        press_color: 0x047857,
-        color: 0xffffff,
-        text_size: 18,
+        x: 402,
+        y: 208,
+        w: 62,
+        h: 52,
+        radius: 26,
+        normal_color: 0x0b1220,
+        press_color: 0x064e3b,
+        color: this.state.voiceLang === 'off' ? 0x64748b : 0x34d399,
+        text_size: 16,
         text: VOICE_LABELS[this.state.voiceLang] || 'TH',
         click_func: () => this.cycleVoiceLang()
       })
+      createWidget(widget.STROKE_RECT, {
+        x: 402,
+        y: 208,
+        w: 62,
+        h: 52,
+        radius: 26,
+        line_width: 2,
+        color: 0x24344d
+      })
 
       this.state.widgets.orientBtn = createWidget(widget.BUTTON, {
-        x: 398,
-        y: 280,
-        w: 68,
-        h: 56,
-        radius: 28,
-        normal_color: this.state.tilt25d ? 0x4f46e5 : 0x0f172a,
-        press_color: 0x334155,
-        color: this.state.tilt25d ? 0xffffff : 0x38bdf8,
-        text_size: 18,
+        x: 402,
+        y: 272,
+        w: 62,
+        h: 52,
+        radius: 26,
+        normal_color: this.state.tilt25d ? 0x312e81 : 0x0b1220,
+        press_color: 0x1e293b,
+        color: this.state.tilt25d ? 0xc7d2fe : this.state.headingUp ? 0x00d4ff : 0xe2e8f0,
+        text_size: 16,
         text: this.state.tilt25d ? '2.5D' : this.state.headingUp ? 'HDG' : 'N-UP',
         click_func: () => this.toggleOrientation()
       })
+      createWidget(widget.STROKE_RECT, {
+        x: 402,
+        y: 272,
+        w: 62,
+        h: 52,
+        radius: 26,
+        line_width: 2,
+        color: 0x24344d
+      })
 
-      // 6b. Whole-Route Overview (ALL) / Recenter (LIVE) pill button
+      // 6b. Whole-Route Overview (ALL) / Recenter (LIVE) floating chip
       this.state.widgets.exploreBtn = createWidget(widget.BUTTON, {
-        x: 184,
-        y: 336,
-        w: 112,
-        h: 42,
-        radius: 21,
-        normal_color: 0x1e293b,
+        x: 190,
+        y: 340,
+        w: 100,
+        h: 36,
+        radius: 18,
+        normal_color: 0x111c30,
         press_color: 0x0284c7,
         color: 0x38bdf8,
-        text_size: 18,
+        text_size: 16,
         text: 'ALL',
         click_func: () => this.toggleOverviewOrRecenter()
       })
 
-      // 7. Bottom Telemetry Pill
+      // 7. Bottom Telemetry Cockpit Bar
       createWidget(widget.FILL_RECT, {
         x: 92,
-        y: 388,
+        y: 386,
         w: 296,
-        h: 70,
-        radius: 35,
-        color: 0x0f172a
+        h: 72,
+        radius: 36,
+        color: 0x0b1220,
+        alpha: 244
+      })
+      createWidget(widget.STROKE_RECT, {
+        x: 92,
+        y: 386,
+        w: 296,
+        h: 72,
+        radius: 36,
+        line_width: 2,
+        color: 0x24344d
       })
 
       this.state.widgets.bottomMain = createWidget(widget.TEXT, {
-        x: 106,
-        y: 393,
-        w: 268,
+        x: 108,
+        y: 392,
+        w: 264,
         h: 34,
-        color: 0xffffff,
-        text_size: 24,
+        color: 0xf8fafc,
+        text_size: 25,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text: '-- km · -- min'
       })
 
       this.state.widgets.bottomSub = createWidget(widget.TEXT, {
-        x: 106,
-        y: 427,
-        w: 268,
+        x: 108,
+        y: 426,
+        w: 264,
         h: 24,
-        color: 0x94a3b8,
-        text_size: 16,
+        color: 0x64748b,
+        text_size: 15,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text: `${STYLE_LABELS[this.currentStyle()]} · Z${this.activeTileZoom()} · LOAD`
       })
 
-      // 7b. Half-Screen Turn Text Overlay (auto pops up within 300m of turn, or always on in TXT mode)
+      // 7b. Half-Screen Cockpit Turn Card (auto pops up within 300m of turn, or tap HUD to toggle)
       this.state.widgets.halfBg = createWidget(widget.FILL_RECT, {
         x: 0,
         y: 0,
         w: SCREEN_W,
-        h: 242,
-        color: 0x0b132b
+        h: 244,
+        color: 0x09101d
       })
 
       this.state.widgets.halfDivider = createWidget(widget.FILL_RECT, {
         x: 0,
-        y: 240,
+        y: 241,
         w: SCREEN_W,
-        h: 4,
-        color: 0x00e5ff
+        h: 3,
+        color: 0x00d4ff
+      })
+
+      this.state.widgets.halfArrowBg = createWidget(widget.FILL_RECT, {
+        x: 198,
+        y: 16,
+        w: 84,
+        h: 72,
+        radius: 22,
+        color: 0x13263d
+      })
+
+      this.state.widgets.halfArrowStroke = createWidget(widget.STROKE_RECT, {
+        x: 198,
+        y: 16,
+        w: 84,
+        h: 72,
+        radius: 22,
+        line_width: 2,
+        color: 0x00d4ff
       })
 
       this.state.widgets.halfArrow = createWidget(widget.TEXT, {
-        x: 170,
-        y: 14,
-        w: 140,
-        h: 76,
-        color: 0x00e5ff,
-        text_size: 70,
+        x: 198,
+        y: 16,
+        w: 84,
+        h: 72,
+        color: 0x00d4ff,
+        text_size: 54,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text: '↑'
       })
 
       this.state.widgets.halfTitle = createWidget(widget.TEXT, {
-        x: 34,
-        y: 92,
-        w: 412,
-        h: 52,
-        color: 0xffffff,
+        x: 32,
+        y: 94,
+        w: 416,
+        h: 46,
+        color: 0xf8fafc,
         text_size: 34,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
@@ -729,12 +857,12 @@ Page(
       })
 
       this.state.widgets.halfRoad = createWidget(widget.TEXT, {
-        x: 28,
-        y: 146,
-        w: 424,
-        h: 34,
+        x: 40,
+        y: 142,
+        w: 400,
+        h: 32,
         color: 0x94a3b8,
-        text_size: 22,
+        text_size: 21,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text_style: text_style.ELLIPSIS,
@@ -742,27 +870,27 @@ Page(
       })
 
       this.state.widgets.halfProgTrack = createWidget(widget.FILL_RECT, {
-        x: 56,
-        y: 198,
-        w: 266,
-        h: 12,
-        radius: 6,
+        x: 44,
+        y: 200,
+        w: 274,
+        h: 10,
+        radius: 5,
         color: 0x1e293b
       })
 
       this.state.widgets.halfProgFill = createWidget(widget.FILL_RECT, {
-        x: 56,
-        y: 198,
+        x: 44,
+        y: 200,
         w: 24,
-        h: 12,
-        radius: 6,
-        color: 0x00e5ff
+        h: 10,
+        radius: 5,
+        color: 0x00d4ff
       })
 
       const halfTapArea = createWidget(widget.IMG, {
         x: 0,
         y: 0,
-        w: 332,
+        w: 328,
         h: 240,
         src: ''
       })
@@ -771,22 +899,24 @@ Page(
       })
 
       this.state.widgets.halfActionBtn = createWidget(widget.BUTTON, {
-        x: 336,
-        y: 184,
-        w: 96,
-        h: 40,
-        radius: 20,
-        normal_color: 0x1e293b,
+        x: 332,
+        y: 185,
+        w: 104,
+        h: 38,
+        radius: 19,
+        normal_color: 0x162235,
         press_color: 0x0284c7,
-        color: 0x38bdf8,
-        text_size: 18,
-        text: 'HIDE',
+        color: 0x94a3b8,
+        text_size: 17,
+        text: '▴ HIDE',
         click_func: () => this.toggleHudLayout()
       })
 
       this.state.widgets.halfTurnGroup = [
         this.state.widgets.halfBg,
         this.state.widgets.halfDivider,
+        this.state.widgets.halfArrowBg,
+        this.state.widgets.halfArrowStroke,
         this.state.widgets.halfArrow,
         this.state.widgets.halfTitle,
         this.state.widgets.halfRoad,
@@ -817,7 +947,7 @@ Page(
         w: SCREEN_W,
         h: SCREEN_H,
         color: 0x020617,
-        alpha: 205
+        alpha: 215
       })
 
       const exitCard = createWidget(widget.FILL_RECT, {
@@ -826,7 +956,17 @@ Page(
         w: 368,
         h: 208,
         radius: 34,
-        color: 0x0f172a
+        color: 0x0b1220
+      })
+
+      const exitCardStroke = createWidget(widget.STROKE_RECT, {
+        x: 56,
+        y: 136,
+        w: 368,
+        h: 208,
+        radius: 34,
+        line_width: 2,
+        color: 0x24344d
       })
 
       const exitTitle = createWidget(widget.TEXT, {
@@ -834,7 +974,7 @@ Page(
         y: 156,
         w: 336,
         h: 40,
-        color: 0xffffff,
+        color: 0xf8fafc,
         text_size: 28,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
@@ -860,9 +1000,9 @@ Page(
         w: 154,
         h: 66,
         radius: 33,
-        normal_color: 0x1e293b,
-        press_color: 0x334155,
-        color: 0x38bdf8,
+        normal_color: 0x162235,
+        press_color: 0x24344d,
+        color: 0xe2e8f0,
         text_size: 24,
         text: 'Stay',
         click_func: () => this.setExitConfirmVisible(false)
@@ -889,6 +1029,7 @@ Page(
         exitBlocker,
         exitScrim,
         exitCard,
+        exitCardStroke,
         exitTitle,
         exitSub,
         exitStayBtn,
@@ -1056,8 +1197,9 @@ Page(
       const urgentThreshM = this.state.halfUrgent ? 95 : 80
       const isUrgent = !this.state.arrivedNotified && this.state.nextStepActionable && distM <= urgentThreshM
       this.state.halfUrgent = isUrgent
-      const bgColor = isUrgent ? 0x064e3b : 0x0b132b
-      const accentColor = isUrgent ? 0x34d399 : 0x00e5ff
+      const bgColor = isUrgent ? 0x052e23 : 0x09101d
+      const badgeBg = isUrgent ? 0x064e3b : 0x13263d
+      const accentColor = isUrgent ? 0x34d399 : 0x00d4ff
 
       let titleText = action
       if (this.state.arrivedNotified) {
@@ -1071,14 +1213,14 @@ Page(
       const roadText = this.state.nextStepRoad || (this.state.dest && this.state.dest.name) || ''
       const progW =
         this.state.arrivedNotified
-          ? 266
+          ? 274
           : distM <= HALF_TURN_TRIGGER_M
-            ? Math.max(16, Math.round(266 * (1 - Math.max(0, distM) / HALF_TURN_TRIGGER_M)))
+            ? Math.max(16, Math.round(274 * (1 - Math.max(0, distM) / HALF_TURN_TRIGGER_M)))
             : 24
       const arrowText = this.state.lastHudArrow || '↑'
-      const btnText = isTxtMode ? 'MAP' : 'HIDE'
+      const btnText = isTxtMode ? '▴ MAP' : '▴ HIDE'
 
-      const renderKey = `${bgColor}|${accentColor}|${arrowText}|${titleText}|${roadText}|${progW}|${btnText}`
+      const renderKey = `${bgColor}|${badgeBg}|${accentColor}|${arrowText}|${titleText}|${roadText}|${progW}|${btnText}`
       if (!changed && renderKey === this.state.lastHalfRenderKey) {
         return
       }
@@ -1089,6 +1231,12 @@ Page(
       }
       if (this.state.widgets.halfDivider) {
         this.state.widgets.halfDivider.setProperty(prop.COLOR, accentColor)
+      }
+      if (this.state.widgets.halfArrowBg) {
+        this.state.widgets.halfArrowBg.setProperty(prop.COLOR, badgeBg)
+      }
+      if (this.state.widgets.halfArrowStroke) {
+        this.state.widgets.halfArrowStroke.setProperty(prop.COLOR, accentColor)
       }
       if (this.state.widgets.halfArrow) {
         this.state.widgets.halfArrow.setProperty(prop.MORE, {
@@ -1152,7 +1300,7 @@ Page(
         btn.setProperty(prop.MORE, { normal_color: 0xd97706, color: 0xffffff })
         btn.setProperty(prop.TEXT, 'LIVE')
       } else {
-        btn.setProperty(prop.MORE, { normal_color: 0x1e293b, color: 0x38bdf8 })
+        btn.setProperty(prop.MORE, { normal_color: 0x111c30, color: 0x38bdf8 })
         btn.setProperty(prop.TEXT, 'ALL')
       }
     },
@@ -1537,7 +1685,8 @@ Page(
 
       if (this.state.widgets.voiceBtn) {
         this.state.widgets.voiceBtn.setProperty(prop.MORE, {
-          normal_color: next === 'off' ? 0x334155 : 0x059669
+          normal_color: 0x0b1220,
+          color: next === 'off' ? 0x64748b : 0x34d399
         })
         this.state.widgets.voiceBtn.setProperty(prop.TEXT, VOICE_LABELS[next])
       }
@@ -2346,8 +2495,8 @@ Page(
       if (!btn) return
       const is25d = this.state.tilt25d && this.currentStyle() !== 'vec'
       btn.setProperty(prop.MORE, {
-        normal_color: is25d ? 0x4f46e5 : 0x0f172a,
-        color: is25d ? 0xffffff : 0x38bdf8
+        normal_color: is25d ? 0x312e81 : 0x0b1220,
+        color: is25d ? 0xc7d2fe : this.state.headingUp ? 0x00d4ff : 0xe2e8f0
       })
       btn.setProperty(prop.TEXT, is25d ? '2.5D' : this.state.headingUp ? 'HDG' : 'N-UP')
     },
@@ -2480,7 +2629,7 @@ Page(
             this.state.nextStepActionable = false
             if (!this.state.arrivedNotified) {
               this.state.arrivedNotified = true
-              this.pushTurnNotification('★ Arrived!', this.state.dest.name || 'Destination', 3)
+              this.pushTurnNotification('★ Arrived', this.state.dest.name || 'Destination reached', 3)
               this.pulseVibrate()
               showToast({ content: `Arrived: ${this.state.dest.name}` })
             }
@@ -2494,6 +2643,7 @@ Page(
               this.state.lastSyncStepDistM =
                 typeof ns.distance_m === 'number' ? ns.distance_m : this.state.lastSyncRemDistM
               const arrow = maneuverArrow(ns.type, ns.mod)
+              const actionText = maneuverActionText(ns.type, ns.mod)
               const label = maneuverLabel(ns.type, ns.mod, ns.name)
               const stepKey = `${ns.type}_${ns.mod}_${ns.name}`
               const isTurnAction = this.isActionableTurn(ns.type, ns.mod)
@@ -2501,23 +2651,33 @@ Page(
                 this.state.halfDismissedStepKey = ''
               }
               this.state.nextStepKey = stepKey
-              this.state.nextStepAction = maneuverActionText(ns.type, ns.mod)
+              this.state.nextStepAction = actionText
               this.state.nextStepRoad = ns.name || this.state.dest.name || ''
               this.state.nextStepActionable = isTurnAction
               this.setTopHud(arrow, formatDistance(ns.distance_m), label)
 
+              const roadName = ns.name || this.state.dest.name || 'Next road'
+              const etaTail = this.formatNotifFooter(res.remaining_distance_m, res.remaining_duration_s)
               if (isTurnAction && ns.distance_m <= 220 && ns.distance_m > 70) {
                 if (stepKey !== this.state.lastTurn200Key) {
                   this.state.lastTurn200Key = stepKey
                   const distTxt = formatDistance(ns.distance_m)
-                  this.pushTurnNotification(`${arrow} ${distTxt} · ${label}`, ns.name || this.state.dest.name || 'Next turn', 5)
+                  this.pushTurnNotification(
+                    `${arrow} ${actionText} in ${distTxt}`,
+                    `${roadName}${etaTail}`,
+                    5
+                  )
                   this.pulseVibrate()
                 }
               } else if (ns.distance_m <= 60) {
                 if (stepKey !== this.state.lastTurnAlertKey) {
                   this.state.lastTurnAlertKey = stepKey
                   const distTxt = formatDistance(ns.distance_m)
-                  this.pushTurnNotification(`${arrow} NOW (${distTxt}) · ${label}`, ns.name || this.state.dest.name || 'Turn now', 3)
+                  this.pushTurnNotification(
+                    `${arrow} ${actionText.toUpperCase()} NOW (${distTxt})`,
+                    roadName,
+                    3
+                  )
                   this.pulseVibrate()
                 }
               }
@@ -2651,12 +2811,17 @@ Page(
       }
     },
 
+    formatNotifFooter(remDistM, remDurS) {
+      if (typeof remDistM !== 'number' || typeof remDurS !== 'number') return ''
+      return ` · ${formatDistance(remDistM)} (${formatEta(remDurS)})`
+    },
+
     pushTurnNotification(title, content, vibrateMode) {
       this.clearTurnNotification()
       try {
         const nid = sendWatchNotify({
           title: String(title || 'TG Nav').slice(0, 48),
-          content: String(content || '').slice(0, 80),
+          content: String(content || '').slice(0, 88),
           actions: [{ text: 'Map', file: 'page/map' }],
           vibrate: typeof vibrateMode === 'number' ? vibrateMode : 5
         })
@@ -2671,7 +2836,13 @@ Page(
         this.state.wrongWayAlert = true
         this.updateHalfScreenTurnHud()
         if (this.state.widgets.topHudBg) {
-          this.state.widgets.topHudBg.setProperty(prop.COLOR, 0x991b1b)
+          this.state.widgets.topHudBg.setProperty(prop.COLOR, 0x450a0a)
+        }
+        if (this.state.widgets.topHudStroke) {
+          this.state.widgets.topHudStroke.setProperty(prop.COLOR, 0xef4444)
+        }
+        if (this.state.widgets.turnArrowBg) {
+          this.state.widgets.turnArrowBg.setProperty(prop.COLOR, 0x7f1d1d)
         }
         if (this.state.widgets.turnArrow) {
           this.state.widgets.turnArrow.setProperty(prop.MORE, {
@@ -2683,7 +2854,7 @@ Page(
           this.state.widgets.turnDist.setProperty(prop.TEXT, 'WRONG WAY')
         }
         if (this.state.widgets.turnRoad) {
-          this.state.widgets.turnRoad.setProperty(prop.TEXT, detailText || 'Turn to route')
+          this.state.widgets.turnRoad.setProperty(prop.TEXT, detailText || 'Turn onto route')
         }
 
         const now = Date.now()
@@ -2719,12 +2890,18 @@ Page(
           this.wrongWayVibTimer = null
         }
         if (this.state.widgets.topHudBg) {
-          this.state.widgets.topHudBg.setProperty(prop.COLOR, 0x0f172a)
+          this.state.widgets.topHudBg.setProperty(prop.COLOR, 0x0b1220)
+        }
+        if (this.state.widgets.topHudStroke) {
+          this.state.widgets.topHudStroke.setProperty(prop.COLOR, 0x24344d)
+        }
+        if (this.state.widgets.turnArrowBg) {
+          this.state.widgets.turnArrowBg.setProperty(prop.COLOR, 0x13263d)
         }
         if (this.state.widgets.turnArrow) {
           this.state.widgets.turnArrow.setProperty(prop.MORE, {
             text: this.state.lastHudArrow || '↑',
-            color: 0x00e5ff
+            color: 0x00d4ff
           })
         }
         if (this.state.widgets.turnDist) {
