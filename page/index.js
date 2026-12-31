@@ -9,7 +9,18 @@ import { haversineDistance, formatDistance, formatEta } from '../utils/geo'
 const SCREEN_W = 480
 const MODES = ['moto', 'driving', 'foot']
 const MODE_LABELS = { moto: 'MOTO', driving: 'DRIVE', foot: 'WALK' }
+const MAX_CACHED_FIX_AGE_MS = 5 * 60 * 1000
 const storage = new LocalStorage()
+
+function isFreshFix(fix) {
+  return Boolean(
+    fix &&
+      typeof fix.lat === 'number' &&
+      typeof fix.lng === 'number' &&
+      typeof fix.ts === 'number' &&
+      Date.now() - fix.ts <= MAX_CACHED_FIX_AGE_MS
+  )
+}
 
 Page(
   BasePage({
@@ -19,6 +30,8 @@ Page(
       voiceLang: 'th',
       syncing: false,
       gpsFix: null,
+      hasLiveGps: false,
+      lastSyncedFix: null,
       selectedDeleteId: null,
       statusText: 'Syncing with Rust server...',
       widgets: {
@@ -120,10 +133,12 @@ Page(
         const vLang = storage.getItem('tg_nav_voice_lang')
         if (vLang === 'th' || vLang === 'en' || vLang === 'off') this.state.voiceLang = vLang
         const savedFix = storage.getItem('tg_nav_last_fix')
-        if (savedFix && typeof savedFix.lat === 'number' && typeof savedFix.lng === 'number') {
-          this.state.gpsFix = savedFix
+        if (isFreshFix(savedFix)) {
+          this.state.gpsFix = { lat: savedFix.lat, lng: savedFix.lng, ts: savedFix.ts }
           const app = getApp()
-          if (app && app.globalData && !app.globalData.lastFix) app.globalData.lastFix = savedFix
+          if (app && app.globalData && !isFreshFix(app.globalData.lastFix)) {
+            app.globalData.lastFix = this.state.gpsFix
+          }
         }
       } catch (_) {}
     },
@@ -144,8 +159,13 @@ Page(
             const lat = this.geo.getLatitude()
             const lng = this.geo.getLongitude()
             if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng)) {
-              const firstFix = !this.state.gpsFix
-              this.state.gpsFix = { lat, lng }
+              const firstLiveFix = !this.state.hasLiveGps
+              const now = Date.now()
+              const prevSynced = this.state.lastSyncedFix
+              const movedFar =
+                !prevSynced || haversineDistance(prevSynced.lat, prevSynced.lng, lat, lng) >= 100
+              this.state.hasLiveGps = true
+              this.state.gpsFix = { lat, lng, ts: now }
               try {
                 storage.setItem('tg_nav_last_fix', this.state.gpsFix)
               } catch (_) {}
@@ -157,7 +177,8 @@ Page(
                   color: 0x22c55e
                 })
               }
-              if (firstFix) {
+              if (firstLiveFix || movedFar) {
+                this.state.lastSyncedFix = { lat, lng }
                 this.renderList()
                 this.syncNow(false)
               }
@@ -166,6 +187,7 @@ Page(
         }
         this.geo.start()
         this.geo.onChange(this.geoCallback)
+        if (this.geo.getStatus() === 'A') this.geoCallback()
       } catch (_) {}
     },
 
@@ -279,7 +301,11 @@ Page(
         app.globalData.selectedDestination = dest
         app.globalData.travelMode = this.state.travelMode
         app.globalData.voiceLang = this.state.voiceLang
-        if (this.state.gpsFix) app.globalData.lastFix = this.state.gpsFix
+        if (this.state.gpsFix && (this.state.hasLiveGps || isFreshFix(this.state.gpsFix))) {
+          app.globalData.lastFix = this.state.gpsFix
+        } else {
+          app.globalData.lastFix = null
+        }
       }
       push({ url: 'page/map' })
     },

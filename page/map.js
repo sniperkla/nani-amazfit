@@ -58,8 +58,19 @@ const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC', txt:
 
 const VOICE_MODES = ['th', 'en', 'off']
 const VOICE_LABELS = { th: 'TH', en: 'EN', off: 'MUTE' }
+const MAX_CACHED_FIX_AGE_MS = 5 * 60 * 1000
 
 const storage = new LocalStorage()
+
+function isFreshFix(fix) {
+  return Boolean(
+    fix &&
+      typeof fix.lat === 'number' &&
+      typeof fix.lng === 'number' &&
+      typeof fix.ts === 'number' &&
+      Date.now() - fix.ts <= MAX_CACHED_FIX_AGE_MS
+  )
+}
 
 function tileMetersPerPx(lat, zoom) {
   return (156543.03392 * Math.cos((lat * Math.PI) / 180)) / Math.pow(2, zoom)
@@ -88,6 +99,7 @@ Page(
       voiceLang: 'th',
       sessionId: '',
       gpsFix: null,
+      hasLiveGps: false,
       snappedFix: null,
       prevGpsTs: 0,
       speedKmh: 0,
@@ -211,15 +223,13 @@ Page(
         } catch (_) {}
       }
 
-      if (gd.lastFix && typeof gd.lastFix.lat === 'number' && typeof gd.lastFix.lng === 'number') {
-        this.state.gpsFix = { lat: gd.lastFix.lat, lng: gd.lastFix.lng }
-        this.state.snappedFix = { lat: gd.lastFix.lat, lng: gd.lastFix.lng }
+      if (isFreshFix(gd.lastFix)) {
+        this.state.gpsFix = { lat: gd.lastFix.lat, lng: gd.lastFix.lng, ts: gd.lastFix.ts }
       } else {
         try {
           const savedFix = storage.getItem('tg_nav_last_fix')
-          if (savedFix && typeof savedFix.lat === 'number' && typeof savedFix.lng === 'number') {
-            this.state.gpsFix = { lat: savedFix.lat, lng: savedFix.lng }
-            this.state.snappedFix = { lat: savedFix.lat, lng: savedFix.lng }
+          if (isFreshFix(savedFix)) {
+            this.state.gpsFix = { lat: savedFix.lat, lng: savedFix.lng, ts: savedFix.ts }
           }
         } catch (_) {}
       }
@@ -1931,9 +1941,13 @@ Page(
             const lng = this.geo.getLongitude()
             if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng)) {
               const now = Date.now()
-              const firstFix = !this.state.gpsFix
+              const firstLiveFix = !this.state.hasLiveGps
+              const jumpedFromCache =
+                firstLiveFix &&
+                this.state.gpsFix &&
+                haversineDistance(this.state.gpsFix.lat, this.state.gpsFix.lng, lat, lng) >= 40
 
-              if (this.state.gpsFix && this.state.prevGpsTs > 0) {
+              if (!firstLiveFix && this.state.gpsFix && this.state.prevGpsTs > 0) {
                 const dtSec = (now - this.state.prevGpsTs) / 1000
                 const movedM = haversineDistance(
                   this.state.gpsFix.lat,
@@ -1957,7 +1971,7 @@ Page(
               }
 
               // Track GPS course-over-ground with circular EMA smoothing to prevent multipath flips
-              if (!this.state.courseAnchorFix) {
+              if (firstLiveFix || !this.state.courseAnchorFix) {
                 this.state.courseAnchorFix = { lat, lng }
               } else {
                 const courseDistM = haversineDistance(
@@ -1987,18 +2001,31 @@ Page(
                 }
               }
 
+              this.state.hasLiveGps = true
               this.state.prevGpsTs = now
-              this.state.gpsFix = { lat, lng }
-              if (!this.state.snappedFix) this.state.snappedFix = { lat, lng }
+              this.state.gpsFix = { lat, lng, ts: now }
+              if (jumpedFromCache) {
+                this.state.sessionId = ''
+                this.state.routePoints = []
+                this.state.routeRemDist = []
+                this.state.traveledIdx = 0
+                this.state.snappedFix = { lat, lng }
+              } else if (this.state.routePoints.length < 2) {
+                this.state.snappedFix = { lat, lng }
+              }
 
               // 0ms local route projection, live turn distance & smooth map glide
               this.updateLocalRouteProgress(lat, lng, now)
               this.updateLiveMapShift(now)
 
-              if (firstFix || now - (this.lastSavedFixTs || 0) > 15000) {
+              if (firstLiveFix || now - (this.lastSavedFixTs || 0) > 15000) {
                 this.lastSavedFixTs = now
                 try {
                   storage.setItem('tg_nav_last_fix', this.state.gpsFix)
+                } catch (_) {}
+                try {
+                  const app = getApp()
+                  if (app && app.globalData) app.globalData.lastFix = this.state.gpsFix
                 } catch (_) {}
               }
 
@@ -2007,8 +2034,8 @@ Page(
               const urgentSync =
                 (this.state.offRouteM >= 40 && now - this.state.lastNavSyncTs >= 1000) ||
                 (this.state.nextStepDistM <= 12 && now - this.state.lastNavSyncTs >= 800)
-              if (firstFix || urgentSync || now - this.state.lastNavSyncTs >= navInterval) {
-                this.syncNavUpdate(false)
+              if (firstLiveFix || urgentSync || now - this.state.lastNavSyncTs >= navInterval) {
+                this.syncNavUpdate(Boolean(jumpedFromCache || firstLiveFix))
               }
 
               // Auto-recenter to LIVE route focus after 10s of driving if user panned or viewed ALL
@@ -2052,8 +2079,8 @@ Page(
 
               this.evaluateWrongWay(now)
 
-              if (this.shouldAutoRefreshMap(now, lat, lng, firstFix)) {
-                this.queueMapTile(false)
+              if (this.shouldAutoRefreshMap(now, lat, lng, firstLiveFix || jumpedFromCache)) {
+                this.queueMapTile(Boolean(firstLiveFix || jumpedFromCache), Boolean(jumpedFromCache))
               }
 
               this.throttledVectorDraw()
@@ -2062,6 +2089,7 @@ Page(
         }
         this.geo.start()
         this.geo.onChange(this.geoCallback)
+        if (this.geo.getStatus() === 'A') this.geoCallback()
       } catch (_) {}
 
       try {
