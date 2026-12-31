@@ -186,21 +186,29 @@ export function maneuverArrow(type, modifier) {
   return '↑'
 }
 
-export function maneuverLabel(type, modifier, roadName) {
+export function maneuverActionText(type, modifier) {
   const t = (type || '').toLowerCase()
   const m = (modifier || '').toLowerCase()
+  if (t === 'arrive') return 'Arrive'
+  if (t === 'depart') return 'Head straight'
+  if (t === 'roundabout' || t === 'rotary') return 'Roundabout'
+  if (m.includes('uturn')) return 'U-turn'
+  if (m.includes('sharp left')) return 'Sharp left'
+  if (m.includes('sharp right')) return 'Sharp right'
+  if (m.includes('slight left')) return 'Keep left'
+  if (m.includes('slight right')) return 'Keep right'
+  if (m.includes('left')) return 'Turn left'
+  if (m.includes('right')) return 'Turn right'
+  return 'Continue'
+}
+
+export function maneuverLabel(type, modifier, roadName) {
+  const t = (type || '').toLowerCase()
   if (t === 'arrive') return 'Arrive at destination'
   if (t === 'depart') return roadName ? `Head on ${roadName}` : 'Start route'
   if (t === 'roundabout' || t === 'rotary') {
     return roadName ? `Roundabout -> ${roadName}` : 'Take roundabout'
   }
-  let action = 'Continue'
-  if (m.includes('uturn')) action = 'U-turn'
-  else if (m.includes('sharp left')) action = 'Sharp left'
-  else if (m.includes('sharp right')) action = 'Sharp right'
-  else if (m.includes('slight left')) action = 'Keep left'
-  else if (m.includes('slight right')) action = 'Keep right'
-  else if (m.includes('left')) action = 'Turn left'
-  else if (m.includes('right')) action = 'Turn right'
+  const action = maneuverActionText(type, modifier)
   return roadName ? `${action} · ${roadName}` : action
 }

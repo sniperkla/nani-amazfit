@@ -32,6 +32,7 @@ import {
   formatEta,
   projectToScreen,
   maneuverArrow,
+  maneuverActionText,
   maneuverLabel
 } from '../utils/geo'
 
@@ -50,8 +51,10 @@ const DRAG_IDLE_COMMIT_MS = 220
 const PAN_DEBOUNCE_MS = 120
 const ZOOM_DEBOUNCE_MS = 350
 
-const MAP_STYLES = ['dark', 'street', 'sat', 'vec']
-const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC' }
+const HALF_TURN_TRIGGER_M = 300
+const HALF_TURN_MAP_SHIFT_Y = 80
+const MAP_STYLES = ['dark', 'street', 'sat', 'vec', 'txt']
+const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC', txt: 'TXT' }
 
 const VOICE_MODES = ['th', 'en', 'off']
 const VOICE_LABELS = { th: 'TH', en: 'EN', off: 'MUTE' }
@@ -158,6 +161,12 @@ Page(
       lastHudArrow: '↑',
       lastHudDist: 'Routing...',
       lastHudRoad: '',
+      nextStepAction: 'Continue',
+      nextStepRoad: '',
+      nextStepKey: '',
+      nextStepActionable: false,
+      halfTurnVisible: false,
+      halfDismissedStepKey: '',
       routePoints: [],
       routeRemDist: [],
       traveledIdx: 0,
@@ -649,6 +658,130 @@ Page(
         text: `${STYLE_LABELS[this.currentStyle()]} · Z${this.activeTileZoom()} · LOAD`
       })
 
+      // 7b. Half-Screen Turn Text Overlay (auto pops up within 300m of turn, or always on in TXT mode)
+      this.state.widgets.halfBg = createWidget(widget.FILL_RECT, {
+        x: 0,
+        y: 0,
+        w: SCREEN_W,
+        h: 242,
+        color: 0x0b132b
+      })
+
+      this.state.widgets.halfDivider = createWidget(widget.FILL_RECT, {
+        x: 0,
+        y: 240,
+        w: SCREEN_W,
+        h: 4,
+        color: 0x00e5ff
+      })
+
+      this.state.widgets.halfArrow = createWidget(widget.TEXT, {
+        x: 170,
+        y: 14,
+        w: 140,
+        h: 76,
+        color: 0x00e5ff,
+        text_size: 70,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: '↑'
+      })
+
+      this.state.widgets.halfTitle = createWidget(widget.TEXT, {
+        x: 34,
+        y: 92,
+        w: 412,
+        h: 52,
+        color: 0xffffff,
+        text_size: 34,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text_style: text_style.ELLIPSIS,
+        text: 'Continue'
+      })
+
+      this.state.widgets.halfRoad = createWidget(widget.TEXT, {
+        x: 28,
+        y: 146,
+        w: 424,
+        h: 34,
+        color: 0x94a3b8,
+        text_size: 22,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text_style: text_style.ELLIPSIS,
+        text: this.state.dest.name || ''
+      })
+
+      this.state.widgets.halfProgTrack = createWidget(widget.FILL_RECT, {
+        x: 56,
+        y: 198,
+        w: 266,
+        h: 12,
+        radius: 6,
+        color: 0x1e293b
+      })
+
+      this.state.widgets.halfProgFill = createWidget(widget.FILL_RECT, {
+        x: 56,
+        y: 198,
+        w: 24,
+        h: 12,
+        radius: 6,
+        color: 0x00e5ff
+      })
+
+      const halfTapArea = createWidget(widget.IMG, {
+        x: 0,
+        y: 0,
+        w: 332,
+        h: 240,
+        src: ''
+      })
+      halfTapArea.addEventListener(event.CLICK_UP, () => {
+        if (this.state.voiceLang !== 'off' && this.state.currentVoicePrompt) {
+          this.requestVoiceSpeak(this.state.currentVoicePrompt, this.state.voiceLang, '')
+        }
+      })
+
+      this.state.widgets.halfActionBtn = createWidget(widget.BUTTON, {
+        x: 336,
+        y: 184,
+        w: 96,
+        h: 40,
+        radius: 20,
+        normal_color: 0x1e293b,
+        press_color: 0x0284c7,
+        color: 0x38bdf8,
+        text_size: 18,
+        text: 'HIDE',
+        click_func: () => {
+          if (this.currentStyle() === 'txt') {
+            this.cycleMapStyle()
+          } else {
+            this.state.halfDismissedStepKey = this.state.nextStepKey || '__dismissed__'
+            this.updateHalfScreenTurnHud()
+          }
+        }
+      })
+
+      this.state.widgets.halfTurnGroup = [
+        this.state.widgets.halfBg,
+        this.state.widgets.halfDivider,
+        this.state.widgets.halfArrow,
+        this.state.widgets.halfTitle,
+        this.state.widgets.halfRoad,
+        this.state.widgets.halfProgTrack,
+        this.state.widgets.halfProgFill,
+        halfTapArea,
+        this.state.widgets.halfActionBtn
+      ]
+      for (let i = 0; i < this.state.widgets.halfTurnGroup.length; i++) {
+        try {
+          this.state.widgets.halfTurnGroup[i].setProperty(prop.VISIBLE, false)
+        } catch (_) {}
+      }
+
       // 8. Exit Confirmation Overlay (prevents accidental swipe-back while navigating)
       const exitBlocker = createWidget(widget.IMG, {
         x: 0,
@@ -795,6 +928,109 @@ Page(
       return MAP_STYLES[this.state.mapStyleIdx] || 'dark'
     },
 
+    effectiveTileStyle() {
+      const s = this.currentStyle()
+      return s === 'txt' ? 'dark' : s
+    },
+
+    liveMapBaseY() {
+      return this.state.halfTurnVisible && !this.state.tilt25d && !this.state.freePan && !this.state.overviewMode
+        ? HALF_TURN_MAP_SHIFT_Y
+        : 0
+    },
+
+    updateHalfScreenTurnHud() {
+      const group = this.state.widgets.halfTurnGroup
+      if (!Array.isArray(group)) return
+
+      const isTxtMode = this.currentStyle() === 'txt'
+      const isNearTurn =
+        !this.state.arrivedNotified &&
+        this.state.nextStepActionable &&
+        this.state.nextStepDistM <= HALF_TURN_TRIGGER_M &&
+        this.state.nextStepKey !== this.state.halfDismissedStepKey
+      const shouldShow =
+        !this.destroyed &&
+        !this.state.dragActive &&
+        !this.state.freePan &&
+        !this.state.overviewMode &&
+        !this.state.wrongWayAlert &&
+        (isTxtMode || isNearTurn)
+
+      const changed = shouldShow !== this.state.halfTurnVisible
+      this.state.halfTurnVisible = shouldShow
+      if (changed) {
+        for (let i = 0; i < group.length; i++) {
+          try {
+            group[i].setProperty(prop.VISIBLE, shouldShow)
+          } catch (_) {}
+        }
+        if (
+          this.currentStyle() !== 'vec' &&
+          this.state.hasRealMapImg &&
+          !this.state.dragActive &&
+          !this.state.freePan &&
+          !this.state.overviewMode &&
+          !this.state.tilt25d
+        ) {
+          this.setMapImgOffset(0, shouldShow ? HALF_TURN_MAP_SHIFT_Y : 0)
+        }
+      }
+
+      if (!shouldShow) return
+
+      const distM = this.state.nextStepDistM
+      const action = this.state.nextStepAction || 'Continue'
+      const isUrgent = !this.state.arrivedNotified && this.state.nextStepActionable && distM <= 80
+      const bgColor = isUrgent ? 0x064e3b : 0x0b132b
+      const accentColor = isUrgent ? 0x34d399 : 0x00e5ff
+
+      let titleText = action
+      if (this.state.arrivedNotified) {
+        titleText = 'Arrived!'
+      } else if (distM <= 25) {
+        titleText = `${action} NOW`
+      } else if (typeof distM === 'number' && distM < 9000) {
+        titleText = `${action} in ${formatDistance(distM)}`
+      }
+
+      const roadText = this.state.nextStepRoad || (this.state.dest && this.state.dest.name) || ''
+      const progW =
+        this.state.arrivedNotified
+          ? 266
+          : distM <= HALF_TURN_TRIGGER_M
+            ? Math.max(16, Math.round(266 * (1 - Math.max(0, distM) / HALF_TURN_TRIGGER_M)))
+            : 24
+
+      if (this.state.widgets.halfBg) {
+        this.state.widgets.halfBg.setProperty(prop.COLOR, bgColor)
+      }
+      if (this.state.widgets.halfDivider) {
+        this.state.widgets.halfDivider.setProperty(prop.COLOR, accentColor)
+      }
+      if (this.state.widgets.halfArrow) {
+        this.state.widgets.halfArrow.setProperty(prop.MORE, {
+          text: this.state.lastHudArrow || '↑',
+          color: accentColor
+        })
+      }
+      if (this.state.widgets.halfTitle) {
+        this.state.widgets.halfTitle.setProperty(prop.TEXT, titleText)
+      }
+      if (this.state.widgets.halfRoad) {
+        this.state.widgets.halfRoad.setProperty(prop.TEXT, roadText)
+      }
+      if (this.state.widgets.halfProgFill) {
+        this.state.widgets.halfProgFill.setProperty(prop.MORE, {
+          w: progW,
+          color: accentColor
+        })
+      }
+      if (this.state.widgets.halfActionBtn) {
+        this.state.widgets.halfActionBtn.setProperty(prop.TEXT, isTxtMode ? 'MAP' : 'HIDE')
+      }
+    },
+
     activeTileZoom() {
       if (typeof this.state.customZoom === 'number') {
         return Math.max(3, Math.min(18, this.state.customZoom))
@@ -887,6 +1123,7 @@ Page(
           this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
         }
       }
+      this.updateHalfScreenTurnHud()
     },
 
     cacheMapTile(entry) {
@@ -1033,6 +1270,7 @@ Page(
       }
       this.updateExploreBtn()
       this.updateBottomSub()
+      this.updateHalfScreenTurnHud()
 
       if (this.currentStyle() === 'vec') {
         this.drawVectorMap()
@@ -1058,7 +1296,8 @@ Page(
       this.state.panCenter = null
       this.state.panHeading = 0
       this.state.customZoom = null
-      this.setMapImgOffset(0, 0)
+      this.updateHalfScreenTurnHud()
+      this.setMapImgOffset(0, this.liveMapBaseY())
       this.updateExploreBtn()
       this.updateBottomSub()
       if (toastText) showToast({ content: toastText })
@@ -1187,6 +1426,7 @@ Page(
 
       this.updateExploreBtn()
       this.updateBottomSub()
+      this.updateHalfScreenTurnHud()
       showToast({ content: `Whole route (Z${fitZoom})` })
 
       if (this.currentStyle() === 'vec') {
@@ -1302,8 +1542,8 @@ Page(
 
     sendMapTileRequest() {
       if (this.destroyed) return
-      const style = this.currentStyle()
-      if (style === 'vec') return
+      if (this.currentStyle() === 'vec') return
+      const style = this.effectiveTileStyle()
       this.clearMapRetry()
 
       const liveFix = this.state.snappedFix || this.state.gpsFix
@@ -1367,7 +1607,7 @@ Page(
             : 'LIVE'
         this.syncLayerVisibility()
         if (this.state.widgets.mapImg && !this.state.dragActive) {
-          this.setMapImgOffset(0, 0)
+          this.setMapImgOffset(0, this.liveMapBaseY())
           this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
           this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
         }
@@ -1510,7 +1750,7 @@ Page(
                   lat: this.state.lastMapFetchFix.lat,
                   lng: this.state.lastMapFetchFix.lng,
                   zoom: rxZoom,
-                  style: this.state.lastMapFetchStyle || this.currentStyle(),
+                  style: this.state.lastMapFetchStyle || this.effectiveTileStyle(),
                   heading: this.state.lastMapFetchHeading || 0,
                   tilt: Boolean(this.state.lastMapFetchTilt),
                   size: this.state.lastMapImgSize || MAP_IMG_SIZE,
@@ -1521,7 +1761,7 @@ Page(
               this.syncLayerVisibility()
               if (this.state.widgets.mapImg) {
                 if (!this.state.dragActive) {
-                  this.setMapImgOffset(0, 0)
+                  this.setMapImgOffset(0, this.liveMapBaseY())
                 }
                 this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
                 this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
@@ -1639,6 +1879,7 @@ Page(
         if (nextBottomTxt !== this.state.lastBottomMainText) {
           this.setBottomMain(nextBottomTxt)
         }
+        this.updateHalfScreenTurnHud()
       }
     },
 
@@ -1668,8 +1909,9 @@ Page(
         this.state.snappedFix
       )
       if (!off) return
+      const baseY = this.liveMapBaseY()
       const sx = Math.max(-85, Math.min(85, off.offX))
-      const sy = Math.max(-85, Math.min(85, off.offY))
+      const sy = Math.max(-85, Math.min(baseY ? 160 : 85, off.offY + baseY))
       if (Math.abs(sx - this.state.mapImgOffX) >= 2 || Math.abs(sy - this.state.mapImgOffY) >= 2) {
         this.setMapImgOffset(sx, sy)
       }
@@ -1876,10 +2118,14 @@ Page(
         this.state.widgets.styleBtn.setProperty(prop.TEXT, STYLE_LABELS[style])
       }
       this.syncLayerVisibility()
+      this.updateHalfScreenTurnHud()
       this.updateBottomSub()
 
       if (style === 'vec') {
         showToast({ content: 'Vector map' })
+      } else if (style === 'txt') {
+        showToast({ content: 'Half-screen text mode' })
+        this.queueMapTile(false)
       } else {
         showToast({ content: `Loading ${STYLE_LABELS[style]}...` })
         this.queueMapTile(true)
@@ -2061,6 +2307,9 @@ Page(
             this.setWrongWayAlert(false)
             this.state.nextStepDistM = 0
             this.state.lastSyncStepDistM = 0
+            this.state.nextStepAction = 'Arrived'
+            this.state.nextStepRoad = this.state.dest.name || ''
+            this.state.nextStepActionable = false
             if (!this.state.arrivedNotified) {
               this.state.arrivedNotified = true
               this.pushTurnNotification('★ Arrived!', this.state.dest.name || 'Destination', 3)
@@ -2078,10 +2327,17 @@ Page(
                 typeof ns.distance_m === 'number' ? ns.distance_m : this.state.lastSyncRemDistM
               const arrow = maneuverArrow(ns.type, ns.mod)
               const label = maneuverLabel(ns.type, ns.mod, ns.name)
-              this.setTopHud(arrow, formatDistance(ns.distance_m), label)
-
               const stepKey = `${ns.type}_${ns.mod}_${ns.name}`
               const isTurnAction = this.isActionableTurn(ns.type, ns.mod)
+              if (stepKey !== this.state.nextStepKey) {
+                this.state.halfDismissedStepKey = ''
+              }
+              this.state.nextStepKey = stepKey
+              this.state.nextStepAction = maneuverActionText(ns.type, ns.mod)
+              this.state.nextStepRoad = ns.name || this.state.dest.name || ''
+              this.state.nextStepActionable = isTurnAction
+              this.setTopHud(arrow, formatDistance(ns.distance_m), label)
+
               if (isTurnAction && ns.distance_m <= 220 && ns.distance_m > 70) {
                 if (stepKey !== this.state.lastTurn200Key) {
                   this.state.lastTurn200Key = stepKey
@@ -2103,6 +2359,9 @@ Page(
                   ? res.remaining_distance_m
                   : 9999
               this.state.lastSyncStepDistM = this.state.lastSyncRemDistM
+              this.state.nextStepAction = 'Continue'
+              this.state.nextStepRoad = this.state.dest.name || ''
+              this.state.nextStepActionable = false
               this.setTopHud(
                 '↑',
                 formatDistance(res.remaining_distance_m),
@@ -2113,6 +2372,7 @@ Page(
               `${formatDistance(res.remaining_distance_m)} · ${formatEta(res.remaining_duration_s)}`
             )
           }
+          this.updateHalfScreenTurnHud()
 
           // Use 0ms offline bundled clips for automatic cues so BLE stays 100% free for map tiles
           if (
@@ -2241,6 +2501,7 @@ Page(
       if (on) {
         const wasOn = this.state.wrongWayAlert
         this.state.wrongWayAlert = true
+        this.updateHalfScreenTurnHud()
         if (this.state.widgets.topHudBg) {
           this.state.widgets.topHudBg.setProperty(prop.COLOR, 0x991b1b)
         }
@@ -2304,6 +2565,7 @@ Page(
         if (this.state.widgets.turnRoad) {
           this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
         }
+        this.updateHalfScreenTurnHud()
       }
     },
 
