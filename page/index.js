@@ -9,7 +9,7 @@ import { haversineDistance, formatDistance, formatEta } from '../utils/geo'
 const SCREEN_W = 480
 const MODES = ['moto', 'driving', 'foot']
 const MODE_LABELS = { moto: 'MOTO', driving: 'DRIVE', foot: 'WALK' }
-const MAX_CACHED_FIX_AGE_MS = 5 * 60 * 1000
+const MAX_CACHED_FIX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 const storage = new LocalStorage()
 
 function isFreshFix(fix) {
@@ -166,9 +166,12 @@ Page(
                 !prevSynced || haversineDistance(prevSynced.lat, prevSynced.lng, lat, lng) >= 100
               this.state.hasLiveGps = true
               this.state.gpsFix = { lat, lng, ts: now }
-              try {
-                storage.setItem('tg_nav_last_fix', this.state.gpsFix)
-              } catch (_) {}
+              if (firstLiveFix || now - (this.lastSavedFixTs || 0) >= 15000) {
+                this.lastSavedFixTs = now
+                try {
+                  storage.setItem('tg_nav_last_fix', this.state.gpsFix)
+                } catch (_) {}
+              }
               const app = getApp()
               if (app && app.globalData) app.globalData.lastFix = this.state.gpsFix
               if (this.state.widgets.gpsBadge) {
@@ -572,6 +575,11 @@ Page(
 
     onDestroy() {
       this.clearHoldTimer()
+      if (this.state.hasLiveGps && this.state.gpsFix) {
+        try {
+          storage.setItem('tg_nav_last_fix', this.state.gpsFix)
+        } catch (_) {}
+      }
       try {
         if (this.vibrator) this.vibrator.stop()
       } catch (_) {}

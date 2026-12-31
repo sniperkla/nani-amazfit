@@ -62,7 +62,7 @@ const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC', txt:
 
 const VOICE_MODES = ['th', 'en', 'off']
 const VOICE_LABELS = { th: 'TH', en: 'EN', off: 'MUTE' }
-const MAX_CACHED_FIX_AGE_MS = 5 * 60 * 1000
+const MAX_CACHED_FIX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_CACHED_TILE_AGE_MS = 24 * 60 * 60 * 1000
 
 const storage = new LocalStorage()
@@ -1263,38 +1263,32 @@ Page(
         })
       } catch (_) {}
 
-      if (this.currentStyle() !== 'vec' && this.state.mapTileCache.length > 0) {
-        const initCenter =
-          this.state.gpsFix ||
-          (this.state.dest && typeof this.state.dest.lat === 'number'
-            ? { lat: this.state.dest.lat, lng: this.state.dest.lng }
-            : null)
-        if (initCenter) {
-          const initHit = this.findCachedMapTile(
-            initCenter,
-            this.activeTileZoom(),
-            this.effectiveTileStyle(),
-            0,
-            false,
-            true
-          )
-          const curDestId = this.currentDestKey()
-          if (
-            initHit &&
-            initHit.distPx <= 135 &&
-            (!initHit.entry.destId || !curDestId || initHit.entry.destId === curDestId)
-          ) {
-            this.state.hasRealMapImg = true
-            this.state.tileCenterFix = { lat: initHit.entry.lat, lng: initHit.entry.lng }
-            this.state.tileZoom = initHit.entry.zoom
-            this.state.tileHeading = initHit.entry.heading || 0
-            this.state.tileImgSize = initHit.entry.size || MAP_IMG_SIZE
-            this.state.mapStatusTag = 'CACHE'
-            if (this.state.widgets.mapImg) {
-              this.setMapImgOffset(0, 0)
-              this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
-              this.state.widgets.mapImg.setProperty(prop.SRC, initHit.entry.filePath)
-            }
+      if (this.currentStyle() !== 'vec' && this.state.mapTileCache.length > 0 && this.state.gpsFix) {
+        const initCenter = this.state.gpsFix
+        const initHit = this.findCachedMapTile(
+          initCenter,
+          this.activeTileZoom(),
+          this.effectiveTileStyle(),
+          0,
+          false,
+          true
+        )
+        const curDestId = this.currentDestKey()
+        if (
+          initHit &&
+          initHit.distPx <= 135 &&
+          (!initHit.entry.destId || !curDestId || initHit.entry.destId === curDestId)
+        ) {
+          this.state.hasRealMapImg = true
+          this.state.tileCenterFix = { lat: initHit.entry.lat, lng: initHit.entry.lng }
+          this.state.tileZoom = initHit.entry.zoom
+          this.state.tileHeading = initHit.entry.heading || 0
+          this.state.tileImgSize = initHit.entry.size || MAP_IMG_SIZE
+          this.state.mapStatusTag = 'CACHE'
+          if (this.state.widgets.mapImg) {
+            this.setMapImgOffset(0, 0)
+            this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+            this.state.widgets.mapImg.setProperty(prop.SRC, initHit.entry.filePath)
           }
         }
       }
@@ -1303,9 +1297,6 @@ Page(
       if (this.state.gpsFix) {
         // Compute route session first so the initial map PNG includes the full cyan route
         this.syncNavUpdate(true)
-      } else {
-        // Indoors / no GPS fix yet: show destination map preview right away
-        this.queueMapTile(true)
       }
     },
 
@@ -1864,8 +1855,7 @@ Page(
         (wasFreePan && this.state.panCenter) ||
         this.state.tileCenterFix ||
         this.state.snappedFix ||
-        this.state.gpsFix ||
-        (this.state.dest ? { lat: this.state.dest.lat, lng: this.state.dest.lng } : null)
+        this.state.gpsFix
       if (!baseCenter) return
 
       const z = this.activeTileZoom()
@@ -2208,7 +2198,7 @@ Page(
       let centerFix =
         (this.state.freePan || this.state.overviewMode) && this.state.panCenter
           ? this.state.panCenter
-          : liveFix || destObj
+          : liveFix
       if (!centerFix) return
 
       const useTilt = this.state.tilt25d && !this.state.overviewMode && !this.state.freePan
