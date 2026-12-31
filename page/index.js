@@ -375,6 +375,7 @@ Page(
     },
 
     renderList() {
+      if (this.destroyed || this.gpsPaused) return
       this.clearListWidgets()
       const list = this.state.destinations
       const added = []

@@ -96,118 +96,123 @@ function offsetCoord(lat, lng, distM, brgDeg) {
   }
 }
 
+function createInitialMapState() {
+  return {
+    dest: null,
+    travelMode: 'moto',
+    voiceLang: 'th',
+    sessionId: '',
+    gpsFix: null,
+    hasLiveGps: false,
+    snappedFix: null,
+    prevGpsTs: 0,
+    speedKmh: 0,
+    headingDeg: 0,
+    compassReady: false,
+    // Orientation modes: N-UP -> HDG -> 2.5D perspective driving view
+    headingUp: false,
+    tilt25d: false,
+    zoomIdx: 1,
+    customZoom: null,
+    mapStyleIdx: 0,
+    // Single-flight map transfer state
+    hasRealMapImg: false,
+    mapFetchInFlight: false,
+    pendingMapReload: false,
+    mapStatusTag: 'LOAD',
+    mapReqSeq: 0,
+    lastMapFetchTs: 0,
+    lastMapFetchFix: null,
+    lastMapUserFix: null,
+    lastMapFetchHeading: 0,
+    lastMapFetchStyle: 'dark',
+    lastMapFetchTilt: false,
+    bypassMapCacheOnce: false,
+    mapTileCache: [],
+    routeVer: 0,
+    lastBottomMainText: '-- km · -- min',
+    tileCenterFix: null,
+    tileZoom: 16,
+    tileHeading: 0,
+    // Pan, Whole-Route & Driving Auto-Focus state
+    freePan: false,
+    overviewMode: false,
+    panCenter: null,
+    panHeading: 0,
+    lastExploreTs: 0,
+    manualZoomUntil: 0,
+    autoZoomTargetIdx: -1,
+    autoZoomTargetSince: 0,
+    dragActive: false,
+    dragStartX: 0,
+    dragStartY: 0,
+    dragLastX: 0,
+    dragLastY: 0,
+    dragBaseOffX: 0,
+    dragBaseOffY: 0,
+    mapImgOffX: 0,
+    mapImgOffY: 0,
+    lastDragRenderTs: 0,
+    tileImgSize: MAP_IMG_SIZE,
+    lastMapImgSize: MAP_IMG_SIZE,
+    mapReqMeta: {},
+    suppressSwipeBack: false,
+    exitConfirmOpen: false,
+    // Route, Wrong-Way & Voice state
+    nextStepDistM: 9999,
+    offRouteM: 0,
+    gpsMoveBearing: null,
+    courseAnchorFix: null,
+    lastGpsMoveTs: 0,
+    wrongWayAlert: false,
+    wrongWayStreak: 0,
+    wrongWaySince: 0,
+    offRouteStreak: 0,
+    offRouteSince: 0,
+    wrongWayMutedUntil: 0,
+    lastWrongWayVoiceTs: 0,
+    lastRerouteTs: 0,
+    lastLiveShiftTs: 0,
+    lastSyncRemDistM: null,
+    lastSyncStepDistM: null,
+    lastSyncEtaS: null,
+    lastHudArrow: '↑',
+    lastHudDist: 'Routing...',
+    lastHudRoad: '',
+    nextStepAction: 'Continue',
+    nextStepRoad: '',
+    nextStepKey: '',
+    nextStepActionable: false,
+    halfTurnVisible: false,
+    hudPinnedHalf: false,
+    halfUrgent: false,
+    lastHalfRenderKey: '',
+    halfDismissedStepKey: '',
+    routePoints: [],
+    routeRemDist: [],
+    traveledIdx: 0,
+    provider: '',
+    syncInFlight: false,
+    lastNavSyncTs: 0,
+    lastNavSyncFix: null,
+    arrivedNotified: false,
+    lastTurn200Key: '',
+    lastTurnAlertKey: '',
+    lastVoiceCueKey: '',
+    currentVoicePrompt: '',
+    voiceInFlight: false,
+    pendingFallbackClip: '',
+    lastDrawTs: 0,
+    widgets: {}
+  }
+}
+
 Page(
   BasePage({
-    state: {
-      dest: null,
-      travelMode: 'moto',
-      voiceLang: 'th',
-      sessionId: '',
-      gpsFix: null,
-      hasLiveGps: false,
-      snappedFix: null,
-      prevGpsTs: 0,
-      speedKmh: 0,
-      headingDeg: 0,
-      compassReady: false,
-      // Orientation modes: N-UP -> HDG -> 2.5D perspective driving view
-      headingUp: false,
-      tilt25d: false,
-      zoomIdx: 1,
-      customZoom: null,
-      mapStyleIdx: 0,
-      // Single-flight map transfer state
-      hasRealMapImg: false,
-      mapFetchInFlight: false,
-      pendingMapReload: false,
-      mapStatusTag: 'LOAD',
-      mapReqSeq: 0,
-      lastMapFetchTs: 0,
-      lastMapFetchFix: null,
-      lastMapUserFix: null,
-      lastMapFetchHeading: 0,
-      lastMapFetchStyle: 'dark',
-      lastMapFetchTilt: false,
-      bypassMapCacheOnce: false,
-      mapTileCache: [],
-      routeVer: 0,
-      lastBottomMainText: '-- km · -- min',
-      tileCenterFix: null,
-      tileZoom: 16,
-      tileHeading: 0,
-      // Pan, Whole-Route & Driving Auto-Focus state
-      freePan: false,
-      overviewMode: false,
-      panCenter: null,
-      panHeading: 0,
-      lastExploreTs: 0,
-      manualZoomUntil: 0,
-      autoZoomTargetIdx: -1,
-      autoZoomTargetSince: 0,
-      dragActive: false,
-      dragStartX: 0,
-      dragStartY: 0,
-      dragLastX: 0,
-      dragLastY: 0,
-      dragBaseOffX: 0,
-      dragBaseOffY: 0,
-      mapImgOffX: 0,
-      mapImgOffY: 0,
-      lastDragRenderTs: 0,
-      tileImgSize: MAP_IMG_SIZE,
-      lastMapImgSize: MAP_IMG_SIZE,
-      mapReqMeta: {},
-      suppressSwipeBack: false,
-      exitConfirmOpen: false,
-      // Route, Wrong-Way & Voice state
-      nextStepDistM: 9999,
-      offRouteM: 0,
-      gpsMoveBearing: null,
-      courseAnchorFix: null,
-      lastGpsMoveTs: 0,
-      wrongWayAlert: false,
-      wrongWayStreak: 0,
-      wrongWaySince: 0,
-      offRouteStreak: 0,
-      offRouteSince: 0,
-      wrongWayMutedUntil: 0,
-      lastWrongWayVoiceTs: 0,
-      lastRerouteTs: 0,
-      lastLiveShiftTs: 0,
-      lastSyncRemDistM: null,
-      lastSyncStepDistM: null,
-      lastSyncEtaS: null,
-      lastHudArrow: '↑',
-      lastHudDist: 'Routing...',
-      lastHudRoad: '',
-      nextStepAction: 'Continue',
-      nextStepRoad: '',
-      nextStepKey: '',
-      nextStepActionable: false,
-      halfTurnVisible: false,
-      hudPinnedHalf: false,
-      halfUrgent: false,
-      lastHalfRenderKey: '',
-      halfDismissedStepKey: '',
-      routePoints: [],
-      routeRemDist: [],
-      traveledIdx: 0,
-      provider: '',
-      syncInFlight: false,
-      lastNavSyncTs: 0,
-      lastNavSyncFix: null,
-      arrivedNotified: false,
-      lastTurn200Key: '',
-      lastTurnAlertKey: '',
-      lastVoiceCueKey: '',
-      currentVoicePrompt: '',
-      voiceInFlight: false,
-      pendingFallbackClip: '',
-      lastDrawTs: 0,
-      widgets: {}
-    },
+    state: createInitialMapState(),
 
     onInit() {
+      this.state = createInitialMapState()
       this.destroyed = false
       this.mapRetryCount = 0
       this.pageToken = String(Date.now())
@@ -222,6 +227,7 @@ Page(
       this.lastProgressUiTs = 0
       this.lastCompassTs = 0
       this.lastVibrateTs = 0
+      this.voiceInFlightSince = 0
       const app = getApp()
       const gd = (app && app.globalData) || {}
       if (gd.selectedDestination) {
@@ -378,12 +384,16 @@ Page(
 
     // On-demand TTS (only invoked when user taps Top HUD so it never clogs map BLE transfers)
     requestVoiceSpeak(text, lang, fallbackClip) {
-      if (!text || this.state.voiceLang === 'off') return
+      if (this.destroyed || !text || this.state.voiceLang === 'off') return
+      if (this.state.voiceInFlight && Date.now() - (this.voiceInFlightSince || 0) > 10000) {
+        this.state.voiceInFlight = false
+      }
       if (this.state.voiceInFlight || this.state.mapFetchInFlight) {
         if (fallbackClip) this.playBundledVoice(fallbackClip)
         return
       }
       this.state.voiceInFlight = true
+      this.voiceInFlightSince = Date.now()
       this.state.pendingFallbackClip = fallbackClip || ''
       const useLang = lang === 'en' || lang === 'th' ? lang : this.state.voiceLang
 
@@ -395,6 +405,7 @@ Page(
         { timeout: 6000 }
       )
         .then((res) => {
+          if (this.destroyed) return
           if (!res || !res.ok) {
             this.state.voiceInFlight = false
             if (this.state.pendingFallbackClip) {
@@ -404,6 +415,7 @@ Page(
           }
         })
         .catch(() => {
+          if (this.destroyed) return
           this.state.voiceInFlight = false
           if (this.state.pendingFallbackClip) {
             this.playBundledVoice(this.state.pendingFallbackClip)
@@ -2169,11 +2181,12 @@ Page(
 
     scheduleMapRetry() {
       if (this.destroyed || this.currentStyle() === 'vec') return
-      if (this.mapRetryCount >= 3) return
+      if (this.mapRetryCount >= 3 && this.state.hasRealMapImg) return
       this.clearMapRetry()
-      const delays = [2500, 4500, 7000]
-      const waitMs = delays[this.mapRetryCount] || 7000
-      this.mapRetryCount += 1
+      const delays = [2500, 4500, 7000, 12000]
+      const idx = Math.min(this.mapRetryCount, delays.length - 1)
+      const waitMs = delays[idx]
+      this.mapRetryCount = Math.min(this.mapRetryCount + 1, 10)
       this.mapRetryTimer = setTimeout(() => {
         this.mapRetryTimer = null
         if (this.destroyed || this.currentStyle() === 'vec') return
