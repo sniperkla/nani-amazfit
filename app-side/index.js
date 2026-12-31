@@ -290,7 +290,16 @@ AppSideService(
       }
       activeMapDl = null
 
-      mapTransferSeq = (mapTransferSeq + 1) % 24
+      const activeTile = String((params && params.active_tile) || '')
+      mapTransferSeq = (mapTransferSeq + 1) % 32
+      if (
+        activeTile &&
+        (activeTile === `nav_map_c_${mapTransferSeq}.png` ||
+          activeTile === `nav_map_${mapTransferSeq}.png_converted` ||
+          activeTile === `nav_map_${mapTransferSeq}.png`)
+      ) {
+        mapTransferSeq = (mapTransferSeq + 1) % 32
+      }
       const rawName = `nav_map_${mapTransferSeq}.png`
       const convName = `nav_map_c_${mapTransferSeq}.png`
 

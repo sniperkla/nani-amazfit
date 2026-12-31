@@ -217,6 +217,11 @@ Page(
       this.mapMiniLoadVisible = false
       this.navSyncSeq = 0
       this.pendingBypassMapCache = false
+      this.canvasVisible = false
+      this.activeMapFilePath = ''
+      this.lastProgressUiTs = 0
+      this.lastCompassTs = 0
+      this.lastVibrateTs = 0
       const app = getApp()
       const gd = (app && app.globalData) || {}
       if (gd.selectedDestination) {
@@ -288,7 +293,7 @@ Page(
       } catch (_) {}
 
       this.startDisplayKeepAlive()
-      this.initMediaPlayer()
+      this.player = null
     },
 
     applyDisplayKeepAlive() {
@@ -317,9 +322,11 @@ Page(
     },
 
     initMediaPlayer() {
+      if (this.player || this.destroyed) return this.player
       try {
         this.player = createMedia(mediaId.PLAYER)
         this.player.addEventListener(this.player.event.PREPARE, (result) => {
+          if (this.destroyed || !this.player) return
           if (result) {
             try {
               this.player.start()
@@ -327,6 +334,7 @@ Page(
           }
         })
         this.player.addEventListener(this.player.event.COMPLETE, () => {
+          if (this.destroyed || !this.player) return
           try {
             this.player.stop()
           } catch (_) {}
@@ -334,32 +342,37 @@ Page(
       } catch (_) {
         this.player = null
       }
+      return this.player
     },
 
     // 0ms offline playback from assets/balance/voice/<clip> (zero BLE interference)
     playBundledVoice(clipName) {
-      if (!this.player || !clipName || this.state.voiceLang === 'off') return
+      if (this.destroyed || !clipName || this.state.voiceLang === 'off') return
+      const player = this.initMediaPlayer()
+      if (!player) return
       try {
         try {
-          this.player.stop()
+          player.stop()
         } catch (_) {}
-        this.player.setSource(this.player.source.FILE, { file: `voice/${clipName}` })
-        this.player.prepare()
+        player.setSource(player.source.FILE, { file: `voice/${clipName}` })
+        player.prepare()
       } catch (_) {}
     },
 
     playVoiceFile(rawPath, fileName) {
-      if (!this.player || this.state.voiceLang === 'off') return
+      if (this.destroyed || this.state.voiceLang === 'off') return
+      const player = this.initMediaPlayer()
+      if (!player) return
       const audioPath =
         rawPath && String(rawPath).startsWith('data://')
           ? rawPath
           : `data://${fileName || rawPath}`
       try {
         try {
-          this.player.stop()
+          player.stop()
         } catch (_) {}
-        this.player.setSource(this.player.source.FILE, { file: audioPath })
-        this.player.prepare()
+        player.setSource(player.source.FILE, { file: audioPath })
+        player.prepare()
       } catch (_) {}
     },
 
@@ -410,37 +423,13 @@ Page(
         setScrollLock({ lock: true })
       } catch (_) {}
 
-      // 0. Dark cockpit blueprint backdrop (replaces dead black void before load or past pan edges)
+      // 0. Dark backdrop (kept to 1 widget to preserve Zepp OS UI heap)
       createWidget(widget.FILL_RECT, {
         x: 0,
         y: 0,
         w: SCREEN_W,
         h: SCREEN_H,
         color: 0x060b16
-      })
-      for (let g = 60; g < SCREEN_W; g += 60) {
-        createWidget(widget.FILL_RECT, { x: g, y: 0, w: 1, h: SCREEN_H, color: 0x0d1726 })
-        createWidget(widget.FILL_RECT, { x: 0, y: g, w: SCREEN_W, h: 1, color: 0x0d1726 })
-      }
-      createWidget(widget.ARC, {
-        x: 144,
-        y: 144,
-        w: 192,
-        h: 192,
-        start_angle: 0,
-        end_angle: 360,
-        line_width: 1,
-        color: 0x132238
-      })
-      createWidget(widget.ARC, {
-        x: 64,
-        y: 64,
-        w: 352,
-        h: 352,
-        start_angle: 0,
-        end_angle: 360,
-        line_width: 1,
-        color: 0x132238
       })
 
       // 1. Vector Canvas Layer (ONLY visible & drawn when style === 'vec')
@@ -1288,8 +1277,11 @@ Page(
           this.state.mapStatusTag = 'CACHE'
           if (this.state.widgets.mapImg) {
             this.setMapImgOffset(0, 0)
-            this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
-            this.state.widgets.mapImg.setProperty(prop.SRC, initHit.entry.filePath)
+            this.activeMapFilePath = initHit.entry.filePath
+            try {
+              this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+              this.state.widgets.mapImg.setProperty(prop.SRC, initHit.entry.filePath)
+            } catch (_) {}
           }
         }
       }
@@ -1504,11 +1496,13 @@ Page(
       if (isVec) {
         if (mapImg) mapImg.setProperty(prop.VISIBLE, false)
         if (canvas) {
+          this.canvasVisible = true
           canvas.setProperty(prop.VISIBLE, true)
           this.drawVectorMap()
         }
       } else {
-        if (canvas) {
+        if (canvas && this.canvasVisible) {
+          this.canvasVisible = false
           try {
             canvas.clear({ x: 0, y: 0, w: SCREEN_W, h: SCREEN_H })
             canvas.setProperty(prop.VISIBLE, false)
@@ -1561,7 +1555,7 @@ Page(
             this.state.widgets.mapMiniText.setProperty(prop.TEXT, `${ch} ${label}`)
           } catch (_) {}
         }
-      }, 180)
+      }, 450)
     },
 
     updateMapLoadingUi() {
@@ -1691,25 +1685,19 @@ Page(
     },
 
     setMapImgOffset(x, y) {
-      this.state.mapImgOffX = x
-      this.state.mapImgOffY = y
+      const ix = Math.round(x)
+      const iy = Math.round(y)
+      const prevX = this.state.mapImgOffX
+      const prevY = this.state.mapImgOffY
+      this.state.mapImgOffX = ix
+      this.state.mapImgOffY = iy
       const img = this.state.widgets.mapImg
       if (!img) return
+      if (prevX === ix && prevY === iy) return
       try {
-        img.setProperty(prop.MORE, {
-          x,
-          y,
-          w: SCREEN_W,
-          h: SCREEN_H,
-          auto_scale: true,
-          auto_scale_obj_fit: true
-        })
-      } catch (_) {
-        try {
-          img.setProperty(prop.X, x)
-          img.setProperty(prop.Y, y)
-        } catch (_) {}
-      }
+        if (prevX !== ix) img.setProperty(prop.X, ix)
+        if (prevY !== iy) img.setProperty(prop.Y, iy)
+      } catch (_) {}
     },
 
     refreshHud() {
@@ -1747,7 +1735,10 @@ Page(
     persistMapTileCache(force) {
       if (!this.tileCacheDirty) return
       const now = Date.now()
-      if (!force && now - (this.lastTileCacheSaveTs || 0) < 15000) return
+      if (!force) {
+        if (this.state.mapFetchInFlight || this.state.syncInFlight) return
+        if (now - (this.lastTileCacheSaveTs || 0) < 60000) return
+      }
       this.tileCacheDirty = false
       this.lastTileCacheSaveTs = now
       try {
@@ -1760,7 +1751,7 @@ Page(
       const list = Array.isArray(this.state.mapTileCache) ? this.state.mapTileCache : []
       const filtered = list.filter((it) => it && it.filePath !== entry.filePath)
       filtered.unshift(entry)
-      if (filtered.length > 24) filtered.length = 24
+      if (filtered.length > 12) filtered.length = 12
       this.state.mapTileCache = filtered
       this.tileCacheDirty = true
       this.persistMapTileCache(false)
@@ -2272,8 +2263,11 @@ Page(
           const hitX = this.state.freePan ? Math.max(-220, Math.min(220, cachedHit.offX)) : 0
           const hitY = this.state.freePan ? Math.max(-220, Math.min(220, cachedHit.offY)) : this.liveMapBaseY()
           this.setMapImgOffset(hitX, hitY)
-          this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
-          this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
+          this.activeMapFilePath = cachedHit.entry.filePath
+          try {
+            this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+            this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
+          } catch (_) {}
         }
         this.refreshHud()
         return
@@ -2292,8 +2286,11 @@ Page(
         this.state.tileHeading = previewHit.entry.heading || 0
         this.state.tileImgSize = previewHit.entry.size || MAP_IMG_SIZE
         this.setMapImgOffset(preX, preY)
-        this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
-        this.state.widgets.mapImg.setProperty(prop.SRC, previewHit.entry.filePath)
+        this.activeMapFilePath = previewHit.entry.filePath
+        try {
+          this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+          this.state.widgets.mapImg.setProperty(prop.SRC, previewHit.entry.filePath)
+        } catch (_) {}
       }
 
       // Skip duplicate back-to-back request for the exact same pan/view target
@@ -2365,6 +2362,7 @@ Page(
         size: reqSize,
         req_seq: reqSeq,
         page_token: this.pageToken || '',
+        active_tile: this.activeMapFilePath ? String(this.activeMapFilePath).split('/').pop() : '',
         tilt: useTilt ? 1 : 0
       }
       if (liveFix) {
@@ -2427,6 +2425,9 @@ Page(
           const rxSeq = parseInt(params.req_seq, 10) || 0
           if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) return
           const pct = Math.round((prog.data.loadedSize / prog.data.fileSize) * 100)
+          const now = Date.now()
+          if (pct < 100 && now - (this.lastProgressUiTs || 0) < 500) return
+          this.lastProgressUiTs = now
           this.state.mapStatusTag = `TX ${pct}%`
           this.updateBottomSub()
         }
@@ -2521,8 +2522,11 @@ Page(
                   }
                 }
                 this.setMapImgOffset(offX, offY)
-                this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
-                this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
+                this.activeMapFilePath = file.filePath
+                try {
+                  this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+                  this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
+                } catch (_) {}
               }
               this.refreshHud()
               if (firstLoad) {
@@ -2539,6 +2543,11 @@ Page(
               this.state.pendingFallbackClip = ''
             }
           } else if (params.type === 'map') {
+            if (file.filePath && Array.isArray(this.state.mapTileCache)) {
+              this.state.mapTileCache = this.state.mapTileCache.filter(
+                (it) => it && it.filePath !== file.filePath
+              )
+            }
             const rxSeq = parseInt(params.req_seq, 10) || 0
             if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) return
             this.clearMapWatchdog()
@@ -2660,7 +2669,7 @@ Page(
         return
       }
       if (!this.state.lastMapUserFix || !this.state.snappedFix) return
-      if (now - this.state.lastLiveShiftTs < 120) return
+      if (now - this.state.lastLiveShiftTs < 400) return
       this.state.lastLiveShiftTs = now
 
       const off = this.calcTileScreenOffset(
@@ -2677,7 +2686,7 @@ Page(
       const baseY = this.liveMapBaseY()
       const sx = Math.max(-85, Math.min(85, off.offX))
       const sy = Math.max(-85, Math.min(baseY ? 160 : 85, off.offY + baseY))
-      if (Math.abs(sx - this.state.mapImgOffX) >= 2 || Math.abs(sy - this.state.mapImgOffY) >= 2) {
+      if (Math.abs(sx - this.state.mapImgOffX) >= 3 || Math.abs(sy - this.state.mapImgOffY) >= 3) {
         this.setMapImgOffset(sx, sy)
       }
     },
@@ -2773,7 +2782,7 @@ Page(
               this.updateLocalRouteProgress(lat, lng, now)
               this.updateLiveMapShift(now)
 
-              if (firstLiveFix || now - (this.lastSavedFixTs || 0) > 15000) {
+              if (firstLiveFix || now - (this.lastSavedFixTs || 0) > 60000) {
                 this.lastSavedFixTs = now
                 try {
                   storage.setItem('tg_nav_last_fix', this.state.gpsFix)
@@ -2869,12 +2878,14 @@ Page(
       try {
         this.compass = new Compass()
         this.compassCallback = () => {
-          if (this.destroyed) return
+          if (this.destroyed || this.state.speedKmh >= 3) return
+          const now = Date.now()
+          if (now - (this.lastCompassTs || 0) < 500) return
+          this.lastCompassTs = now
           if (this.compass.getStatus()) {
             const angle = this.compass.getDirectionAngle()
             if (typeof angle === 'number' && !isNaN(angle)) {
               this.state.compassReady = true
-              const now = Date.now()
               // Keep on-route heading locked to GPS/route at stops so noisy wrist magnetometer never flips the arrow
               const allowCompass =
                 this.state.speedKmh < 3 &&
@@ -2905,6 +2916,9 @@ Page(
     },
 
     pulseVibrate() {
+      const now = Date.now()
+      if (now - (this.lastVibrateTs || 0) < 1500) return
+      this.lastVibrateTs = now
       try {
         if (this.vibrator) {
           this.vibrator.stop()
@@ -3314,14 +3328,14 @@ Page(
       return ` · ${formatDistance(remDistM)} (${formatEta(remDurS)})`
     },
 
-    pushTurnNotification(title, content, vibrateMode) {
+    pushTurnNotification(title, content) {
       this.clearTurnNotification()
       try {
         const nid = sendWatchNotify({
           title: String(title || 'TG Nav').slice(0, 48),
           content: String(content || '').slice(0, 88),
           actions: [{ text: 'Map', file: 'page/map' }],
-          vibrate: typeof vibrateMode === 'number' ? vibrateMode : 5
+          vibrate: 0
         })
         if (nid) this.lastNotifId = nid
       } catch (_) {}
