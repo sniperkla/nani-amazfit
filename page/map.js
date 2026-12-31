@@ -215,6 +215,8 @@ Page(
       this.lastTileCacheSaveTs = 0
       this.mapLoadCardVisible = false
       this.mapMiniLoadVisible = false
+      this.navSyncSeq = 0
+      this.pendingBypassMapCache = false
       const app = getApp()
       const gd = (app && app.globalData) || {}
       if (gd.selectedDestination) {
@@ -287,7 +289,6 @@ Page(
 
       this.startDisplayKeepAlive()
       this.initMediaPlayer()
-      this.initSensors()
     },
 
     applyDisplayKeepAlive() {
@@ -1294,7 +1295,8 @@ Page(
       }
 
       this.syncLayerVisibility()
-      if (this.state.gpsFix) {
+      this.initSensors()
+      if (this.state.gpsFix && !this.state.syncInFlight) {
         // Compute route session first so the initial map PNG includes the full cyan route
         this.syncNavUpdate(true)
       }
@@ -1938,6 +1940,23 @@ Page(
       this.state.customZoom = null
       this.updateHalfScreenTurnHud()
       this.setMapImgOffset(0, this.liveMapBaseY())
+
+      const liveFix = this.state.snappedFix || this.state.gpsFix
+      if (!liveFix) {
+        if (this.currentStyle() !== 'vec') {
+          this.state.hasRealMapImg = false
+          this.state.mapStatusTag = 'LOAD'
+          this.syncLayerVisibility()
+        }
+        this.updateExploreBtn()
+        this.updateBottomSub()
+        if (toastText) showToast({ content: 'Waiting GPS...' })
+        if (this.currentStyle() === 'vec') {
+          this.drawVectorMap()
+        }
+        return
+      }
+
       this.updateExploreBtn()
       this.updateBottomSub()
       if (toastText) showToast({ content: toastText })
@@ -2788,8 +2807,9 @@ Page(
               const urgentSync =
                 (this.state.offRouteM >= 40 && now - this.state.lastNavSyncTs >= 1000) ||
                 (this.state.nextStepDistM <= 12 && now - this.state.lastNavSyncTs >= 800)
+              const needsRouteInit = Boolean(jumpedFromCache || (firstLiveFix && !this.state.sessionId))
               if (firstLiveFix || urgentSync || now - this.state.lastNavSyncTs >= navInterval) {
-                this.syncNavUpdate(Boolean(jumpedFromCache || firstLiveFix))
+                this.syncNavUpdate(needsRouteInit, Boolean(jumpedFromCache))
               }
 
               // Auto-recenter to LIVE route focus after 10s of driving if user panned or viewed ALL
@@ -2833,8 +2853,8 @@ Page(
 
               this.evaluateWrongWay(now)
 
-              if (this.shouldAutoRefreshMap(now, lat, lng, firstLiveFix || jumpedFromCache)) {
-                this.queueMapTile(Boolean(firstLiveFix || jumpedFromCache), Boolean(jumpedFromCache))
+              if (!needsRouteInit && this.shouldAutoRefreshMap(now, lat, lng, false)) {
+                this.queueMapTile(false, false)
               }
 
               this.throttledVectorDraw()
@@ -3007,16 +3027,19 @@ Page(
       this.updateMapLoadingUi()
     },
 
-    syncNavUpdate(forceReroute) {
+    syncNavUpdate(forceReroute, bypassMapCache) {
       if (this.destroyed || !this.state.gpsFix || !this.state.dest) return
       const now = Date.now()
-      if (this.state.syncInFlight) {
+      if (bypassMapCache) this.pendingBypassMapCache = true
+      if (this.state.syncInFlight && !forceReroute) {
         if (now - this.state.lastNavSyncTs > 10000) {
           this.state.syncInFlight = false
         } else {
           return
         }
       }
+      this.navSyncSeq = (this.navSyncSeq || 0) + 1
+      const reqSeq = this.navSyncSeq
       this.state.syncInFlight = true
       this.state.lastNavSyncTs = now
       this.state.lastNavSyncFix = { lat: this.state.gpsFix.lat, lng: this.state.gpsFix.lng }
@@ -3040,11 +3063,13 @@ Page(
         { timeout: 8000 }
       )
         .then((res) => {
-          if (this.destroyed) return
+          if (this.destroyed || reqSeq < this.navSyncSeq) return
           this.state.syncInFlight = false
           if (!res || !res.ok) {
-            if (!this.state.hasRealMapImg && this.currentStyle() !== 'vec') {
-              this.queueMapTile(true)
+            const bypass = Boolean(this.pendingBypassMapCache)
+            this.pendingBypassMapCache = false
+            if ((!this.state.hasRealMapImg || bypass) && this.currentStyle() !== 'vec') {
+              this.queueMapTile(true, bypass)
             }
             return
           }
@@ -3185,21 +3210,25 @@ Page(
           }
 
           this.updateBottomSub()
+          const bypass = Boolean(this.pendingBypassMapCache)
+          this.pendingBypassMapCache = false
           if (this.currentStyle() === 'vec') {
             this.drawVectorMap()
           } else if (
             !this.state.freePan &&
             !this.state.overviewMode &&
-            (!this.state.hasRealMapImg || !hadSession || res.rerouted)
+            (!this.state.hasRealMapImg || !hadSession || res.rerouted || bypass)
           ) {
-            this.queueMapTile(true)
+            this.queueMapTile(true, bypass)
           }
         })
         .catch(() => {
-          if (this.destroyed) return
+          if (this.destroyed || reqSeq < this.navSyncSeq) return
           this.state.syncInFlight = false
-          if (!this.state.hasRealMapImg && this.currentStyle() !== 'vec') {
-            this.queueMapTile(true)
+          const bypass = Boolean(this.pendingBypassMapCache)
+          this.pendingBypassMapCache = false
+          if ((!this.state.hasRealMapImg || bypass) && this.currentStyle() !== 'vec') {
+            this.queueMapTile(true, bypass)
           }
         })
     },
