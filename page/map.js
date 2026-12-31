@@ -228,6 +228,7 @@ Page(
       this.lastCompassTs = 0
       this.lastVibrateTs = 0
       this.voiceInFlightSince = 0
+      this.uiCache = {}
       const app = getApp()
       const gd = (app && app.globalData) || {}
       if (gd.selectedDestination) {
@@ -1442,12 +1443,13 @@ Page(
       }
 
       const roadText = this.state.nextStepRoad || (this.state.dest && this.state.dest.name) || ''
-      const progW =
+      const rawProgW =
         this.state.arrivedNotified
           ? 274
           : distM <= HALF_TURN_TRIGGER_M
             ? Math.max(16, Math.round(274 * (1 - Math.max(0, distM) / HALF_TURN_TRIGGER_M)))
             : 24
+      const progW = rawProgW >= 272 ? 274 : Math.max(16, Math.round(rawProgW / 4) * 4)
       const arrowText = this.state.lastHudArrow || '↑'
       const btnText = isTxtMode ? '▴ MAP' : '▴ HIDE'
 
@@ -1456,38 +1458,49 @@ Page(
         return
       }
       this.state.lastHalfRenderKey = renderKey
+      const c = this.uiCache || (this.uiCache = {})
 
-      if (this.state.widgets.halfBg) {
+      if (this.state.widgets.halfBg && (changed || c.halfBg !== bgColor)) {
+        c.halfBg = bgColor
         this.state.widgets.halfBg.setProperty(prop.COLOR, bgColor)
       }
-      if (this.state.widgets.halfDivider) {
+      if (this.state.widgets.halfDivider && (changed || c.halfAccent !== accentColor)) {
         this.state.widgets.halfDivider.setProperty(prop.COLOR, accentColor)
       }
-      if (this.state.widgets.halfArrowBg) {
+      if (this.state.widgets.halfArrowBg && (changed || c.halfBadgeBg !== badgeBg)) {
+        c.halfBadgeBg = badgeBg
         this.state.widgets.halfArrowBg.setProperty(prop.COLOR, badgeBg)
       }
-      if (this.state.widgets.halfArrowStroke) {
+      if (this.state.widgets.halfArrowStroke && (changed || c.halfAccent !== accentColor)) {
         this.state.widgets.halfArrowStroke.setProperty(prop.COLOR, accentColor)
       }
-      if (this.state.widgets.halfArrow) {
+      c.halfAccent = accentColor
+      const arrowKey = `${arrowText}|${accentColor}`
+      if (this.state.widgets.halfArrow && (changed || c.halfArrow !== arrowKey)) {
+        c.halfArrow = arrowKey
         this.state.widgets.halfArrow.setProperty(prop.MORE, {
           text: arrowText,
           color: accentColor
         })
       }
-      if (this.state.widgets.halfTitle) {
+      if (this.state.widgets.halfTitle && (changed || c.halfTitle !== titleText)) {
+        c.halfTitle = titleText
         this.state.widgets.halfTitle.setProperty(prop.TEXT, titleText)
       }
-      if (this.state.widgets.halfRoad) {
+      if (this.state.widgets.halfRoad && (changed || c.halfRoad !== roadText)) {
+        c.halfRoad = roadText
         this.state.widgets.halfRoad.setProperty(prop.TEXT, roadText)
       }
-      if (this.state.widgets.halfProgFill) {
+      const progKey = `${progW}|${accentColor}`
+      if (this.state.widgets.halfProgFill && (changed || c.halfProg !== progKey)) {
+        c.halfProg = progKey
         this.state.widgets.halfProgFill.setProperty(prop.MORE, {
           w: progW,
           color: accentColor
         })
       }
-      if (this.state.widgets.halfActionBtn) {
+      if (this.state.widgets.halfActionBtn && (changed || c.halfBtn !== btnText)) {
+        c.halfBtn = btnText
         this.state.widgets.halfActionBtn.setProperty(prop.TEXT, btnText)
       }
     },
@@ -1506,6 +1519,7 @@ Page(
       const mapImg = this.state.widgets.mapImg
 
       if (isVec) {
+        this.startCompass()
         if (mapImg) mapImg.setProperty(prop.VISIBLE, false)
         if (canvas) {
           this.canvasVisible = true
@@ -1513,6 +1527,7 @@ Page(
           this.drawVectorMap()
         }
       } else {
+        this.stopCompass()
         if (canvas && this.canvasVisible) {
           this.canvasVisible = false
           try {
@@ -1680,7 +1695,11 @@ Page(
     updateExploreBtn() {
       const btn = this.state.widgets.exploreBtn
       if (!btn) return
-      if (this.state.freePan || this.state.overviewMode) {
+      const mode = this.state.freePan || this.state.overviewMode ? 'LIVE' : 'ALL'
+      const c = this.uiCache || (this.uiCache = {})
+      if (c.exploreMode === mode) return
+      c.exploreMode = mode
+      if (mode === 'LIVE') {
         btn.setProperty(prop.MORE, { normal_color: 0xd97706, color: 0xffffff })
         btn.setProperty(prop.TEXT, 'LIVE')
       } else {
@@ -2595,9 +2614,9 @@ Page(
       }
 
       const dTurn = this.state.nextStepDistM
-      if (dTurn <= 300) return elapsed >= 1800 && movedM >= 12
-      if (dTurn <= 800 || this.state.speedKmh >= 30) return elapsed >= 3000 && movedM >= 25
-      return elapsed >= 4500 && movedM >= 45
+      if (dTurn <= 300) return elapsed >= 2200 && movedM >= 18
+      if (dTurn <= 800 || this.state.speedKmh >= 30) return elapsed >= 3500 && movedM >= 35
+      return elapsed >= 5000 && movedM >= 55
     },
 
     updateLocalRouteProgress(lat, lng, now) {
@@ -2888,10 +2907,17 @@ Page(
         if (this.geo.getStatus() === 'A') this.geoCallback()
       } catch (_) {}
 
+      if (this.currentStyle() === 'vec') {
+        this.startCompass()
+      }
+    },
+
+    startCompass() {
+      if (this.destroyed || this.compass) return
       try {
         this.compass = new Compass()
         this.compassCallback = () => {
-          if (this.destroyed || this.state.speedKmh >= 3) return
+          if (this.destroyed || !this.compass || this.state.speedKmh >= 3 || this.currentStyle() !== 'vec') return
           const now = Date.now()
           if (now - (this.lastCompassTs || 0) < 500) return
           this.lastCompassTs = now
@@ -2913,7 +2939,21 @@ Page(
         }
         this.compass.start()
         this.compass.onChange(this.compassCallback)
+      } catch (_) {
+        this.compass = null
+        this.compassCallback = null
+      }
+    },
+
+    stopCompass() {
+      try {
+        if (this.compass && this.compassCallback) {
+          this.compass.offChange(this.compassCallback)
+          this.compass.stop()
+        }
       } catch (_) {}
+      this.compass = null
+      this.compassCallback = null
     },
 
     updateSpeedBadge() {
@@ -2922,6 +2962,10 @@ Page(
       let color = 0xffffff
       if (spd >= 100) color = 0xef4444
       else if (spd >= 80) color = 0xf59e0b
+      const key = `${spd}|${color}`
+      const c = this.uiCache || (this.uiCache = {})
+      if (c.speedKey === key) return
+      c.speedKey = key
       this.state.widgets.speedVal.setProperty(prop.MORE, {
         text: String(spd),
         color
@@ -3050,7 +3094,12 @@ Page(
         this.currentStyle() === 'vec'
           ? this.state.provider || this.state.travelMode.toUpperCase()
           : this.state.mapStatusTag
-      this.state.widgets.bottomSub.setProperty(prop.TEXT, `${styleLbl} · ${zLbl} · ${tag}`)
+      const nextText = `${styleLbl} · ${zLbl} · ${tag}`
+      const c = this.uiCache || (this.uiCache = {})
+      if (c.bottomSubText !== nextText) {
+        c.bottomSubText = nextText
+        this.state.widgets.bottomSub.setProperty(prop.TEXT, nextText)
+      }
       this.updateMapLoadingUi()
     },
 
@@ -3265,9 +3314,19 @@ Page(
       this.state.lastHudDist = distText
       this.state.lastHudRoad = roadText
       if (this.state.wrongWayAlert || this.state.dragActive || this.state.halfTurnVisible) return
-      if (this.state.widgets.turnArrow) this.state.widgets.turnArrow.setProperty(prop.TEXT, arrow)
-      if (this.state.widgets.turnDist) this.state.widgets.turnDist.setProperty(prop.TEXT, distText)
-      if (this.state.widgets.turnRoad) this.state.widgets.turnRoad.setProperty(prop.TEXT, roadText)
+      const c = this.uiCache || (this.uiCache = {})
+      if (this.state.widgets.turnArrow && c.topArrow !== arrow) {
+        c.topArrow = arrow
+        this.state.widgets.turnArrow.setProperty(prop.TEXT, arrow)
+      }
+      if (this.state.widgets.turnDist && c.topDist !== distText) {
+        c.topDist = distText
+        this.state.widgets.turnDist.setProperty(prop.TEXT, distText)
+      }
+      if (this.state.widgets.turnRoad && c.topRoad !== roadText) {
+        c.topRoad = roadText
+        this.state.widgets.turnRoad.setProperty(prop.TEXT, roadText)
+      }
     },
 
     evaluateWrongWay(now) {
@@ -3355,6 +3414,11 @@ Page(
     },
 
     setWrongWayAlert(active, detailText, isUturn) {
+      if (this.uiCache) {
+        this.uiCache.topArrow = null
+        this.uiCache.topDist = null
+        this.uiCache.topRoad = null
+      }
       const on = Boolean(active)
       if (on) {
         const wasOn = this.state.wrongWayAlert
@@ -3442,7 +3506,11 @@ Page(
     setBottomMain(text) {
       this.state.lastBottomMainText = text
       if (!this.state.dragActive && this.state.widgets.bottomMain) {
-        this.state.widgets.bottomMain.setProperty(prop.TEXT, text)
+        const c = this.uiCache || (this.uiCache = {})
+        if (c.bottomMainText !== text) {
+          c.bottomMainText = text
+          this.state.widgets.bottomMain.setProperty(prop.TEXT, text)
+        }
       }
     },
 
