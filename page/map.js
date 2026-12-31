@@ -367,13 +367,37 @@ Page(
         setScrollLock({ lock: true })
       } catch (_) {}
 
-      // 0. Solid dark backdrop
+      // 0. Dark cockpit blueprint backdrop (replaces dead black void before load or past pan edges)
       createWidget(widget.FILL_RECT, {
         x: 0,
         y: 0,
         w: SCREEN_W,
         h: SCREEN_H,
         color: 0x060b16
+      })
+      for (let g = 60; g < SCREEN_W; g += 60) {
+        createWidget(widget.FILL_RECT, { x: g, y: 0, w: 1, h: SCREEN_H, color: 0x0d1726 })
+        createWidget(widget.FILL_RECT, { x: 0, y: g, w: SCREEN_W, h: 1, color: 0x0d1726 })
+      }
+      createWidget(widget.ARC, {
+        x: 144,
+        y: 144,
+        w: 192,
+        h: 192,
+        start_angle: 0,
+        end_angle: 360,
+        line_width: 1,
+        color: 0x132238
+      })
+      createWidget(widget.ARC, {
+        x: 64,
+        y: 64,
+        w: 352,
+        h: 352,
+        start_angle: 0,
+        end_angle: 360,
+        line_width: 1,
+        color: 0x132238
       })
 
       // 1. Vector Canvas Layer (ONLY visible & drawn when style === 'vec')
@@ -667,6 +691,15 @@ Page(
       })
 
       // 6. Right Control Rail: Glass Action Pills (Style, Voice, Orientation)
+      createWidget(widget.STROKE_RECT, {
+        x: 400,
+        y: 142,
+        w: 66,
+        h: 56,
+        radius: 28,
+        line_width: 2,
+        color: 0x24344d
+      })
       this.state.widgets.styleBtn = createWidget(widget.BUTTON, {
         x: 402,
         y: 144,
@@ -680,16 +713,16 @@ Page(
         text: STYLE_LABELS[this.currentStyle()],
         click_func: () => this.cycleMapStyle()
       })
+
       createWidget(widget.STROKE_RECT, {
-        x: 402,
-        y: 144,
-        w: 62,
-        h: 52,
-        radius: 26,
+        x: 400,
+        y: 206,
+        w: 66,
+        h: 56,
+        radius: 28,
         line_width: 2,
         color: 0x24344d
       })
-
       this.state.widgets.voiceBtn = createWidget(widget.BUTTON, {
         x: 402,
         y: 208,
@@ -703,16 +736,16 @@ Page(
         text: VOICE_LABELS[this.state.voiceLang] || 'TH',
         click_func: () => this.cycleVoiceLang()
       })
+
       createWidget(widget.STROKE_RECT, {
-        x: 402,
-        y: 208,
-        w: 62,
-        h: 52,
-        radius: 26,
+        x: 400,
+        y: 270,
+        w: 66,
+        h: 56,
+        radius: 28,
         line_width: 2,
         color: 0x24344d
       })
-
       this.state.widgets.orientBtn = createWidget(widget.BUTTON, {
         x: 402,
         y: 272,
@@ -725,15 +758,6 @@ Page(
         text_size: 16,
         text: this.state.tilt25d ? '2.5D' : this.state.headingUp ? 'HDG' : 'N-UP',
         click_func: () => this.toggleOrientation()
-      })
-      createWidget(widget.STROKE_RECT, {
-        x: 402,
-        y: 272,
-        w: 62,
-        h: 52,
-        radius: 26,
-        line_width: 2,
-        color: 0x24344d
       })
 
       // 6b. Whole-Route Overview (ALL) / Recenter (LIVE) floating chip
@@ -794,6 +818,132 @@ Page(
         align_v: align.CENTER_V,
         text: `${STYLE_LABELS[this.currentStyle()]} · Z${this.activeTileZoom()} · LOAD`
       })
+
+      // 7a. Map Loading UI (center card on initial load + compact floating pill during pan/zoom refresh)
+      const mapLoadCard = createWidget(widget.FILL_RECT, {
+        x: 108,
+        y: 150,
+        w: 264,
+        h: 156,
+        radius: 28,
+        color: 0x0b1220,
+        alpha: 242
+      })
+      const mapLoadStroke = createWidget(widget.STROKE_RECT, {
+        x: 108,
+        y: 150,
+        w: 264,
+        h: 156,
+        radius: 28,
+        line_width: 2,
+        color: 0x24344d
+      })
+      const mapLoadTrack = createWidget(widget.ARC, {
+        x: 214,
+        y: 164,
+        w: 52,
+        h: 52,
+        start_angle: 0,
+        end_angle: 360,
+        line_width: 5,
+        color: 0x1e293b
+      })
+      this.state.widgets.mapLoadSpin = createWidget(widget.ARC, {
+        x: 214,
+        y: 164,
+        w: 52,
+        h: 52,
+        start_angle: 0,
+        end_angle: 110,
+        line_width: 5,
+        color: 0x00d4ff
+      })
+      this.state.widgets.mapLoadTitle = createWidget(widget.TEXT, {
+        x: 120,
+        y: 224,
+        w: 240,
+        h: 30,
+        color: 0xf8fafc,
+        text_size: 21,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text_style: text_style.ELLIPSIS,
+        text: 'Loading map...'
+      })
+      this.state.widgets.mapLoadSub = createWidget(widget.TEXT, {
+        x: 120,
+        y: 254,
+        w: 240,
+        h: 24,
+        color: 0x64748b,
+        text_size: 15,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text_style: text_style.ELLIPSIS,
+        text: `${STYLE_LABELS[this.currentStyle()]} · Z${this.activeTileZoom()}`
+      })
+      const mapLoadBarTrack = createWidget(widget.FILL_RECT, {
+        x: 148,
+        y: 286,
+        w: 184,
+        h: 6,
+        radius: 3,
+        color: 0x1e293b
+      })
+      this.state.widgets.mapLoadBarFill = createWidget(widget.FILL_RECT, {
+        x: 148,
+        y: 286,
+        w: 44,
+        h: 6,
+        radius: 3,
+        color: 0x00d4ff
+      })
+      this.state.widgets.mapLoadGroup = [
+        mapLoadCard,
+        mapLoadStroke,
+        mapLoadTrack,
+        this.state.widgets.mapLoadSpin,
+        this.state.widgets.mapLoadTitle,
+        this.state.widgets.mapLoadSub,
+        mapLoadBarTrack,
+        this.state.widgets.mapLoadBarFill
+      ]
+
+      const mapMiniBg = createWidget(widget.FILL_RECT, {
+        x: 164,
+        y: 116,
+        w: 152,
+        h: 30,
+        radius: 15,
+        color: 0x0b1220,
+        alpha: 236
+      })
+      const mapMiniStroke = createWidget(widget.STROKE_RECT, {
+        x: 164,
+        y: 116,
+        w: 152,
+        h: 30,
+        radius: 15,
+        line_width: 1,
+        color: 0x24344d
+      })
+      this.state.widgets.mapMiniText = createWidget(widget.TEXT, {
+        x: 172,
+        y: 116,
+        w: 136,
+        h: 30,
+        color: 0x00d4ff,
+        text_size: 15,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: 'Loading...'
+      })
+      this.state.widgets.mapMiniLoadGroup = [mapMiniBg, mapMiniStroke, this.state.widgets.mapMiniText]
+      for (let i = 0; i < this.state.widgets.mapMiniLoadGroup.length; i++) {
+        try {
+          this.state.widgets.mapMiniLoadGroup[i].setProperty(prop.VISIBLE, false)
+        } catch (_) {}
+      }
 
       // 7b. Half-Screen Cockpit Turn Card (auto pops up within 300m of turn, or tap HUD to toggle)
       this.state.widgets.halfBg = createWidget(widget.FILL_RECT, {
@@ -1290,6 +1440,157 @@ Page(
         if (mapImg) {
           mapImg.setProperty(prop.VISIBLE, this.state.hasRealMapImg)
         }
+      }
+      this.updateMapLoadingUi()
+    },
+
+    stopMapLoadAnim() {
+      if (this.mapLoadTimer) {
+        clearInterval(this.mapLoadTimer)
+        this.mapLoadTimer = null
+      }
+    },
+
+    startMapLoadAnim() {
+      if (this.mapLoadTimer || this.destroyed) return
+      const spinChars = ['◐', '◓', '◑', '◒']
+      this.mapLoadSpinDeg = this.mapLoadSpinDeg || 0
+      this.mapLoadTick = this.mapLoadTick || 0
+      this.mapLoadTimer = setInterval(() => {
+        if (this.destroyed || (!this.mapLoadCardVisible && !this.mapMiniLoadVisible)) {
+          this.stopMapLoadAnim()
+          return
+        }
+        this.mapLoadTick = (this.mapLoadTick + 1) % 1000
+        if (this.mapLoadCardVisible && this.state.widgets.mapLoadSpin) {
+          this.mapLoadSpinDeg = (this.mapLoadSpinDeg + 45) % 360
+          try {
+            this.state.widgets.mapLoadSpin.setProperty(prop.MORE, {
+              start_angle: this.mapLoadSpinDeg,
+              end_angle: this.mapLoadSpinDeg + 110
+            })
+          } catch (_) {}
+          if (this.mapLoadBarPct == null && this.state.widgets.mapLoadBarFill) {
+            const pulseW = 36 + ((this.mapLoadTick * 22) % 132)
+            try {
+              this.state.widgets.mapLoadBarFill.setProperty(prop.W, pulseW)
+            } catch (_) {}
+          }
+        }
+        if (this.mapMiniLoadVisible && this.state.widgets.mapMiniText) {
+          const ch = spinChars[this.mapLoadTick % spinChars.length]
+          const label = this.mapMiniLabel || 'Loading...'
+          try {
+            this.state.widgets.mapMiniText.setProperty(prop.TEXT, `${ch} ${label}`)
+          } catch (_) {}
+        }
+      }, 180)
+    },
+
+    updateMapLoadingUi() {
+      const fullGroup = this.state.widgets.mapLoadGroup
+      const miniGroup = this.state.widgets.mapMiniLoadGroup
+      if (!Array.isArray(fullGroup) || !Array.isArray(miniGroup)) return
+
+      const isVec = this.currentStyle() === 'vec'
+      const tag = String(this.state.mapStatusTag || 'LOAD')
+      const txMatch = /^TX\s+(\d+)%$/.exec(tag)
+      const txPct = txMatch ? Math.max(0, Math.min(100, parseInt(txMatch[1], 10))) : null
+      const isError = tag === 'RETRY' || tag === 'TIMEOUT' || tag.indexOf('TX:') === 0
+      const isBusy =
+        this.state.mapFetchInFlight ||
+        tag === 'LOAD' ||
+        tag === 'DL...' ||
+        tag === 'TX...' ||
+        tag === 'PAN...' ||
+        txPct !== null ||
+        isError
+
+      const showFull = !this.destroyed && !isVec && !this.state.hasRealMapImg && !this.state.halfTurnVisible
+      const showMini =
+        !this.destroyed &&
+        !isVec &&
+        this.state.hasRealMapImg &&
+        !this.state.halfTurnVisible &&
+        !this.state.dragActive &&
+        isBusy
+
+      if (showFull !== Boolean(this.mapLoadCardVisible)) {
+        this.mapLoadCardVisible = showFull
+        for (let i = 0; i < fullGroup.length; i++) {
+          try {
+            fullGroup[i].setProperty(prop.VISIBLE, showFull)
+          } catch (_) {}
+        }
+      }
+      if (showMini !== Boolean(this.mapMiniLoadVisible)) {
+        this.mapMiniLoadVisible = showMini
+        for (let i = 0; i < miniGroup.length; i++) {
+          try {
+            miniGroup[i].setProperty(prop.VISIBLE, showMini)
+          } catch (_) {}
+        }
+      }
+
+      this.mapLoadBarPct = txPct
+
+      if (showFull) {
+        const accent = isError ? 0xf59e0b : 0x00d4ff
+        let title = 'Loading map...'
+        if (txPct !== null) title = `Syncing map ${txPct}%`
+        else if (tag === 'TX...') title = 'Transferring map...'
+        else if (tag === 'DL...') title = 'Fetching map tile...'
+        else if (tag === 'RETRY' || tag === 'TIMEOUT') title = 'Retrying map...'
+        else if (!this.state.gpsFix) title = 'Locating GPS...'
+
+        const sub = `${STYLE_LABELS[this.currentStyle()]} · Z${this.activeTileZoom()} · ${tag}`
+        const barW = txPct !== null ? Math.max(18, Math.round((184 * txPct) / 100)) : null
+        const fullKey = `${accent}|${title}|${sub}|${barW}`
+        if (fullKey !== this.lastFullLoadKey) {
+          this.lastFullLoadKey = fullKey
+          if (this.state.widgets.mapLoadTitle) {
+            this.state.widgets.mapLoadTitle.setProperty(prop.TEXT, title)
+          }
+          if (this.state.widgets.mapLoadSub) {
+            this.state.widgets.mapLoadSub.setProperty(prop.TEXT, sub)
+          }
+          if (this.state.widgets.mapLoadSpin) {
+            this.state.widgets.mapLoadSpin.setProperty(prop.COLOR, accent)
+          }
+          if (this.state.widgets.mapLoadBarFill) {
+            const props = { color: accent }
+            if (barW !== null) props.w = barW
+            this.state.widgets.mapLoadBarFill.setProperty(prop.MORE, props)
+          }
+        }
+      }
+
+      if (showMini) {
+        const miniLabel =
+          txPct !== null
+            ? `Sync ${txPct}%`
+            : tag === 'PAN...'
+              ? 'Updating...'
+              : isError
+                ? 'Retrying...'
+                : 'Loading...'
+        const miniColor = isError ? 0xf59e0b : 0x00d4ff
+        if (miniLabel !== this.mapMiniLabel || miniColor !== this.mapMiniColor) {
+          this.mapMiniLabel = miniLabel
+          this.mapMiniColor = miniColor
+          if (this.state.widgets.mapMiniText) {
+            this.state.widgets.mapMiniText.setProperty(prop.MORE, {
+              text: `◐ ${miniLabel}`,
+              color: miniColor
+            })
+          }
+        }
+      }
+
+      if (showFull || showMini) {
+        this.startMapLoadAnim()
+      } else {
+        this.stopMapLoadAnim()
       }
     },
 
@@ -2539,6 +2840,7 @@ Page(
           ? this.state.provider || this.state.travelMode.toUpperCase()
           : this.state.mapStatusTag
       this.state.widgets.bottomSub.setProperty(prop.TEXT, `${styleLbl} · ${zLbl} · ${tag}`)
+      this.updateMapLoadingUi()
     },
 
     syncNavUpdate(forceReroute) {
@@ -3098,6 +3400,7 @@ Page(
 
     onDestroy() {
       this.destroyed = true
+      this.stopMapLoadAnim()
       this.clearTurnNotification()
       this.clearMapWatchdog()
       this.clearMapRetry()
