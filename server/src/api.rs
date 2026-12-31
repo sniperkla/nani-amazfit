@@ -18,6 +18,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 pub struct NavSession {
@@ -67,6 +68,7 @@ fn check_auth(cfg: &Config, headers: &HeaderMap, query_key: Option<&str>) -> Res
             return Ok(());
         }
     }
+    warn!("Unauthorized API request");
     Err(StatusCode::UNAUTHORIZED)
 }
 
@@ -189,6 +191,7 @@ async fn delete_destination(
         .db
         .delete_destination(&id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    info!(id = %id, deleted, "Destination deleted");
     Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
 }
 
@@ -450,6 +453,18 @@ async fn nav_update(
         );
     }
 
+    if rerouted || arrived {
+        info!(
+            session_id = %session_id,
+            provider = %route.provider,
+            rerouted,
+            arrived,
+            off_route_m = off_route_m.round(),
+            rem_m = rem_dist_m.round() as i64,
+            "Nav route update"
+        );
+    }
+
     Ok(Json(NavUpdateResponse {
         ok: true,
         session_id,
@@ -610,7 +625,10 @@ async fn render_nav_map(
             q.tilt.unwrap_or(0) != 0,
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| {
+            warn!(error = %err, lat = q.lat, lng = q.lng, zoom = q.zoom.unwrap_or(16), "Map render failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     Ok((
         StatusCode::OK,
@@ -641,7 +659,10 @@ async fn render_nav_voice(
         .voice
         .synthesize_mp3(&state.client, &q.text, lang)
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(|err| {
+            warn!(error = %err, lang, "Voice synthesis failed");
+            StatusCode::BAD_GATEWAY
+        })?;
 
     Ok((
         StatusCode::OK,

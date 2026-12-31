@@ -19,8 +19,13 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tower_http::{cors::CorsLayer, timeout::TimeoutLayer, trace::TraceLayer};
-use tracing::{error, info};
+use tower_http::{
+    cors::CorsLayer,
+    timeout::TimeoutLayer,
+    trace::{DefaultMakeSpan, DefaultOnFailure, DefaultOnRequest, DefaultOnResponse, TraceLayer},
+    LatencyUnit,
+};
+use tracing::{error, info, Level};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -78,8 +83,18 @@ async fn main() {
         shutdown_rx,
     ));
 
+    let trace_layer = TraceLayer::new_for_http()
+        .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+        .on_request(DefaultOnRequest::new().level(Level::INFO))
+        .on_response(
+            DefaultOnResponse::new()
+                .level(Level::INFO)
+                .latency_unit(LatencyUnit::Millis),
+        )
+        .on_failure(DefaultOnFailure::new().level(Level::ERROR));
+
     let app = build_router(state)
-        .layer(TraceLayer::new_for_http())
+        .layer(trace_layer)
         .layer(CorsLayer::permissive())
         .layer(TimeoutLayer::new(Duration::from_secs(20)));
 
