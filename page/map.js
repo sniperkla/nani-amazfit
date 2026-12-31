@@ -1662,7 +1662,7 @@ Page(
       const list = Array.isArray(this.state.mapTileCache) ? this.state.mapTileCache : []
       const filtered = list.filter((it) => it && it.filePath !== entry.filePath)
       filtered.unshift(entry)
-      if (filtered.length > 10) filtered.length = 10
+      if (filtered.length > 24) filtered.length = 24
       this.state.mapTileCache = filtered
     },
 
@@ -1688,13 +1688,14 @@ Page(
     findCachedMapTile(centerFix, zoom, style, heading, tilt) {
       const list = this.state.mapTileCache
       if (!Array.isArray(list) || list.length === 0 || !centerFix) return null
+      const maxHeadingDiff = this.state.freePan ? 22 : 8
       let best = null
       for (let i = 0; i < list.length; i++) {
         const it = list[i]
         if (!it || it.style !== style || it.zoom !== zoom) continue
         if (Boolean(it.tilt) !== Boolean(tilt)) continue
         if (it.routeVer !== this.state.routeVer) continue
-        if (angleDiffDeg(it.heading || 0, heading || 0) > 8) continue
+        if (angleDiffDeg(it.heading || 0, heading || 0) > maxHeadingDiff) continue
         const off = this.calcTileScreenOffset(it, centerFix)
         if (!off) continue
         if (!best || off.distPx < best.distPx) {
@@ -2127,7 +2128,8 @@ Page(
       const cachedHit = !bypassCache
         ? this.findCachedMapTile(centerFix, reqZoom, style, reqHeading, useTilt)
         : null
-      if (cachedHit && cachedHit.distPx <= 72) {
+      const instantHitPx = this.state.freePan ? 135 : 72
+      if (cachedHit && cachedHit.distPx <= instantHitPx) {
         this.state.hasRealMapImg = true
         this.state.tileCenterFix = { lat: cachedHit.entry.lat, lng: cachedHit.entry.lng }
         this.state.tileZoom = cachedHit.entry.zoom
@@ -2141,7 +2143,7 @@ Page(
         this.state.mapStatusTag = this.state.overviewMode
           ? 'ALL'
           : this.state.freePan
-            ? 'PAN'
+            ? 'CACHE'
             : 'LIVE'
         this.syncLayerVisibility()
         if (this.state.widgets.mapImg && !this.state.dragActive) {
@@ -2899,7 +2901,9 @@ Page(
           if (Array.isArray(res.points) && res.points.length >= 2) {
             this.state.routePoints = res.points
             this.state.routeRemDist = buildRouteCumDist(res.points)
-            this.state.routeVer += 1
+            if (!hadSession || res.rerouted) {
+              this.state.routeVer += 1
+            }
             if (res.rerouted) {
               this.state.lastRerouteTs = Date.now()
               this.state.wrongWayStreak = 0

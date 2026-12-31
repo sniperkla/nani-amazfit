@@ -281,7 +281,7 @@ AppSideService(
       }
       activeMapDl = null
 
-      mapTransferSeq = (mapTransferSeq + 1) % 12
+      mapTransferSeq = (mapTransferSeq + 1) % 24
       const rawName = `nav_map_${mapTransferSeq}.png`
       const convName = `nav_map_c_${mapTransferSeq}.png`
 
