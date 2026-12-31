@@ -12,6 +12,68 @@ function cleanValue(raw) {
   return s
 }
 
+function getOfflineRouteSummary(props) {
+  try {
+    const raw = props.settingsStorage.getItem('last_offline_route')
+    if (!raw) return null
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+    if (!parsed || !Array.isArray(parsed.points) || parsed.points.length < 2) return null
+    const ageMin = typeof parsed.ts === 'number' ? Math.max(0, Math.round((Date.now() - parsed.ts) / 60000)) : null
+    return {
+      name: parsed.to_name || 'Cached destination',
+      pointsCount: parsed.points.length,
+      stepsCount: Array.isArray(parsed.steps) ? parsed.steps.length : 0,
+      ageMin
+    }
+  } catch (_) {
+    return null
+  }
+}
+
+const CARD_STYLE = {
+  backgroundColor: '#ffffff',
+  borderRadius: '16px',
+  padding: '16px',
+  marginBottom: '14px',
+  border: '1px solid #e2e8f0'
+}
+
+const SECTION_TITLE_STYLE = {
+  fontWeight: '700',
+  fontSize: '14px',
+  color: '#0f172a',
+  letterSpacing: '0.3px',
+  marginBottom: '10px'
+}
+
+const INPUT_LABEL_STYLE = {
+  fontSize: '12px',
+  fontWeight: '600',
+  color: '#475569',
+  marginBottom: '4px'
+}
+
+const INPUT_SUB_STYLE = {
+  color: '#0f172a',
+  fontSize: '14px',
+  border: '1px solid #cbd5e1',
+  backgroundColor: '#f8fafc',
+  borderRadius: '10px',
+  padding: '10px 12px'
+}
+
+function pillButtonStyle(active, activeBg) {
+  return {
+    flex: 1,
+    backgroundColor: active ? activeBg || '#0284c7' : '#f1f5f9',
+    color: active ? '#ffffff' : '#334155',
+    borderRadius: '10px',
+    padding: '10px 8px',
+    fontSize: '13px',
+    fontWeight: active ? '700' : '500'
+  }
+}
+
 AppSettingsPage({
   state: {
     props: {},
@@ -62,290 +124,248 @@ AppSettingsPage({
     this.saveDestinations(props, list)
     this.state.manualName = ''
     this.state.manualCoords = ''
-    this.state.statusMsg = `Added "${name}"`
+    this.state.statusMsg = `Added "${name}" to watch cache`
   },
 
   build(props) {
     this.state.props = props
     const destinations = this.getDestinations(props)
+    const serverUrl = cleanValue(props.settingsStorage.getItem('rust_server_url'))
+    const hasKey = Boolean(cleanValue(props.settingsStorage.getItem('rust_api_key')))
     const mode = cleanValue(props.settingsStorage.getItem('travel_mode')) || 'moto'
     const voiceLang = cleanValue(props.settingsStorage.getItem('voice_lang')) || 'th'
+    const offlineRoute = getOfflineRouteSummary(props)
+    const isConfigured = Boolean(serverUrl && hasKey)
 
     return View(
       {
         style: {
           padding: '16px',
-          backgroundColor: '#f8fafc',
+          backgroundColor: '#f1f5f9',
           minHeight: '100%'
         }
       },
       [
-        Text(
+        // Dark Cockpit Header Hero
+        View(
           {
             style: {
-              fontSize: '20px',
-              fontWeight: '700',
-              color: '#0f172a',
-              marginBottom: '4px'
-            }
-          },
-          'TG Nav — Production Rust Engine'
-        ),
-        Text(
-          {
-            style: {
-              fontSize: '13px',
-              color: '#475569',
-              marginBottom: '16px'
-            }
-          },
-          'Connect to your Rust navigation server for 24/7 Telegram sync, road-snapping, and auto-rerouting.'
-        ),
-
-        Section(
-          {
-            style: {
-              backgroundColor: '#ffffff',
-              borderRadius: '12px',
-              padding: '14px',
-              marginBottom: '14px'
+              backgroundColor: '#0a1324',
+              borderRadius: '18px',
+              padding: '18px',
+              marginBottom: '14px',
+              border: '1px solid #1f324d'
             }
           },
           [
-            Text({ style: { fontWeight: '700', fontSize: '15px', marginBottom: '8px' } }, '1. Rust Server Connection'),
-            TextInput({
-              label: 'Server URL (HTTPS recommended)',
-              placeholder: 'https://nav.yourdomain.com',
-              settingsKey: 'rust_server_url',
-              labelStyle: { fontSize: '13px', color: '#334155', marginBottom: '4px' },
-              subStyle: {
-                color: '#0f172a',
-                fontSize: '14px',
-                border: '1px solid #cbd5e1',
-                borderRadius: '8px',
-                padding: '8px'
-              }
-            }),
-            View({ style: { height: '10px' } }),
-            TextInput({
-              label: 'API Key (Bearer token from server .env)',
-              placeholder: 'your-secret-api-key',
-              settingsKey: 'rust_api_key',
-              labelStyle: { fontSize: '13px', color: '#334155', marginBottom: '4px' },
-              subStyle: {
-                color: '#0f172a',
-                fontSize: '14px',
-                border: '1px solid #cbd5e1',
-                borderRadius: '8px',
-                padding: '8px'
-              }
-            })
-          ]
-        ),
-
-        Section(
-          {
-            style: {
-              backgroundColor: '#ffffff',
-              borderRadius: '12px',
-              padding: '14px',
-              marginBottom: '14px'
-            }
-          },
-          [
-            Text({ style: { fontWeight: '700', fontSize: '15px', marginBottom: '8px' } }, '2. Default Travel Mode'),
             View(
               {
                 style: {
                   display: 'flex',
                   flexDirection: 'row',
-                  gap: '8px'
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: '8px'
                 }
               },
               [
-                Button({
-                  label: 'Motorbike',
-                  style: {
-                    flex: 1,
-                    backgroundColor: mode === 'moto' ? '#0284c7' : '#e2e8f0',
-                    color: mode === 'moto' ? '#ffffff' : '#334155',
-                    borderRadius: '8px',
-                    padding: '8px',
-                    fontSize: '13px'
+                Text(
+                  {
+                    style: {
+                      fontSize: '20px',
+                      fontWeight: '700',
+                      color: '#f8fafc'
+                    }
                   },
-                  onClick: () => props.settingsStorage.setItem('travel_mode', 'moto')
-                }),
-                Button({
-                  label: 'Car',
-                  style: {
-                    flex: 1,
-                    backgroundColor: mode === 'driving' ? '#0284c7' : '#e2e8f0',
-                    color: mode === 'driving' ? '#ffffff' : '#334155',
-                    borderRadius: '8px',
-                    padding: '8px',
-                    fontSize: '13px'
+                  'TG Nav Cockpit'
+                ),
+                Text(
+                  {
+                    style: {
+                      fontSize: '12px',
+                      fontWeight: '700',
+                      color: isConfigured ? '#34d399' : '#fbbf24',
+                      backgroundColor: isConfigured ? '#06382b' : '#451a03',
+                      padding: '4px 10px',
+                      borderRadius: '12px'
+                    }
                   },
-                  onClick: () => props.settingsStorage.setItem('travel_mode', 'driving')
-                }),
-                Button({
-                  label: 'Walk',
-                  style: {
-                    flex: 1,
-                    backgroundColor: mode === 'foot' ? '#0284c7' : '#e2e8f0',
-                    color: mode === 'foot' ? '#ffffff' : '#334155',
-                    borderRadius: '8px',
-                    padding: '8px',
-                    fontSize: '13px'
-                  },
-                  onClick: () => props.settingsStorage.setItem('travel_mode', 'foot')
-                })
+                  isConfigured ? '● READY' : '● SETUP'
+                )
               ]
-            )
-          ]
-        ),
-
-        Section(
-          {
-            style: {
-              backgroundColor: '#ffffff',
-              borderRadius: '12px',
-              padding: '14px',
-              marginBottom: '14px'
-            }
-          },
-          [
-            Text({ style: { fontWeight: '700', fontSize: '15px', marginBottom: '8px' } }, '3. Voice Navigation Sound'),
-            View(
-              {
-                style: {
-                  display: 'flex',
-                  flexDirection: 'row',
-                  gap: '8px'
-                }
-              },
-              [
-                Button({
-                  label: 'ไทย (TH)',
-                  style: {
-                    flex: 1,
-                    backgroundColor: voiceLang === 'th' ? '#0284c7' : '#e2e8f0',
-                    color: voiceLang === 'th' ? '#ffffff' : '#334155',
-                    borderRadius: '8px',
-                    padding: '8px',
-                    fontSize: '13px'
-                  },
-                  onClick: () => props.settingsStorage.setItem('voice_lang', 'th')
-                }),
-                Button({
-                  label: 'English (EN)',
-                  style: {
-                    flex: 1,
-                    backgroundColor: voiceLang === 'en' ? '#0284c7' : '#e2e8f0',
-                    color: voiceLang === 'en' ? '#ffffff' : '#334155',
-                    borderRadius: '8px',
-                    padding: '8px',
-                    fontSize: '13px'
-                  },
-                  onClick: () => props.settingsStorage.setItem('voice_lang', 'en')
-                }),
-                Button({
-                  label: 'Muted',
-                  style: {
-                    flex: 1,
-                    backgroundColor: voiceLang === 'off' ? '#ef4444' : '#e2e8f0',
-                    color: voiceLang === 'off' ? '#ffffff' : '#334155',
-                    borderRadius: '8px',
-                    padding: '8px',
-                    fontSize: '13px'
-                  },
-                  onClick: () => props.settingsStorage.setItem('voice_lang', 'off')
-                })
-              ]
-            )
-          ]
-        ),
-
-        Section(
-          {
-            style: {
-              backgroundColor: '#ffffff',
-              borderRadius: '12px',
-              padding: '14px',
-              marginBottom: '14px'
-            }
-          },
-          [
-            Text({ style: { fontWeight: '700', fontSize: '15px', marginBottom: '8px' } }, '4. Quick Add (Local Cache)'),
-            TextInput({
-              label: 'Place Name',
-              placeholder: 'e.g. Uoteru Kohkeaw',
-              value: this.state.manualName,
-              onChange: (val) => {
-                this.state.manualName = val
-              },
-              labelStyle: { fontSize: '13px', color: '#334155', marginBottom: '4px' },
-              subStyle: {
-                color: '#0f172a',
-                fontSize: '14px',
-                border: '1px solid #cbd5e1',
-                borderRadius: '8px',
-                padding: '8px'
-              }
-            }),
-            View({ style: { height: '8px' } }),
-            TextInput({
-              label: 'Coordinates (lat, lng)',
-              placeholder: '7.9519, 98.3381',
-              value: this.state.manualCoords,
-              onChange: (val) => {
-                this.state.manualCoords = val
-              },
-              labelStyle: { fontSize: '13px', color: '#334155', marginBottom: '4px' },
-              subStyle: {
-                color: '#0f172a',
-                fontSize: '14px',
-                border: '1px solid #cbd5e1',
-                borderRadius: '8px',
-                padding: '8px'
-              }
-            }),
-            View({ style: { height: '10px' } }),
-            Button({
-              label: 'Add Destination',
-              style: {
-                backgroundColor: '#0284c7',
-                color: '#ffffff',
-                borderRadius: '8px',
-                padding: '10px 14px',
-                fontWeight: '600'
-              },
-              onClick: () => this.addManualDestination(props)
-            }),
-            this.state.statusMsg
-              ? Text({ style: { color: '#0369a1', fontSize: '12px', marginTop: '6px' } }, this.state.statusMsg)
-              : View({})
-          ]
-        ),
-
-        Section(
-          {
-            style: {
-              backgroundColor: '#ffffff',
-              borderRadius: '12px',
-              padding: '14px'
-            }
-          },
-          [
-            Text(
-              { style: { fontWeight: '700', fontSize: '15px', marginBottom: '6px' } },
-              `Synced Destinations (${destinations.length})`
             ),
             Text(
-              { style: { fontSize: '12px', color: '#64748b' } },
-              'Send pins, links, or coordinates to your Telegram bot anytime. Use /list, /fav <#>, /del <#>, /clear in Telegram.'
+              {
+                style: {
+                  fontSize: '13px',
+                  color: '#94a3b8',
+                  marginBottom: '10px'
+                }
+              },
+              'Amazfit Balance · Rust Navigation Engine with offline route recovery & Telegram live ETA.'
+            ),
+            Text(
+              {
+                style: {
+                  fontSize: '12px',
+                  color: '#38bdf8'
+                }
+              },
+              `Synced places: ${destinations.length} · Mode: ${mode.toUpperCase()} · Voice: ${voiceLang.toUpperCase()}`
             )
           ]
-        )
+        ),
+
+        // 1. Server Connection
+        Section({ style: CARD_STYLE }, [
+          Text({ style: SECTION_TITLE_STYLE }, 'SERVER CONNECTION'),
+          TextInput({
+            label: 'Rust Server URL (HTTPS)',
+            placeholder: 'https://navi.yourdomain.com',
+            settingsKey: 'rust_server_url',
+            labelStyle: INPUT_LABEL_STYLE,
+            subStyle: INPUT_SUB_STYLE
+          }),
+          View({ style: { height: '12px' } }),
+          TextInput({
+            label: 'API Key (Bearer token)',
+            placeholder: 'Your server API_KEY',
+            settingsKey: 'rust_api_key',
+            labelStyle: INPUT_LABEL_STYLE,
+            subStyle: INPUT_SUB_STYLE
+          })
+        ]),
+
+        // 2. Travel Mode
+        Section({ style: CARD_STYLE }, [
+          Text({ style: SECTION_TITLE_STYLE }, 'TRAVEL PROFILE'),
+          View(
+            {
+              style: {
+                display: 'flex',
+                flexDirection: 'row',
+                gap: '8px'
+              }
+            },
+            [
+              Button({
+                label: 'Motorbike',
+                style: pillButtonStyle(mode === 'moto', '#0284c7'),
+                onClick: () => props.settingsStorage.setItem('travel_mode', 'moto')
+              }),
+              Button({
+                label: 'Car',
+                style: pillButtonStyle(mode === 'driving', '#4f46e5'),
+                onClick: () => props.settingsStorage.setItem('travel_mode', 'driving')
+              }),
+              Button({
+                label: 'Walk',
+                style: pillButtonStyle(mode === 'foot', '#059669'),
+                onClick: () => props.settingsStorage.setItem('travel_mode', 'foot')
+              })
+            ]
+          )
+        ]),
+
+        // 3. Voice Guidance
+        Section({ style: CARD_STYLE }, [
+          Text({ style: SECTION_TITLE_STYLE }, 'VOICE GUIDANCE'),
+          View(
+            {
+              style: {
+                display: 'flex',
+                flexDirection: 'row',
+                gap: '8px'
+              }
+            },
+            [
+              Button({
+                label: 'ไทย (TH)',
+                style: pillButtonStyle(voiceLang === 'th', '#059669'),
+                onClick: () => props.settingsStorage.setItem('voice_lang', 'th')
+              }),
+              Button({
+                label: 'English (EN)',
+                style: pillButtonStyle(voiceLang === 'en', '#0284c7'),
+                onClick: () => props.settingsStorage.setItem('voice_lang', 'en')
+              }),
+              Button({
+                label: 'Muted',
+                style: pillButtonStyle(voiceLang === 'off', '#dc2626'),
+                onClick: () => props.settingsStorage.setItem('voice_lang', 'off')
+              })
+            ]
+          )
+        ]),
+
+        // 4. Quick Add Local Destination
+        Section({ style: CARD_STYLE }, [
+          Text({ style: SECTION_TITLE_STYLE }, 'QUICK ADD DESTINATION'),
+          TextInput({
+            label: 'Place Name',
+            placeholder: 'e.g. Central Phuket',
+            value: this.state.manualName,
+            onChange: (val) => {
+              this.state.manualName = val
+            },
+            labelStyle: INPUT_LABEL_STYLE,
+            subStyle: INPUT_SUB_STYLE
+          }),
+          View({ style: { height: '10px' } }),
+          TextInput({
+            label: 'Coordinates (lat, lng)',
+            placeholder: '7.8908, 98.3662',
+            value: this.state.manualCoords,
+            onChange: (val) => {
+              this.state.manualCoords = val
+            },
+            labelStyle: INPUT_LABEL_STYLE,
+            subStyle: INPUT_SUB_STYLE
+          }),
+          View({ style: { height: '12px' } }),
+          Button({
+            label: 'Save to Watch Cache',
+            style: {
+              backgroundColor: '#0284c7',
+              color: '#ffffff',
+              borderRadius: '10px',
+              padding: '11px 16px',
+              fontSize: '14px',
+              fontWeight: '700'
+            },
+            onClick: () => this.addManualDestination(props)
+          }),
+          this.state.statusMsg
+            ? Text(
+                { style: { color: '#0369a1', fontSize: '12px', marginTop: '8px', fontWeight: '600' } },
+                this.state.statusMsg
+              )
+            : View({})
+        ]),
+
+        // 5. Offline Cache & Telegram Bot Reference
+        Section({ style: CARD_STYLE }, [
+          Text({ style: SECTION_TITLE_STYLE }, 'OFFLINE RESILIENCE & TELEGRAM'),
+          Text(
+            {
+              style: {
+                fontSize: '13px',
+                color: offlineRoute ? '#047857' : '#64748b',
+                marginBottom: '8px',
+                fontWeight: offlineRoute ? '600' : '400'
+              }
+            },
+            offlineRoute
+              ? `Offline backup ready: ${offlineRoute.name} (${offlineRoute.stepsCount} turns, ${offlineRoute.pointsCount} pts${
+                  offlineRoute.ageMin != null ? ` · ${offlineRoute.ageMin}m ago` : ''
+                })`
+              : 'No cached route yet — start any trip once to cache route + turns for tunnel recovery.'
+          ),
+          Text(
+            { style: { fontSize: '12px', color: '#475569' } },
+            'Telegram commands: /status (live ETA) · /share (live GPS pin) · /list · /name <#> <label> · /fav <#> · /del <#> · /mode moto|car|walk'
+          )
+        ])
       ]
     )
   }

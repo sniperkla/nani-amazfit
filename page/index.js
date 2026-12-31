@@ -5,11 +5,14 @@ import { Geolocation, Vibrator } from '@zos/sensor'
 import { LocalStorage } from '@zos/storage'
 import { BasePage } from '@zeppos/zml/base-page'
 import { haversineDistance, formatDistance, formatEta } from '../utils/geo'
+import { SCREEN_W, SCREEN_H, MAX_CACHED_FIX_AGE_MS, THEME } from '../utils/map/constants'
 
-const SCREEN_W = 480
 const MODES = ['moto', 'driving', 'foot']
-const MODE_LABELS = { moto: 'MOTO', driving: 'DRIVE', foot: 'WALK' }
-const MAX_CACHED_FIX_AGE_MS = 30 * 24 * 60 * 60 * 1000
+const MODE_META = {
+  moto: { label: 'MOTO', bg: THEME.cyanDeep, border: THEME.cyan, text: THEME.cyan },
+  driving: { label: 'DRIVE', bg: THEME.indigoDeep, border: THEME.indigo, text: THEME.indigoBright },
+  foot: { label: 'WALK', bg: THEME.emeraldDeep, border: THEME.emerald, text: THEME.emeraldBright }
+}
 const storage = new LocalStorage()
 
 function isFreshFix(fix) {
@@ -22,31 +25,40 @@ function isFreshFix(fix) {
   )
 }
 
+function createInitialHomeState() {
+  return {
+    destinations: [],
+    travelMode: 'moto',
+    voiceLang: 'th',
+    syncing: false,
+    gpsFix: null,
+    hasLiveGps: false,
+    lastSyncedFix: null,
+    selectedDeleteId: null,
+    statusText: 'Syncing with server...',
+    widgets: {
+      gpsPillBg: null,
+      gpsPillStroke: null,
+      gpsBadge: null,
+      syncBtn: null,
+      modeRing: null,
+      modeBtn: null,
+      statusLabel: null,
+      listWidgets: []
+    }
+  }
+}
+
 Page(
   BasePage({
-    state: {
-      destinations: [],
-      travelMode: 'moto',
-      voiceLang: 'th',
-      syncing: false,
-      gpsFix: null,
-      hasLiveGps: false,
-      lastSyncedFix: null,
-      selectedDeleteId: null,
-      statusText: 'Syncing with Rust server...',
-      widgets: {
-        gpsBadge: null,
-        syncBtn: null,
-        modeBtn: null,
-        statusLabel: null,
-        listWidgets: []
-      }
-    },
+    state: createInitialHomeState(),
 
     onInit() {
+      this.state = createInitialHomeState()
       this.destroyed = false
       this.gpsPaused = false
       this.holdTimer = null
+      this.lastListRenderKey = ''
       try {
         this.vibrator = new Vibrator()
       } catch (_) {
@@ -56,65 +68,105 @@ Page(
     },
 
     build() {
+      // Deep AMOLED obsidian canvas
+      createWidget(widget.FILL_RECT, {
+        x: 0,
+        y: 0,
+        w: SCREEN_W,
+        h: SCREEN_H,
+        color: THEME.bg
+      })
+
+      // Top circular-safe GPS status capsule (max corner R = 232.8px < 240px)
+      this.state.widgets.gpsPillBg = createWidget(widget.FILL_RECT, {
+        x: 146,
+        y: 22,
+        w: 188,
+        h: 30,
+        radius: 15,
+        color: THEME.surface
+      })
+      this.state.widgets.gpsPillStroke = createWidget(widget.STROKE_RECT, {
+        x: 146,
+        y: 22,
+        w: 188,
+        h: 30,
+        radius: 15,
+        line_width: 1,
+        color: THEME.amber
+      })
+      this.state.widgets.gpsBadge = createWidget(widget.TEXT, {
+        x: 152,
+        y: 22,
+        w: 176,
+        h: 30,
+        color: THEME.amberSoft,
+        text_size: 15,
+        align_h: align.CENTER_H,
+        align_v: align.CENTER_V,
+        text: '● GPS SEARCHING'
+      })
+
+      // Clean brand headline
       createWidget(widget.TEXT, {
         x: 90,
-        y: 28,
+        y: 56,
         w: 300,
-        h: 42,
-        color: 0xffffff,
-        text_size: 32,
+        h: 36,
+        color: THEME.textPrimary,
+        text_size: 28,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text: 'TG NAV'
       })
 
-      this.state.widgets.gpsBadge = createWidget(widget.TEXT, {
-        x: 90,
-        y: 68,
-        w: 300,
-        h: 26,
-        color: 0xf59e0b,
-        text_size: 18,
-        align_h: align.CENTER_H,
-        align_v: align.CENTER_V,
-        text: 'GPS: Searching...'
-      })
-
+      // Primary action dock: Sync button + semantic travel mode pill
       this.state.widgets.syncBtn = createWidget(widget.BUTTON, {
-        x: 56,
-        y: 104,
-        w: 224,
-        h: 58,
-        radius: 29,
-        normal_color: 0x0284c7,
-        press_color: 0x0369a1,
+        x: 48,
+        y: 100,
+        w: 226,
+        h: 56,
+        radius: 28,
+        normal_color: THEME.cyanAction,
+        press_color: THEME.cyanPress,
         color: 0xffffff,
-        text_size: 22,
-        text: 'Refresh List',
+        text_size: 20,
+        text: '↻ Sync Places',
         click_func: () => this.syncNow(true)
       })
 
+      const curMode = MODE_META[this.state.travelMode] || MODE_META.moto
+      this.state.widgets.modeRing = createWidget(widget.STROKE_RECT, {
+        x: 284,
+        y: 98,
+        w: 150,
+        h: 60,
+        radius: 30,
+        line_width: 2,
+        color: curMode.border
+      })
       this.state.widgets.modeBtn = createWidget(widget.BUTTON, {
-        x: 292,
-        y: 104,
-        w: 132,
-        h: 58,
-        radius: 29,
-        normal_color: 0x1e293b,
-        press_color: 0x334155,
-        color: 0x38bdf8,
-        text_size: 22,
-        text: MODE_LABELS[this.state.travelMode] || 'MOTO',
+        x: 286,
+        y: 100,
+        w: 146,
+        h: 56,
+        radius: 28,
+        normal_color: curMode.bg,
+        press_color: THEME.surfaceElevated,
+        color: curMode.text,
+        text_size: 20,
+        text: curMode.label,
         click_func: () => this.cycleTravelMode()
       })
 
+      // Subtle server / cache telemetry bar
       this.state.widgets.statusLabel = createWidget(widget.TEXT, {
         x: 48,
-        y: 170,
+        y: 164,
         w: 384,
-        h: 28,
-        color: 0x94a3b8,
-        text_size: 18,
+        h: 24,
+        color: THEME.textSecondary,
+        text_size: 16,
         align_h: align.CENTER_H,
         align_v: align.CENTER_V,
         text_style: text_style.ELLIPSIS,
@@ -195,11 +247,16 @@ Page(
               }
               const app = getApp()
               if (app && app.globalData) app.globalData.lastFix = this.state.gpsFix
-              if (firstLiveFix && this.state.widgets.gpsBadge) {
-                this.state.widgets.gpsBadge.setProperty(prop.MORE, {
-                  text: 'GPS: Locked',
-                  color: 0x22c55e
-                })
+              if (firstLiveFix) {
+                if (this.state.widgets.gpsPillStroke) {
+                  this.state.widgets.gpsPillStroke.setProperty(prop.COLOR, THEME.emerald)
+                }
+                if (this.state.widgets.gpsBadge) {
+                  this.state.widgets.gpsBadge.setProperty(prop.MORE, {
+                    text: '● GPS LOCKED',
+                    color: THEME.emeraldBright
+                  })
+                }
               }
               if (firstLiveFix || movedFar) {
                 this.state.lastSyncedFix = { lat, lng }
@@ -215,10 +272,13 @@ Page(
       } catch (_) {}
     },
 
-    setStatus(msg) {
+    setStatus(msg, color) {
       this.state.statusText = msg
       if (this.state.widgets.statusLabel) {
-        this.state.widgets.statusLabel.setProperty(prop.TEXT, msg)
+        this.state.widgets.statusLabel.setProperty(prop.MORE, {
+          text: msg,
+          color: color || THEME.textSecondary
+        })
       }
     },
 
@@ -239,12 +299,12 @@ Page(
           this.state.syncing = false
           if (this.destroyed) return
           if (this.state.widgets.syncBtn) {
-            this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Refresh List')
+            this.state.widgets.syncBtn.setProperty(prop.TEXT, '↻ Sync Places')
           }
 
           if (!res || !res.ok) {
             const msg = (res && res.message) || 'Check Rust Server URL in Settings'
-            this.setStatus(msg)
+            this.setStatus(msg, THEME.amber)
             if (showFeedback) showToast({ content: msg })
             return
           }
@@ -260,9 +320,10 @@ Page(
           this.saveCachedDestinations()
 
           if (this.gpsPaused) return
-          const tag = res.backend === 'rust' ? 'Rust OK' : 'Local'
-          const msg = `${tag} · ${this.state.destinations.length} places`
-          this.setStatus(msg)
+          const tag = res.backend === 'rust' ? 'Live' : 'Local'
+          const count = this.state.destinations.length
+          const msg = `● ${tag} · ${count} ${count === 1 ? 'place' : 'places'}`
+          this.setStatus(msg, THEME.emeraldBright)
           if (showFeedback) showToast({ content: msg })
           this.renderList()
         })
@@ -270,9 +331,9 @@ Page(
           this.state.syncing = false
           if (this.destroyed || this.gpsPaused) return
           if (this.state.widgets.syncBtn) {
-            this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Refresh List')
+            this.state.widgets.syncBtn.setProperty(prop.TEXT, '↻ Sync Places')
           }
-          this.setStatus(`Offline cache (${this.state.destinations.length})`)
+          this.setStatus(`● Offline cache · ${this.state.destinations.length} places`, THEME.amber)
           if (showFeedback) showToast({ content: 'Open Zepp app on phone' })
         })
     },
@@ -293,11 +354,16 @@ Page(
     },
 
     updateModeButton() {
+      const meta = MODE_META[this.state.travelMode] || MODE_META.moto
+      if (this.state.widgets.modeRing) {
+        this.state.widgets.modeRing.setProperty(prop.COLOR, meta.border)
+      }
       if (this.state.widgets.modeBtn) {
-        this.state.widgets.modeBtn.setProperty(
-          prop.TEXT,
-          MODE_LABELS[this.state.travelMode] || 'MOTO'
-        )
+        this.state.widgets.modeBtn.setProperty(prop.MORE, {
+          normal_color: meta.bg,
+          color: meta.text
+        })
+        this.state.widgets.modeBtn.setProperty(prop.TEXT, meta.label)
       }
     },
 
@@ -348,7 +414,7 @@ Page(
         (d) => d && String(d.id) !== targetId
       )
       this.saveCachedDestinations()
-      this.setStatus(`Deleted · ${this.state.destinations.length} places`)
+      this.setStatus(`Deleted · ${this.state.destinations.length} places`, THEME.textSecondary)
       this.renderList()
       showToast({ content: `Deleted ${targetName}` })
 
@@ -403,34 +469,54 @@ Page(
       if (!list || list.length === 0) {
         added.push(
           createWidget(widget.FILL_RECT, {
-            x: 48,
-            y: 212,
-            w: 384,
-            h: 150,
-            radius: 20,
-            color: 0x111827
-          })
-        )
-        added.push(
+            x: 42,
+            y: 202,
+            w: 396,
+            h: 164,
+            radius: 26,
+            color: THEME.surface
+          }),
+          createWidget(widget.STROKE_RECT, {
+            x: 42,
+            y: 202,
+            w: 396,
+            h: 164,
+            radius: 26,
+            line_width: 2,
+            color: THEME.border
+          }),
           createWidget(widget.TEXT, {
-            x: 68,
-            y: 230,
-            w: 344,
-            h: 114,
-            color: 0x94a3b8,
-            text_size: 20,
+            x: 64,
+            y: 218,
+            w: 352,
+            h: 32,
+            color: THEME.textPrimary,
+            text_size: 22,
+            align_h: align.CENTER_H,
+            align_v: align.CENTER_V,
+            text: 'No destinations yet'
+          }),
+          createWidget(widget.TEXT, {
+            x: 64,
+            y: 254,
+            w: 352,
+            h: 96,
+            color: THEME.textSecondary,
+            text_size: 18,
             align_h: align.CENTER_H,
             align_v: align.CENTER_V,
             text_style: text_style.WRAP,
-            text: 'Send a pin, Google Maps link, or "lat, lng" to your Telegram bot, then tap Refresh.'
+            text: 'Send a pin, Google Maps link, or place name to your Telegram bot, then tap Sync.'
           })
         )
         this.state.widgets.listWidgets = added
         return
       }
 
-      const startY = 208
-      const cardH = 94
+      const startY = 198
+      const cardX = 36
+      const cardW = SCREEN_W - 72
+      const cardH = 96
       const gap = 12
 
       for (let i = 0; i < list.length; i++) {
@@ -442,64 +528,71 @@ Page(
 
         if (isDeleteSelected) {
           const bg = createWidget(widget.FILL_RECT, {
-            x: 44,
+            x: cardX,
             y,
-            w: SCREEN_W - 88,
+            w: cardW,
             h: cardH,
-            radius: 22,
-            color: 0x450a0a
+            radius: 24,
+            color: THEME.crimsonDeep
           })
-
+          const stroke = createWidget(widget.STROKE_RECT, {
+            x: cardX,
+            y,
+            w: cardW,
+            h: cardH,
+            radius: 24,
+            line_width: 2,
+            color: THEME.crimson
+          })
           const prompt = createWidget(widget.TEXT, {
-            x: 62,
+            x: cardX + 18,
             y: y + 8,
-            w: SCREEN_W - 124,
+            w: cardW - 36,
             h: 30,
             color: 0xfef08a,
-            text_size: 20,
+            text_size: 19,
             align_h: align.CENTER_H,
             align_v: align.CENTER_V,
             text_style: text_style.ELLIPSIS,
             text: `Remove ${dest.name || 'place'}?`
           })
-
           const cancelBtn = createWidget(widget.BUTTON, {
-            x: 60,
-            y: y + 42,
-            w: 170,
-            h: 44,
-            radius: 22,
-            normal_color: 0x334155,
-            press_color: 0x475569,
-            color: 0xffffff,
-            text_size: 20,
-            text: 'Cancel',
+            x: cardX + 16,
+            y: y + 44,
+            w: 180,
+            h: 42,
+            radius: 21,
+            normal_color: THEME.surfaceElevated,
+            press_color: THEME.border,
+            color: THEME.textPrimary,
+            text_size: 19,
+            text: 'Keep',
             click_func: () => {
               this.state.selectedDeleteId = null
               this.renderList()
             }
           })
-
           const delBtn = createWidget(widget.BUTTON, {
-            x: 250,
-            y: y + 42,
-            w: 170,
-            h: 44,
-            radius: 22,
-            normal_color: 0xdc2626,
+            x: cardX + cardW - 196,
+            y: y + 44,
+            w: 180,
+            h: 42,
+            radius: 21,
+            normal_color: THEME.crimsonDark,
             press_color: 0xb91c1c,
             color: 0xffffff,
-            text_size: 20,
+            text_size: 19,
             text: 'Delete',
             click_func: () => this.deleteDestination(dest)
           })
 
-          added.push(bg, prompt, cancelBtn, delBtn)
+          added.push(bg, stroke, prompt, cancelBtn, delBtn)
           continue
         }
 
+        const hasRoad = typeof dest.road_distance_m === 'number' && dest.road_distance_m >= 0
         let subText = `${dest.lat.toFixed(4)}, ${dest.lng.toFixed(4)}`
-        if (typeof dest.road_distance_m === 'number' && dest.road_distance_m >= 0) {
+        if (hasRoad) {
           const etaPart =
             typeof dest.road_duration_s === 'number' && dest.road_duration_s > 0
               ? ` · ${formatEta(dest.road_duration_s)}`
@@ -515,59 +608,73 @@ Page(
           subText = `~${formatDistance(dist)} air · ${dest.source || 'TG'}`
         }
 
-        const displayName = dest.favorite ? `★ ${dest.name}` : dest.name
+        const isFav = Boolean(dest.favorite)
+        const displayName = isFav ? `★ ${dest.name}` : dest.name
 
         const bg = createWidget(widget.FILL_RECT, {
-          x: 44,
+          x: cardX,
           y,
-          w: SCREEN_W - 88,
+          w: cardW,
           h: cardH,
-          radius: 22,
-          color: 0x1e293b
+          radius: 24,
+          color: THEME.surface
         })
-
+        const stroke = createWidget(widget.STROKE_RECT, {
+          x: cardX,
+          y,
+          w: cardW,
+          h: cardH,
+          radius: 24,
+          line_width: 2,
+          color: isFav ? 0x78350f : THEME.border
+        })
+        const accent = createWidget(widget.FILL_RECT, {
+          x: cardX + 12,
+          y: y + 20,
+          w: 5,
+          h: 56,
+          radius: 3,
+          color: isFav ? THEME.amberSoft : THEME.cyan
+        })
         const title = createWidget(widget.TEXT, {
-          x: 66,
+          x: cardX + 28,
           y: y + 14,
-          w: SCREEN_W - 156,
+          w: cardW - 76,
           h: 36,
-          color: dest.favorite ? 0xfbbf24 : 0xffffff,
-          text_size: 26,
+          color: isFav ? 0xfef3c7 : THEME.textPrimary,
+          text_size: 24,
           align_h: align.LEFT,
           align_v: align.CENTER_V,
           text_style: text_style.ELLIPSIS,
           text: displayName || 'Destination'
         })
-
         const subtitle = createWidget(widget.TEXT, {
-          x: 66,
+          x: cardX + 28,
           y: y + 54,
-          w: SCREEN_W - 156,
-          h: 28,
-          color: 0x38bdf8,
-          text_size: 20,
+          w: cardW - 76,
+          h: 26,
+          color: hasRoad ? THEME.cyan : THEME.textSecondary,
+          text_size: 18,
           align_h: align.LEFT,
           align_v: align.CENTER_V,
           text_style: text_style.ELLIPSIS,
           text: subText
         })
-
-        const arrow = createWidget(widget.TEXT, {
-          x: SCREEN_W - 88,
+        const chevron = createWidget(widget.TEXT, {
+          x: cardX + cardW - 42,
           y: y + 26,
-          w: 32,
-          h: 42,
-          color: 0x64748b,
+          w: 28,
+          h: 44,
+          color: THEME.textMuted,
           text_size: 30,
           align_h: align.CENTER_H,
           align_v: align.CENTER_V,
-          text: '>'
+          text: '›'
         })
-
         const hit = createWidget(widget.IMG, {
-          x: 44,
+          x: cardX,
           y,
-          w: SCREEN_W - 88,
+          w: cardW,
           h: cardH,
           src: ''
         })
@@ -603,7 +710,7 @@ Page(
           this.openDestination(dest)
         })
 
-        added.push(bg, title, subtitle, arrow, hit)
+        added.push(bg, stroke, accent, title, subtitle, chevron, hit)
       }
 
       const bottomY = startY + list.length * (cardH + gap) + 12
@@ -612,8 +719,8 @@ Page(
           x: 0,
           y: bottomY,
           w: SCREEN_W,
-          h: 72,
-          color: 0x000000
+          h: 84,
+          color: THEME.bg
         })
       )
 

@@ -28,6 +28,55 @@ export const MAX_CACHED_TILE_AGE_MS = 24 * 60 * 60 * 1000
 export const MAX_CACHED_ROUTE_AGE_MS = 6 * 60 * 60 * 1000
 export const MAX_TILE_CACHE_ENTRIES = 16
 
+// Unified Obsidian Cockpit design tokens (shared by Home, Map HUD, and Vector Radar)
+export const THEME = {
+  bg: 0x050914,
+  surface: 0x0a1324,
+  surfaceElevated: 0x0f1c33,
+  surfaceMuted: 0x152238,
+  border: 0x1f324d,
+  borderSubtle: 0x17253b,
+  textPrimary: 0xf8fafc,
+  textSecondary: 0x94a3b8,
+  textMuted: 0x64748b,
+  cyan: 0x00d4ff,
+  cyanDeep: 0x0c2842,
+  cyanAction: 0x0284c7,
+  cyanPress: 0x0369a1,
+  emerald: 0x10b981,
+  emeraldBright: 0x34d399,
+  emeraldDeep: 0x06382b,
+  amber: 0xf59e0b,
+  amberSoft: 0xfbbf24,
+  amberDeep: 0x451a03,
+  indigo: 0x818cf8,
+  indigoBright: 0xc7d2fe,
+  indigoDeep: 0x26236b,
+  crimson: 0xef4444,
+  crimsonDark: 0xdc2626,
+  crimsonDeep: 0x450a0a
+}
+
+export function formatArrivalClock(remDurS) {
+  if (typeof remDurS !== 'number' || isNaN(remDurS) || remDurS < 0) return ''
+  try {
+    const dt = new Date(Date.now() + Math.round(remDurS) * 1000)
+    const h = dt.getHours()
+    const m = dt.getMinutes()
+    if (isNaN(h) || isNaN(m)) return ''
+    return `${h < 10 ? '0' : ''}${h}:${m < 10 ? '0' : ''}${m}`
+  } catch (_) {
+    return ''
+  }
+}
+
+export function speedGaugeColor(kmh) {
+  if (kmh >= 100) return THEME.crimson
+  if (kmh >= 80) return THEME.amber
+  if (kmh >= 50) return THEME.emerald
+  return THEME.cyan
+}
+
 export function isFreshFix(fix) {
   return Boolean(
     fix &&
@@ -235,6 +284,8 @@ export function createInitialMapState() {
     lastSyncRemDistM: null,
     lastSyncStepDistM: null,
     lastSyncEtaS: null,
+    lastLiveEtaS: null,
+    lastLiveRemDistM: null,
     lastHudArrow: '↑',
     lastHudDist: 'Routing...',
     lastHudRoad: '',

@@ -24,6 +24,7 @@ import {
   VOICE_MODES,
   VOICE_LABELS,
   MAX_CACHED_ROUTE_AGE_MS,
+  THEME,
   angleDiffDeg,
   round5,
   destKeyFor,
@@ -165,10 +166,16 @@ export const navMethods = {
       if (app && app.globalData) app.globalData.voiceLang = next
     } catch (_) {}
 
+    if (this.state.widgets.voiceRing) {
+      this.state.widgets.voiceRing.setProperty(
+        prop.COLOR,
+        next === 'off' ? THEME.border : THEME.emerald
+      )
+    }
     if (this.state.widgets.voiceBtn) {
       this.state.widgets.voiceBtn.setProperty(prop.MORE, {
-        normal_color: 0x0b1220,
-        color: next === 'off' ? 0x64748b : 0x34d399
+        normal_color: THEME.surface,
+        color: next === 'off' ? THEME.textMuted : THEME.emeraldBright
       })
       this.state.widgets.voiceBtn.setProperty(prop.TEXT, VOICE_LABELS[next])
     }
@@ -445,12 +452,16 @@ export const navMethods = {
     const runOfflineEngine =
       this.state.offlineMode || (!this.state.sessionId && this.state.routeSteps.length > 0)
 
+    this.state.lastLiveRemDistM = liveRemM
+    this.state.lastLiveEtaS = liveEtaS
+
     if (runOfflineEngine && snap.offRouteM < 85) {
       const nextBottomTxt = `${formatDistance(liveRemM)} · ${formatEta(liveEtaS)}`
       if (nextBottomTxt !== this.state.lastBottomMainText) {
         this.setBottomMain(nextBottomTxt)
       }
       this.updateOfflineTurnGuidance(lat, lng, liveRemM, liveEtaS)
+      this.updateBottomSub()
       return
     }
 
@@ -485,6 +496,7 @@ export const navMethods = {
         this.setBottomMain(nextBottomTxt)
       }
       this.updateHalfScreenTurnHud()
+      this.updateBottomSub()
     }
   },
 
@@ -953,6 +965,8 @@ export const navMethods = {
           typeof res.remaining_distance_m === 'number' ? res.remaining_distance_m : null
         this.state.lastSyncEtaS =
           typeof res.remaining_duration_s === 'number' ? res.remaining_duration_s : null
+        this.state.lastLiveRemDistM = this.state.lastSyncRemDistM
+        this.state.lastLiveEtaS = this.state.lastSyncEtaS
 
         if (res.arrived) {
           this.setWrongWayAlert(false)
