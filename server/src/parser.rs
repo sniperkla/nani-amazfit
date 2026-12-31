@@ -17,14 +17,28 @@ fn url_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap())
 }
 
+fn exact_pin_3d4d_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)").unwrap())
+}
+
+fn dms_coord_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(\d{1,2})°\s*(\d{1,2})'\s*(\d{1,2}(?:\.\d+)?)"\s*([NS])[\s,+]+(\d{1,3})°\s*(\d{1,2})'\s*(\d{1,2}(?:\.\d+)?)"\s*([EW])"#)
+            .unwrap()
+    })
+}
+
 fn coord_patterns() -> &'static [Regex] {
     static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATS.get_or_init(|| {
         vec![
-            Regex::new(r"@(-?\d+\.\d+),(-?\d+\.\d+)").unwrap(),
+            // Exact pin coordinates first (never let @ viewport center override the actual pin)
             Regex::new(r"(?i)[?&](?:q|query|ll|center|destination|daddr|sll)=(-?\d+\.\d+)(?:%2C|,)\s*(-?\d+\.\d+)").unwrap(),
-            Regex::new(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)").unwrap(),
             Regex::new(r"(?i)/maps/search/(-?\d+\.\d+)(?:%2C|,)\+?(-?\d+\.\d+)").unwrap(),
+            // Viewport center fallback only when no exact pin coordinate exists
+            Regex::new(r"@(-?\d+\.\d+),(-?\d+\.\d+)").unwrap(),
         ]
     })
 }
@@ -35,8 +49,14 @@ fn html_pin_coord_patterns() -> &'static [Regex] {
         vec![
             Regex::new(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)").unwrap(),
             Regex::new(r"\[null,null,(-?\d+\.\d+),(-?\d+\.\d+)\]").unwrap(),
+            Regex::new(r"@(-?\d+\.\d+),(-?\d+\.\d+)").unwrap(),
         ]
     })
+}
+
+fn continue_param_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)[?&]continue=([^&]+)").unwrap())
 }
 
 fn trailing_postal_regex() -> &'static Regex {
@@ -59,18 +79,50 @@ fn plain_coord_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(-?\d{1,2}\.\d{3,})\s*[,\s]\s*(-?\d{1,3}\.\d{3,})").unwrap())
 }
 
+fn parse_dms_coords(text: &str) -> Option<(f64, f64)> {
+    let caps = dms_coord_regex().captures(text)?;
+    let lat_d: f64 = caps.get(1)?.as_str().parse().ok()?;
+    let lat_m: f64 = caps.get(2)?.as_str().parse().ok()?;
+    let lat_s: f64 = caps.get(3)?.as_str().parse().ok()?;
+    let lat_hemi = caps.get(4)?.as_str();
+    let lng_d: f64 = caps.get(5)?.as_str().parse().ok()?;
+    let lng_m: f64 = caps.get(6)?.as_str().parse().ok()?;
+    let lng_s: f64 = caps.get(7)?.as_str().parse().ok()?;
+    let lng_hemi = caps.get(8)?.as_str();
+
+    let mut lat = lat_d + lat_m / 60.0 + lat_s / 3600.0;
+    if lat_hemi.eq_ignore_ascii_case("S") {
+        lat = -lat;
+    }
+    let mut lng = lng_d + lng_m / 60.0 + lng_s / 3600.0;
+    if lng_hemi.eq_ignore_ascii_case("W") {
+        lng = -lng;
+    }
+    if is_valid_coord(lat, lng) {
+        Some((lat, lng))
+    } else {
+        None
+    }
+}
+
 pub fn extract_place_name_from_url(url_str: &str) -> Option<String> {
     if let Some(caps) = place_name_regex().captures(url_str) {
         let raw = caps.get(1)?.as_str();
         let clean = percent_decode_basic(raw).replace('+', " ").trim().to_string();
-        if !clean.is_empty() && !plain_coord_regex().is_match(&clean) {
+        if !clean.is_empty()
+            && !plain_coord_regex().is_match(&clean)
+            && !dms_coord_regex().is_match(&clean)
+        {
             return Some(clean);
         }
     }
     if let Some(caps) = query_name_regex().captures(url_str) {
         let raw = caps.get(1)?.as_str();
         let clean = percent_decode_basic(raw).replace('+', " ").trim().to_string();
-        if !clean.is_empty() && !plain_coord_regex().is_match(&clean) {
+        if !clean.is_empty()
+            && !plain_coord_regex().is_match(&clean)
+            && !dms_coord_regex().is_match(&clean)
+        {
             return Some(clean);
         }
     }
@@ -78,13 +130,44 @@ pub fn extract_place_name_from_url(url_str: &str) -> Option<String> {
 }
 
 pub fn extract_coords_from_url(url_str: &str) -> Option<ParsedLocation> {
+    let decoded = percent_decode_basic(url_str);
+    let name = extract_place_name_from_url(url_str).unwrap_or_else(|| "Map Pin".to_string());
+
+    // 1. Prefer the last !3d<lat>!4d<lng> pin (exact destination pin, not @ camera center)
+    for candidate in [url_str, decoded.as_str()] {
+        if let Some(caps) = exact_pin_3d4d_regex().captures_iter(candidate).last() {
+            if let (Ok(lat), Ok(lng)) = (
+                caps.get(1).map(|m| m.as_str()).unwrap_or("").parse::<f64>(),
+                caps.get(2).map(|m| m.as_str()).unwrap_or("").parse::<f64>(),
+            ) {
+                if is_valid_coord(lat, lng) {
+                    return Some(ParsedLocation {
+                        name,
+                        lat,
+                        lng,
+                        source: "MAP",
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Check DMS coordinates in /maps/place/7°52'51.0"N+98°22'23.2"E/ before falling back to @ viewport
+    if let Some((lat, lng)) = parse_dms_coords(&decoded) {
+        return Some(ParsedLocation {
+            name,
+            lat,
+            lng,
+            source: "MAP",
+        });
+    }
+
+    // 3. Query params (?q=lat,lng) then @lat,lng viewport fallback
     for pat in coord_patterns() {
-        if let Some(caps) = pat.captures(url_str) {
+        if let Some(caps) = pat.captures(url_str).or_else(|| pat.captures(&decoded)) {
             let lat: f64 = caps.get(1)?.as_str().parse().ok()?;
             let lng: f64 = caps.get(2)?.as_str().parse().ok()?;
             if is_valid_coord(lat, lng) {
-                let name = extract_place_name_from_url(url_str)
-                    .unwrap_or_else(|| "Map Pin".to_string());
                 return Some(ParsedLocation {
                     name,
                     lat,
@@ -166,40 +249,128 @@ async fn geocode_with_fallback(client: &Client, query: &str) -> Option<ParsedLoc
     None
 }
 
-async fn resolve_map_url(client: &Client, link: &str) -> Option<ParsedLocation> {
-    let place_hint = extract_place_name_from_url(link);
+fn resolve_relative_url(base: &str, location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.to_string();
+    }
+    if location.starts_with("//") {
+        return format!("https:{}", location);
+    }
+    if let Some(scheme_end) = base.find("://") {
+        let after_scheme = &base[(scheme_end + 3)..];
+        let host_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let origin = &base[..(scheme_end + 3 + host_end)];
+        if location.starts_with('/') {
+            return format!("{}{}", origin, location);
+        }
+        return format!("{}/{}", origin, location);
+    }
+    location.to_string()
+}
 
-    // Use minimal Mozilla/5.0 UA so shortlinks return an immediate 302 redirect
-    let resp = client
+fn unwrap_consent_continue_url(url_str: &str) -> Option<String> {
+    if !url_str.contains("consent.google.") {
+        return None;
+    }
+    let caps = continue_param_regex().captures(url_str)?;
+    let raw = caps.get(1)?.as_str();
+    let decoded = percent_decode_basic(raw);
+    if decoded.starts_with("http://") || decoded.starts_with("https://") {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+
+async fn resolve_map_url(client: &Client, link: &str) -> Option<ParsedLocation> {
+    let mut place_hint = extract_place_name_from_url(link);
+    let no_redir = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok();
+
+    // Walk redirects hop-by-hop so maps.app.goo.gl 302 Location headers are parsed immediately
+    // before Google can redirect cloud IPs to a consent wall or heavy JS page.
+    if let Some(step_client) = no_redir {
+        let mut current = link.to_string();
+        for _ in 0..6 {
+            if let Some(unwrapped) = unwrap_consent_continue_url(&current) {
+                current = unwrapped;
+            }
+            if let Some(mut loc) = extract_coords_from_url(&current) {
+                if loc.name == "Map Pin" {
+                    if let Some(hint) = place_hint.or_else(|| extract_place_name_from_url(&current)) {
+                        loc.name = title_case_if_lower(&hint);
+                    }
+                }
+                return Some(loc);
+            }
+            if place_hint.is_none() {
+                place_hint = extract_place_name_from_url(&current);
+            }
+
+            let resp = match step_client
+                .get(&current)
+                .header("User-Agent", "Mozilla/5.0")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => break,
+            };
+
+            if resp.status().is_redirection() {
+                if let Some(loc_hdr) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let next_url = resolve_relative_url(&current, loc_hdr.trim());
+                    current = unwrap_consent_continue_url(&next_url).unwrap_or(next_url);
+                    continue;
+                }
+                break;
+            }
+
+            if let Ok(body) = resp.text().await {
+                if let Some(loc) = extract_pin_coords_from_html(&body, place_hint.clone()) {
+                    return Some(loc);
+                }
+            }
+            break;
+        }
+    }
+
+    // Final fallback: let default client follow redirects and inspect body / geocode hint
+    if let Ok(r) = client
         .get(link)
         .header("User-Agent", "Mozilla/5.0")
         .header("Accept-Language", "en-US,en;q=0.9")
         .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
         .send()
         .await
-        .ok();
-
-    if let Some(r) = resp {
+    {
         let final_url = r.url().to_string();
-        if let Some(mut loc) = extract_coords_from_url(&final_url) {
+        let effective_url = unwrap_consent_continue_url(&final_url).unwrap_or(final_url);
+        if let Some(mut loc) = extract_coords_from_url(&effective_url) {
             if loc.name == "Map Pin" {
-                if let Some(hint) = place_hint.or_else(|| extract_place_name_from_url(&final_url)) {
+                if let Some(hint) = place_hint.or_else(|| extract_place_name_from_url(&effective_url)) {
                     loc.name = title_case_if_lower(&hint);
                 }
             }
             return Some(loc);
         }
-
         let final_hint = place_hint
             .clone()
-            .or_else(|| extract_place_name_from_url(&final_url));
-
+            .or_else(|| extract_place_name_from_url(&effective_url));
         if let Ok(body) = r.text().await {
             if let Some(loc) = extract_pin_coords_from_html(&body, final_hint.clone()) {
                 return Some(loc);
             }
         }
-
         if let Some(hint) = final_hint {
             if let Some(mut loc) = geocode_with_fallback(client, &hint).await {
                 loc.name = title_case_if_lower(&hint);
@@ -362,22 +533,27 @@ pub async fn parse_user_text(client: &Client, text: &str) -> Option<ParsedLocati
     }
 
     if let Some(m) = url_regex().find(trimmed) {
-        let link = m.as_str();
+        let raw_link = m.as_str();
+        let link = raw_link.trim_end_matches(&[',', '.', ')', ']', ';', '"', '\''][..]);
         let mut parsed = extract_coords_from_url(link);
         if parsed.is_none()
             && (link.contains("google.com/maps")
                 || link.contains("maps.google.")
                 || link.contains("maps.app.goo.gl")
                 || link.contains("goo.gl/maps")
+                || link.contains("g.co/kgs")
                 || link.contains("maps.apple.com"))
         {
             parsed = resolve_map_url(client, link).await;
         }
         if let Some(mut loc) = parsed {
-            let label = trimmed.replace(link, "").trim().to_string();
+            let label = trimmed.replace(raw_link, "").trim().to_string();
             if !label.is_empty() {
                 loc.name = label;
-            } else if loc.name == "Map Pin" || plain_coord_regex().is_match(&loc.name) {
+            } else if loc.name == "Map Pin"
+                || plain_coord_regex().is_match(&loc.name)
+                || dms_coord_regex().is_match(&loc.name)
+            {
                 if let Some(resolved) = reverse_geocode_name(client, loc.lat, loc.lng).await {
                     loc.name = resolved;
                 }

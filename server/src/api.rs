@@ -396,7 +396,7 @@ async fn nav_update(
         rem_dist_m / speed
     };
 
-    let next_step = pick_next_step(snapped_lat, snapped_lng, &route.steps);
+    let next_step = pick_next_step(snapped_lat, snapped_lng, rem_dist_m, &route.full_points, &route.steps);
     let bearing = bearing_deg(snapped_lat, snapped_lng, dest_lat, dest_lng).round() as i64;
 
     let voice_lang = normalize_lang(req.lang.as_deref().unwrap_or("th"));
@@ -475,7 +475,13 @@ async fn nav_update(
     }))
 }
 
-fn pick_next_step(lat: f64, lng: f64, steps: &[RouteStep]) -> Option<NextTurnInfo> {
+fn pick_next_step(
+    lat: f64,
+    lng: f64,
+    user_rem_m: f64,
+    full_points: &[[f64; 2]],
+    steps: &[RouteStep],
+) -> Option<NextTurnInfo> {
     if steps.is_empty() {
         return None;
     }
@@ -485,29 +491,41 @@ fn pick_next_step(lat: f64, lng: f64, steps: &[RouteStep]) -> Option<NextTurnInf
             r#type: s.r#type.clone(),
             r#mod: s.r#mod.clone(),
             name: s.name.clone(),
-            distance_m: haversine_m(lat, lng, s.lat, s.lng).round() as i64,
+            distance_m: user_rem_m.max(0.0).round() as i64,
         });
     }
 
-    let mut best_idx = 1usize;
-    let mut best_dist = f64::INFINITY;
-    for (i, st) in steps.iter().enumerate().skip(1) {
-        let d = haversine_m(lat, lng, st.lat, st.lng);
-        if d < best_dist {
-            best_dist = d;
-            best_idx = i;
+    // Select the first upcoming step strictly ahead of the user along the route polyline
+    // (prevents snapping backward to a turn the user already passed).
+    if full_points.len() >= 2 {
+        let mut best_ahead: Option<(usize, f64)> = None;
+        for (i, st) in steps.iter().enumerate().skip(1) {
+            if let Some(snap) = snap_to_polyline(st.lat, st.lng, full_points) {
+                let road_dist = user_rem_m - snap.remaining_distance_m;
+                if road_dist >= 15.0 {
+                    if best_ahead.map(|(_, d)| road_dist < d).unwrap_or(true) {
+                        best_ahead = Some((i, road_dist));
+                    }
+                }
+            }
+        }
+        if let Some((idx, road_dist)) = best_ahead {
+            let st = &steps[idx];
+            return Some(NextTurnInfo {
+                r#type: st.r#type.clone(),
+                r#mod: st.r#mod.clone(),
+                name: st.name.clone(),
+                distance_m: road_dist.round() as i64,
+            });
         }
     }
-    if best_dist < 22.0 && best_idx + 1 < steps.len() {
-        best_idx += 1;
-        best_dist = haversine_m(lat, lng, steps[best_idx].lat, steps[best_idx].lng);
-    }
-    let st = &steps[best_idx];
+
+    let last = &steps[steps.len() - 1];
     Some(NextTurnInfo {
-        r#type: st.r#type.clone(),
-        r#mod: st.r#mod.clone(),
-        name: st.name.clone(),
-        distance_m: best_dist.round() as i64,
+        r#type: last.r#type.clone(),
+        r#mod: last.r#mod.clone(),
+        name: last.name.clone(),
+        distance_m: haversine_m(lat, lng, last.lat, last.lng).round() as i64,
     })
 }
 

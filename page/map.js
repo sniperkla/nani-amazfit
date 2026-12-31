@@ -122,6 +122,8 @@ Page(
       nextStepDistM: 9999,
       offRouteM: 0,
       gpsMoveBearing: null,
+      courseAnchorFix: null,
+      lastGpsMoveTs: 0,
       wrongWayAlert: false,
       wrongWayStreak: 0,
       wrongWayMutedUntil: 0,
@@ -855,18 +857,38 @@ Page(
     getRouteLookAheadBearing(fix) {
       const pts = this.state.routePoints
       if (pts && pts.length >= 2) {
-        const start = Math.max(0, Math.min(this.state.traveledIdx || 0, pts.length - 1))
+        // traveledIdx is the start vertex of the current segment (behind the user);
+        // always look ahead starting from traveledIdx + 1 so bearing never flips 180 deg backward.
+        const start = Math.max(1, Math.min((this.state.traveledIdx || 0) + 1, pts.length - 1))
         for (let i = start; i < pts.length; i++) {
           const d = haversineDistance(fix.lat, fix.lng, pts[i][0], pts[i][1])
           if (d >= 35) {
             return bearingDegrees(fix.lat, fix.lng, pts[i][0], pts[i][1])
           }
         }
+        const lastPt = pts[pts.length - 1]
+        if (haversineDistance(fix.lat, fix.lng, lastPt[0], lastPt[1]) >= 3) {
+          return bearingDegrees(fix.lat, fix.lng, lastPt[0], lastPt[1])
+        }
       }
       if (this.state.dest && typeof this.state.dest.lat === 'number') {
         return bearingDegrees(fix.lat, fix.lng, this.state.dest.lat, this.state.dest.lng)
       }
       return this.state.headingDeg || 0
+    },
+
+    getNavHeading(lookBrg) {
+      const now = Date.now()
+      if (
+        typeof this.state.gpsMoveBearing === 'number' &&
+        (this.state.speedKmh >= 4 || now - this.state.lastGpsMoveTs <= 15000)
+      ) {
+        return this.state.gpsMoveBearing
+      }
+      if (this.state.compassReady) {
+        return this.state.headingDeg || 0
+      }
+      return typeof lookBrg === 'number' ? lookBrg : this.state.headingDeg || 0
     },
 
     computeAutoDriveZoomIdx() {
@@ -1088,12 +1110,13 @@ Page(
         centerFix = offsetCoord(liveFix.lat, liveFix.lng, lookAheadM, lookBrg)
       }
 
+      const navHeading = Math.round(this.getNavHeading(lookBrg))
       const reqHeading = this.state.overviewMode
         ? 0
         : this.state.freePan
           ? Math.round(this.state.panHeading || 0)
           : this.state.headingUp || useTilt
-            ? Math.round(this.state.compassReady ? this.state.headingDeg || 0 : lookBrg)
+            ? navHeading
             : 0
       this.state.mapReqSeq += 1
       const reqSeq = this.state.mapReqSeq
@@ -1122,9 +1145,7 @@ Page(
       if (liveFix) {
         reqParams.user_lat = liveFix.lat
         reqParams.user_lng = liveFix.lng
-        reqParams.user_heading = Math.round(
-          this.state.compassReady ? this.state.headingDeg || 0 : lookBrg
-        )
+        reqParams.user_heading = navHeading
       }
       if (destObj) {
         reqParams.dest_lat = destObj.lat
@@ -1307,17 +1328,30 @@ Page(
                     this.updateSpeedBadge()
                   }
                 }
-                if (movedM >= 3.5) {
+              }
+
+              // Track GPS course-over-ground using a dedicated anchor so slow speeds (< 12 km/h) still update accurately
+              if (!this.state.courseAnchorFix) {
+                this.state.courseAnchorFix = { lat, lng }
+              } else {
+                const courseDistM = haversineDistance(
+                  this.state.courseAnchorFix.lat,
+                  this.state.courseAnchorFix.lng,
+                  lat,
+                  lng
+                )
+                if (courseDistM >= 6) {
                   const moveBrg = bearingDegrees(
-                    this.state.gpsFix.lat,
-                    this.state.gpsFix.lng,
+                    this.state.courseAnchorFix.lat,
+                    this.state.courseAnchorFix.lng,
                     lat,
                     lng
                   )
                   this.state.gpsMoveBearing = moveBrg
-                  if (!this.state.compassReady) {
-                    this.state.headingDeg = moveBrg
-                  }
+                  this.state.lastGpsMoveTs = now
+                  this.state.courseAnchorFix = { lat, lng }
+                  // While moving, GPS travel bearing is far more accurate than wrist compass
+                  this.state.headingDeg = moveBrg
                 }
               }
 
@@ -1398,8 +1432,12 @@ Page(
             const angle = this.compass.getDirectionAngle()
             if (typeof angle === 'number' && !isNaN(angle)) {
               this.state.compassReady = true
-              this.state.headingDeg = angle
-              this.throttledVectorDraw()
+              const now = Date.now()
+              // Only use wrist magnetometer when stationary; while moving, prefer GPS travel bearing
+              if (this.state.speedKmh < 4 && now - this.state.lastGpsMoveTs > 6000) {
+                this.state.headingDeg = angle
+                this.throttledVectorDraw()
+              }
             }
           }
         }
@@ -1594,8 +1632,8 @@ Page(
           if (Array.isArray(res.points) && res.points.length >= 2) {
             this.state.routePoints = res.points
             if (res.rerouted && hadSession && !forceReroute) {
+              this.state.wrongWayStreak = 0
               showToast({ content: 'Missed turn · Rerouting' })
-              this.setWrongWayAlert(true, 'Turn around / follow route', true)
             }
           }
           if (typeof res.traveled_idx === 'number') {
@@ -1706,29 +1744,27 @@ Page(
 
       const fix = this.state.gpsFix
       const routeBrg = this.getRouteLookAheadBearing(fix)
-      const travelBrg =
-        typeof this.state.gpsMoveBearing === 'number'
-          ? this.state.gpsMoveBearing
-          : this.state.headingDeg
-      const err = angleDiffDeg(travelBrg, routeBrg)
+      const hasFreshGpsBrg =
+        typeof this.state.gpsMoveBearing === 'number' && now - this.state.lastGpsMoveTs <= 10000
+      const err = hasFreshGpsBrg ? angleDiffDeg(this.state.gpsMoveBearing, routeBrg) : 0
       const moving = this.state.speedKmh >= 6
 
       if (this.state.offRouteM >= 35) {
         this.state.wrongWayStreak = 2
-        this.setWrongWayAlert(true, 'Off route · Turn back', err >= 120)
+        this.setWrongWayAlert(true, 'Off route · Turn back', hasFreshGpsBrg && err >= 120)
         return
       }
 
-      if (moving && err >= 80) {
+      if (moving && hasFreshGpsBrg && err >= 100) {
         this.state.wrongWayStreak += 1
         if (this.state.wrongWayStreak >= 2) {
-          this.setWrongWayAlert(true, err >= 130 ? 'Turn around (U-turn)' : 'Turn onto route', err >= 130)
+          this.setWrongWayAlert(true, err >= 135 ? 'Turn around (U-turn)' : 'Turn onto route', err >= 135)
         }
         return
       }
 
       this.state.wrongWayStreak = 0
-      if (this.state.wrongWayAlert && err <= 45 && this.state.offRouteM < 25) {
+      if (this.state.wrongWayAlert && this.state.offRouteM < 25 && (!hasFreshGpsBrg || err <= 55)) {
         this.setWrongWayAlert(false)
         showToast({ content: 'Back on route' })
       }
