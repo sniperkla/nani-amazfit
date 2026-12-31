@@ -29,6 +29,7 @@ pub struct NavSession {
     pub dest_lng: f64,
     pub mode: String,
     pub route: ComputedRoute,
+    pub step_rem_m: Vec<Option<f64>>,
     pub last_traveled_idx: usize,
     pub last_updated_ms: i64,
 }
@@ -330,22 +331,22 @@ async fn nav_update(
 
     // Check existing session and whether we drifted off-route
     let mut need_route = force;
-    let existing_route = {
+    let existing_session = {
         let map = state.sessions.read().unwrap_or_else(|e| e.into_inner());
         map.get(&session_id).and_then(|s| {
             if s.dest_id == dest_id && s.mode == mode {
-                Some(s.route.clone())
+                Some((s.route.clone(), s.step_rem_m.clone()))
             } else {
                 None
             }
         })
     };
 
-    let is_initial_route = existing_route.is_none();
+    let is_initial_route = existing_session.is_none();
 
-    if existing_route.is_none() {
+    if existing_session.is_none() {
         need_route = true;
-    } else if let Some(ref r) = existing_route {
+    } else if let Some((ref r, _)) = existing_session {
         if let Some(snap) = snap_to_polyline(req.lat, req.lng, &r.full_points) {
             if snap.distance_to_route_m > state.cfg.off_route_threshold_m {
                 need_route = true;
@@ -353,7 +354,7 @@ async fn nav_update(
         }
     }
 
-    let (route, rerouted) = if need_route {
+    let (route, step_rem_m, rerouted) = if need_route {
         let computed = compute_route(
             &state.client,
             &state.cfg,
@@ -364,9 +365,11 @@ async fn nav_update(
             &mode,
         )
         .await;
-        (computed, true)
+        let step_rem = precompute_step_rem_m(&computed.full_points, &computed.steps);
+        (computed, step_rem, true)
     } else {
-        (existing_route.unwrap(), false)
+        let (r, sr) = existing_session.unwrap();
+        (r, sr, false)
     };
 
     // Road-snap onto watch polyline & full polyline
@@ -399,7 +402,7 @@ async fn nav_update(
         rem_dist_m / speed
     };
 
-    let next_step = pick_next_step(snapped_lat, snapped_lng, rem_dist_m, &route.full_points, &route.steps);
+    let next_step = pick_next_step(snapped_lat, snapped_lng, rem_dist_m, &step_rem_m, &route.steps);
     let bearing = bearing_deg(snapped_lat, snapped_lng, dest_lat, dest_lng).round() as i64;
 
     let voice_lang = normalize_lang(req.lang.as_deref().unwrap_or("th"));
@@ -447,6 +450,7 @@ async fn nav_update(
                 dest_lng,
                 mode,
                 route: route.clone(),
+                step_rem_m,
                 last_traveled_idx: full_snap.map(|s| s.segment_index).unwrap_or(0),
                 last_updated_ms: now_ms,
             },
@@ -490,11 +494,21 @@ async fn nav_update(
     }))
 }
 
+fn precompute_step_rem_m(full_points: &[[f64; 2]], steps: &[RouteStep]) -> Vec<Option<f64>> {
+    if full_points.len() < 2 {
+        return vec![None; steps.len()];
+    }
+    steps
+        .iter()
+        .map(|st| snap_to_polyline(st.lat, st.lng, full_points).map(|s| s.remaining_distance_m))
+        .collect()
+}
+
 fn pick_next_step(
     lat: f64,
     lng: f64,
     user_rem_m: f64,
-    full_points: &[[f64; 2]],
+    step_rem_m: &[Option<f64>],
     steps: &[RouteStep],
 ) -> Option<NextTurnInfo> {
     if steps.is_empty() {
@@ -511,28 +525,26 @@ fn pick_next_step(
     }
 
     // Select the first upcoming step strictly ahead of the user along the route polyline
-    // (prevents snapping backward to a turn the user already passed).
-    if full_points.len() >= 2 {
-        let mut best_ahead: Option<(usize, f64)> = None;
-        for (i, st) in steps.iter().enumerate().skip(1) {
-            if let Some(snap) = snap_to_polyline(st.lat, st.lng, full_points) {
-                let road_dist = user_rem_m - snap.remaining_distance_m;
-                if road_dist >= 15.0 {
-                    if best_ahead.map(|(_, d)| road_dist < d).unwrap_or(true) {
-                        best_ahead = Some((i, road_dist));
-                    }
+    // using precomputed step remaining distances (O(S) per update instead of snapping each step).
+    let mut best_ahead: Option<(usize, f64)> = None;
+    for (i, _) in steps.iter().enumerate().skip(1) {
+        if let Some(st_rem) = step_rem_m.get(i).copied().flatten() {
+            let road_dist = user_rem_m - st_rem;
+            if road_dist >= 15.0 {
+                if best_ahead.map(|(_, d)| road_dist < d).unwrap_or(true) {
+                    best_ahead = Some((i, road_dist));
                 }
             }
         }
-        if let Some((idx, road_dist)) = best_ahead {
-            let st = &steps[idx];
-            return Some(NextTurnInfo {
-                r#type: st.r#type.clone(),
-                r#mod: st.r#mod.clone(),
-                name: st.name.clone(),
-                distance_m: road_dist.round() as i64,
-            });
-        }
+    }
+    if let Some((idx, road_dist)) = best_ahead {
+        let st = &steps[idx];
+        return Some(NextTurnInfo {
+            r#type: st.r#type.clone(),
+            r#mod: st.r#mod.clone(),
+            name: st.name.clone(),
+            distance_m: road_dist.round() as i64,
+        });
     }
 
     let last = &steps[steps.len() - 1];

@@ -6,6 +6,7 @@ let voiceTransferSeq = 0
 let activeMapTx = null
 let activeMapDl = null
 let latestMapReqSeq = 0
+let latestMapPageToken = ''
 
 function cleanSetting(raw) {
   if (raw == null) return ''
@@ -267,7 +268,15 @@ AppSideService(
       const tilt = params && params.tilt ? 1 : 0
       const sessionId = (params && params.session_id) || ''
       const reqSeq = parseInt((params && params.req_seq) || 0, 10) || 0
-      if (reqSeq > 0 && reqSeq < latestMapReqSeq) {
+      const pageToken = String((params && params.page_token) || '')
+      if ((pageToken && pageToken !== latestMapPageToken) || (!pageToken && reqSeq === 1)) {
+        latestMapPageToken = pageToken
+        latestMapReqSeq = 0
+      }
+      const isSuperseded = () =>
+        (pageToken && latestMapPageToken && pageToken !== latestMapPageToken) ||
+        (reqSeq > 0 && reqSeq < latestMapReqSeq)
+      if (isSuperseded()) {
         res(null, { ok: false, error: 'superseded' })
         return
       }
@@ -338,7 +347,7 @@ AppSideService(
         dlTask.onSuccess = async (dlData) => {
           if (activeMapDl === dlTask) activeMapDl = null
           if (settled) return
-          if (reqSeq > 0 && reqSeq < latestMapReqSeq) {
+          if (isSuperseded()) {
             finish({ ok: false, error: 'superseded' })
             return
           }
@@ -374,7 +383,7 @@ AppSideService(
             }
 
             if (settled) return
-            if (reqSeq > 0 && reqSeq < latestMapReqSeq) {
+            if (isSuperseded()) {
               finish({ ok: false, error: 'superseded' })
               return
             }
@@ -419,7 +428,7 @@ AppSideService(
 
         dlTask.onFail = (failData) => {
           if (activeMapDl === dlTask) activeMapDl = null
-          if (reqSeq > 0 && reqSeq < latestMapReqSeq) {
+          if (isSuperseded()) {
             finish({ ok: false, error: 'superseded' })
             return
           }

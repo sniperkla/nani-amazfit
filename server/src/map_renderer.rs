@@ -225,6 +225,11 @@ impl MapRenderer {
             traveled_idx,
         );
 
+        // Offload CPU-bound rotation, vector rasterization, 2.5D warp, and PNG encoding off Tokio workers
+        let route_pts: Vec<[f64; 2]> = route_points.to_vec();
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let route_points = route_pts.as_slice();
+
         // 2. If Heading-Up is active, rotate base tiles by -heading so direction of travel points UP
         let flat_base: RgbaImage = if rotate {
             rotate_crop_center(&base, flat_size, norm_hdg)
@@ -467,6 +472,9 @@ impl MapRenderer {
             .write_image(&rgb_bytes, map_size, map_size, ColorType::Rgb8.into())
             .map_err(|e| e.to_string())?;
         Ok(png_out)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     #[allow(clippy::too_many_arguments)]

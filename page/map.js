@@ -210,6 +210,9 @@ Page(
     onInit() {
       this.destroyed = false
       this.mapRetryCount = 0
+      this.pageToken = String(Date.now())
+      this.tileCacheDirty = false
+      this.lastTileCacheSaveTs = 0
       const app = getApp()
       const gd = (app && app.globalData) || {}
       if (gd.selectedDestination) {
@@ -1740,6 +1743,17 @@ Page(
       return ''
     },
 
+    persistMapTileCache(force) {
+      if (!this.tileCacheDirty) return
+      const now = Date.now()
+      if (!force && now - (this.lastTileCacheSaveTs || 0) < 15000) return
+      this.tileCacheDirty = false
+      this.lastTileCacheSaveTs = now
+      try {
+        storage.setItem('tg_nav_tile_cache', this.state.mapTileCache)
+      } catch (_) {}
+    },
+
     cacheMapTile(entry) {
       if (!entry || !entry.filePath) return
       const list = Array.isArray(this.state.mapTileCache) ? this.state.mapTileCache : []
@@ -1747,9 +1761,8 @@ Page(
       filtered.unshift(entry)
       if (filtered.length > 24) filtered.length = 24
       this.state.mapTileCache = filtered
-      try {
-        storage.setItem('tg_nav_tile_cache', filtered)
-      } catch (_) {}
+      this.tileCacheDirty = true
+      this.persistMapTileCache(false)
     },
 
     calcTileScreenOffset(tileEntry, targetFix) {
@@ -1775,12 +1788,16 @@ Page(
       const list = this.state.mapTileCache
       if (!Array.isArray(list) || list.length === 0 || !centerFix) return null
       const maxHeadingDiff = this.state.freePan ? 22 : 8
+      const curDestId = this.currentDestKey()
       let best = null
       for (let i = 0; i < list.length; i++) {
         const it = list[i]
         if (!it || it.style !== style || it.zoom !== zoom) continue
         if (!allowTiltFallback && Boolean(it.tilt) !== Boolean(tilt)) continue
-        if (it.routeVer !== this.state.routeVer) continue
+        const verMatch =
+          it.routeVer === this.state.routeVer ||
+          (this.state.freePan && it.routeVer === 0 && Boolean(curDestId && it.destId && it.destId === curDestId))
+        if (!verMatch) continue
         if (angleDiffDeg(it.heading || 0, heading || 0) > maxHeadingDiff) continue
         const off = this.calcTileScreenOffset(it, centerFix)
         if (!off) continue
@@ -2325,6 +2342,7 @@ Page(
         heading: reqHeading,
         size: reqSize,
         req_seq: reqSeq,
+        page_token: this.pageToken || '',
         tilt: useTilt ? 1 : 0
       }
       if (liveFix) {
@@ -3546,6 +3564,7 @@ Page(
 
     onDestroy() {
       this.destroyed = true
+      this.persistMapTileCache(true)
       this.stopMapLoadAnim()
       this.clearTurnNotification()
       this.clearMapWatchdog()
