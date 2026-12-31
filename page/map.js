@@ -103,6 +103,12 @@ Page(
       lastMapFetchFix: null,
       lastMapUserFix: null,
       lastMapFetchHeading: 0,
+      lastMapFetchStyle: 'dark',
+      lastMapFetchTilt: false,
+      bypassMapCacheOnce: false,
+      mapTileCache: [],
+      routeVer: 0,
+      lastBottomMainText: '-- km · -- min',
       tileCenterFix: null,
       tileZoom: 16,
       tileHeading: 0,
@@ -385,12 +391,14 @@ Page(
           this.finishMapDrag(this.state.dragLastX, this.state.dragLastY, true)
         }, DRAG_IDLE_COMMIT_MS)
         const now = Date.now()
-        if (now - this.state.lastDragRenderTs < 33) return
+        if (now - this.state.lastDragRenderTs < 60) return
         this.state.lastDragRenderTs = now
         if (this.currentStyle() !== 'vec' && this.state.hasRealMapImg) {
-          const nx = Math.max(-360, Math.min(360, Math.round(this.state.dragBaseOffX + (info.x - this.state.dragStartX))))
-          const ny = Math.max(-360, Math.min(360, Math.round(this.state.dragBaseOffY + (info.y - this.state.dragStartY))))
-          this.setMapImgOffset(nx, ny)
+          const nx = Math.max(-220, Math.min(220, Math.round(this.state.dragBaseOffX + (info.x - this.state.dragStartX))))
+          const ny = Math.max(-220, Math.min(220, Math.round(this.state.dragBaseOffY + (info.y - this.state.dragStartY))))
+          if (Math.abs(nx - this.state.mapImgOffX) >= 4 || Math.abs(ny - this.state.mapImgOffY) >= 4) {
+            this.setMapImgOffset(nx, ny)
+          }
         }
       })
       touchLayer.addEventListener(event.CLICK_UP, (info) => {
@@ -472,7 +480,7 @@ Page(
           this.requestVoiceSpeak(this.state.currentVoicePrompt, this.state.voiceLang, '')
         }
         this.syncNavUpdate(true)
-        this.queueMapTile(true)
+        this.queueMapTile(true, true)
       })
 
       // 5. Left Controls: Zoom + / - & Speedometer
@@ -832,13 +840,88 @@ Page(
       const img = this.state.widgets.mapImg
       if (!img) return
       try {
-        img.setProperty(prop.X, x)
-        img.setProperty(prop.Y, y)
+        img.setProperty(prop.MORE, {
+          x,
+          y,
+          w: SCREEN_W,
+          h: SCREEN_H,
+          auto_scale: true,
+          auto_scale_obj_fit: true
+        })
       } catch (_) {
         try {
-          img.setProperty(prop.MORE, { x, y })
+          img.setProperty(prop.X, x)
+          img.setProperty(prop.Y, y)
         } catch (_) {}
       }
+    },
+
+    refreshHud() {
+      if (this.destroyed || this.state.dragActive) return
+      this.updateSpeedBadge()
+      this.updateExploreBtn()
+      this.updateBottomSub()
+      if (this.state.widgets.bottomMain && this.state.lastBottomMainText) {
+        this.state.widgets.bottomMain.setProperty(prop.TEXT, this.state.lastBottomMainText)
+      }
+      if (!this.state.wrongWayAlert) {
+        if (this.state.widgets.turnArrow) {
+          this.state.widgets.turnArrow.setProperty(prop.TEXT, this.state.lastHudArrow || '↑')
+        }
+        if (this.state.widgets.turnDist) {
+          this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
+        }
+        if (this.state.widgets.turnRoad) {
+          this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
+        }
+      }
+    },
+
+    cacheMapTile(entry) {
+      if (!entry || !entry.filePath) return
+      const list = Array.isArray(this.state.mapTileCache) ? this.state.mapTileCache : []
+      const filtered = list.filter((it) => it && it.filePath !== entry.filePath)
+      filtered.unshift(entry)
+      if (filtered.length > 10) filtered.length = 10
+      this.state.mapTileCache = filtered
+    },
+
+    calcTileScreenOffset(tileEntry, targetFix) {
+      const mpp = tileMetersPerPx(tileEntry.lat, tileEntry.zoom)
+      if (!mpp || mpp <= 0) return null
+      const dLatM = (targetFix.lat - tileEntry.lat) * 110540
+      const cosLat = Math.max(0.1, Math.cos((tileEntry.lat * Math.PI) / 180))
+      const dLngM = (targetFix.lng - tileEntry.lng) * 111320 * cosLat
+      const worldDxPx = dLngM / mpp
+      const worldDyPx = -dLatM / mpp
+      const rad = ((tileEntry.heading || 0) * Math.PI) / 180
+      const cosH = Math.cos(rad)
+      const sinH = Math.sin(rad)
+      const rx = worldDxPx * cosH + worldDyPx * sinH
+      const ry = -worldDxPx * sinH + worldDyPx * cosH
+      const pxScale = (tileEntry.size || MAP_IMG_SIZE) / SCREEN_W
+      const offX = Math.round(-rx / pxScale)
+      const offY = Math.round(-ry / pxScale)
+      return { offX, offY, distPx: Math.sqrt(offX * offX + offY * offY) }
+    },
+
+    findCachedMapTile(centerFix, zoom, style, heading, tilt) {
+      const list = this.state.mapTileCache
+      if (!Array.isArray(list) || list.length === 0 || !centerFix) return null
+      let best = null
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i]
+        if (!it || it.style !== style || it.zoom !== zoom) continue
+        if (Boolean(it.tilt) !== Boolean(tilt)) continue
+        if (it.routeVer !== this.state.routeVer) continue
+        if (angleDiffDeg(it.heading || 0, heading || 0) > 8) continue
+        const off = this.calcTileScreenOffset(it, centerFix)
+        if (!off) continue
+        if (!best || off.distPx < best.distPx) {
+          best = { entry: it, offX: off.offX, offY: off.offY, distPx: off.distPx }
+        }
+      }
+      return best
     },
 
     finishMapDrag(endX, endY, immediate) {
@@ -856,6 +939,7 @@ Page(
           this.schedulePanTileFetch(false)
         }
       }
+      this.refreshHud()
     },
 
     schedulePanTileFetch(immediate) {
@@ -941,8 +1025,8 @@ Page(
       if (this.currentStyle() === 'vec') {
         this.drawVectorMap()
       } else {
-        const nx = Math.max(-360, Math.min(360, Math.round(this.state.dragBaseOffX + dx)))
-        const ny = Math.max(-360, Math.min(360, Math.round(this.state.dragBaseOffY + dy)))
+        const nx = Math.max(-220, Math.min(220, Math.round(this.state.dragBaseOffX + dx)))
+        const ny = Math.max(-220, Math.min(220, Math.round(this.state.dragBaseOffY + dy)))
         if (this.state.hasRealMapImg) {
           this.setMapImgOffset(nx, ny)
         }
@@ -1126,8 +1210,9 @@ Page(
     },
 
     // Single-flight queue: at most 1 BLE map transfer runs at a time; newer requests wait cleanly
-    queueMapTile(force) {
+    queueMapTile(force, bypassCache) {
       if (this.currentStyle() === 'vec') return
+      if (bypassCache) this.state.bypassMapCacheOnce = true
       const now = Date.now()
       if (this.state.mapFetchInFlight) {
         if (now - this.state.lastMapFetchTs > MAP_WATCHDOG_MS) {
@@ -1239,6 +1324,45 @@ Page(
             ? navHeading
             : 0
       const reqSize = this.state.freePan ? 240 : MAP_IMG_SIZE
+      const bypassCache = Boolean(this.state.bypassMapCacheOnce)
+      this.state.bypassMapCacheOnce = false
+
+      // Reuse already-transferred watch tile immediately when panning back to a visited area
+      const cachedHit = !bypassCache
+        ? this.findCachedMapTile(centerFix, reqZoom, style, reqHeading, useTilt)
+        : null
+      if (cachedHit && cachedHit.distPx <= 56) {
+        this.state.hasRealMapImg = true
+        this.state.tileCenterFix = { lat: cachedHit.entry.lat, lng: cachedHit.entry.lng }
+        this.state.tileZoom = cachedHit.entry.zoom
+        this.state.tileHeading = cachedHit.entry.heading || 0
+        this.state.lastMapFetchFix = { lat: cachedHit.entry.lat, lng: cachedHit.entry.lng }
+        this.state.lastMapFetchHeading = cachedHit.entry.heading || 0
+        this.state.lastMapFetchStyle = cachedHit.entry.style
+        this.state.lastMapFetchTilt = Boolean(cachedHit.entry.tilt)
+        this.state.lastMapImgSize = cachedHit.entry.size || MAP_IMG_SIZE
+        this.state.mapStatusTag = this.state.overviewMode
+          ? 'ALL'
+          : this.state.freePan
+            ? 'PAN'
+            : 'LIVE'
+        this.syncLayerVisibility()
+        if (this.state.widgets.mapImg && !this.state.dragActive) {
+          this.setMapImgOffset(0, 0)
+          this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+          this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
+        }
+        this.refreshHud()
+        return
+      }
+      if (cachedHit && cachedHit.distPx <= 220 && this.state.freePan && this.state.widgets.mapImg && !this.state.dragActive) {
+        const preX = Math.max(-220, Math.min(220, cachedHit.offX))
+        const preY = Math.max(-220, Math.min(220, cachedHit.offY))
+        this.setMapImgOffset(preX, preY)
+        this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
+        this.state.widgets.mapImg.setProperty(prop.SRC, cachedHit.entry.filePath)
+      }
+
       this.state.mapReqSeq += 1
       const reqSeq = this.state.mapReqSeq
 
@@ -1249,6 +1373,8 @@ Page(
       this.state.lastMapFetchFix = { lat: centerFix.lat, lng: centerFix.lng }
       this.state.lastMapUserFix = liveFix ? { lat: liveFix.lat, lng: liveFix.lng } : null
       this.state.lastMapFetchHeading = reqHeading
+      this.state.lastMapFetchStyle = style
+      this.state.lastMapFetchTilt = Boolean(useTilt)
       this.state.lastMapImgSize = reqSize
       this.updateBottomSub()
       this.startMapWatchdog(reqSeq)
@@ -1356,9 +1482,22 @@ Page(
                   ? 'PAN'
                   : 'LIVE'
               if (this.state.lastMapFetchFix) {
+                const rxZoom = parseInt(params.zoom, 10) || this.activeTileZoom()
                 this.state.tileCenterFix = { ...this.state.lastMapFetchFix }
-                this.state.tileZoom = parseInt(params.zoom, 10) || this.activeTileZoom()
+                this.state.tileZoom = rxZoom
                 this.state.tileHeading = this.state.lastMapFetchHeading || 0
+                this.cacheMapTile({
+                  filePath: file.filePath,
+                  lat: this.state.lastMapFetchFix.lat,
+                  lng: this.state.lastMapFetchFix.lng,
+                  zoom: rxZoom,
+                  style: this.state.lastMapFetchStyle || this.currentStyle(),
+                  heading: this.state.lastMapFetchHeading || 0,
+                  tilt: Boolean(this.state.lastMapFetchTilt),
+                  size: this.state.lastMapImgSize || MAP_IMG_SIZE,
+                  routeVer: this.state.routeVer,
+                  ts: Date.now()
+                })
               }
               this.syncLayerVisibility()
               if (this.state.widgets.mapImg) {
@@ -1368,7 +1507,7 @@ Page(
                 this.state.widgets.mapImg.setProperty(prop.VISIBLE, true)
                 this.state.widgets.mapImg.setProperty(prop.SRC, file.filePath)
               }
-              this.updateBottomSub()
+              this.refreshHud()
               if (firstLoad) {
                 showToast({ content: 'Map live' })
               }
@@ -1572,7 +1711,7 @@ Page(
     },
 
     updateSpeedBadge() {
-      if (!this.state.widgets.speedVal) return
+      if (this.state.dragActive || !this.state.widgets.speedVal) return
       const spd = this.state.speedKmh
       let color = 0xffffff
       if (spd >= 100) color = 0xef4444
@@ -1688,7 +1827,7 @@ Page(
     },
 
     updateBottomSub() {
-      if (!this.state.widgets.bottomSub) return
+      if (this.state.dragActive || !this.state.widgets.bottomSub) return
       const styleLbl = STYLE_LABELS[this.currentStyle()]
       const zLbl =
         this.currentStyle() === 'vec'
@@ -1756,6 +1895,7 @@ Page(
 
           if (Array.isArray(res.points) && res.points.length >= 2) {
             this.state.routePoints = res.points
+            this.state.routeVer += 1
             if (res.rerouted && hadSession && !forceReroute) {
               this.state.wrongWayStreak = 0
               showToast({ content: 'Missed turn · Rerouting' })
@@ -1855,7 +1995,7 @@ Page(
       this.state.lastHudArrow = arrow
       this.state.lastHudDist = distText
       this.state.lastHudRoad = roadText
-      if (this.state.wrongWayAlert) return
+      if (this.state.wrongWayAlert || this.state.dragActive) return
       if (this.state.widgets.turnArrow) this.state.widgets.turnArrow.setProperty(prop.TEXT, arrow)
       if (this.state.widgets.turnDist) this.state.widgets.turnDist.setProperty(prop.TEXT, distText)
       if (this.state.widgets.turnRoad) this.state.widgets.turnRoad.setProperty(prop.TEXT, roadText)
@@ -1997,7 +2137,10 @@ Page(
     },
 
     setBottomMain(text) {
-      if (this.state.widgets.bottomMain) this.state.widgets.bottomMain.setProperty(prop.TEXT, text)
+      this.state.lastBottomMainText = text
+      if (!this.state.dragActive && this.state.widgets.bottomMain) {
+        this.state.widgets.bottomMain.setProperty(prop.TEXT, text)
+      }
     },
 
     throttledVectorDraw() {

@@ -265,7 +265,7 @@ AppSideService(
       const tilt = params && params.tilt ? 1 : 0
       const sessionId = (params && params.session_id) || ''
 
-      mapTransferSeq = (mapTransferSeq + 1) % 6
+      mapTransferSeq = (mapTransferSeq + 1) % 12
       const rawName = `nav_map_${mapTransferSeq}.png`
       const convName = `nav_map_c_${mapTransferSeq}.png`
 
