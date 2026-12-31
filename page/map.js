@@ -25,6 +25,9 @@ import { BasePage } from '@zeppos/zml/base-page'
 import {
   haversineDistance,
   bearingDegrees,
+  smoothAngleDeg,
+  buildRouteCumDist,
+  snapToPolyline,
   formatDistance,
   formatEta,
   projectToScreen,
@@ -142,12 +145,21 @@ Page(
       lastGpsMoveTs: 0,
       wrongWayAlert: false,
       wrongWayStreak: 0,
+      wrongWaySince: 0,
+      offRouteStreak: 0,
+      offRouteSince: 0,
       wrongWayMutedUntil: 0,
       lastWrongWayVoiceTs: 0,
+      lastRerouteTs: 0,
+      lastLiveShiftTs: 0,
+      lastSyncRemDistM: null,
+      lastSyncStepDistM: null,
+      lastSyncEtaS: null,
       lastHudArrow: '↑',
       lastHudDist: 'Routing...',
       lastHudRoad: '',
       routePoints: [],
+      routeRemDist: [],
       traveledIdx: 0,
       provider: '',
       syncInFlight: false,
@@ -1085,9 +1097,16 @@ Page(
       const now = Date.now()
       if (
         typeof this.state.gpsMoveBearing === 'number' &&
-        (this.state.speedKmh >= 4 || now - this.state.lastGpsMoveTs <= 15000)
+        (this.state.speedKmh >= 4 || now - this.state.lastGpsMoveTs <= 25000)
       ) {
         return this.state.gpsMoveBearing
+      }
+      if (
+        this.state.routePoints.length >= 2 &&
+        this.state.offRouteM < 25 &&
+        typeof lookBrg === 'number'
+      ) {
+        return lookBrg
       }
       if (this.state.compassReady) {
         return this.state.headingDeg || 0
@@ -1547,16 +1566,113 @@ Page(
 
       if (
         this.state.headingUp &&
-        elapsed >= 3000 &&
-        angleDiffDeg(this.state.headingDeg, this.state.tileHeading) >= 35
+        elapsed >= 2000 &&
+        angleDiffDeg(this.state.headingDeg, this.state.tileHeading) >= 28
       ) {
         return true
       }
 
       const dTurn = this.state.nextStepDistM
-      if (dTurn <= 300) return elapsed >= 2500 && movedM >= 15
-      if (dTurn <= 800 || this.state.speedKmh >= 30) return elapsed >= 4000 && movedM >= 35
-      return elapsed >= 6000 && movedM >= 60
+      if (dTurn <= 300) return elapsed >= 1800 && movedM >= 12
+      if (dTurn <= 800 || this.state.speedKmh >= 30) return elapsed >= 3000 && movedM >= 25
+      return elapsed >= 4500 && movedM >= 45
+    },
+
+    updateLocalRouteProgress(lat, lng, now) {
+      if (this.state.arrivedNotified || this.state.routePoints.length < 2) return
+      const snap = snapToPolyline(
+        lat,
+        lng,
+        this.state.routePoints,
+        this.state.traveledIdx,
+        this.state.routeRemDist
+      )
+      if (!snap) return
+
+      this.state.offRouteM = snap.offRouteM
+      this.state.snappedFix =
+        snap.offRouteM <= 45 ? { lat: snap.snappedLat, lng: snap.snappedLng } : { lat, lng }
+
+      if (snap.offRouteM < 35) {
+        if (
+          snap.segmentIndex >= this.state.traveledIdx ||
+          (snap.segmentIndex < this.state.traveledIdx - 3 && this.state.speedKmh >= 6)
+        ) {
+          this.state.traveledIdx = snap.segmentIndex
+        }
+      } else if (snap.segmentIndex > this.state.traveledIdx) {
+        this.state.traveledIdx = snap.segmentIndex
+      }
+
+      if (
+        typeof this.state.lastSyncRemDistM === 'number' &&
+        this.state.lastSyncRemDistM > 0 &&
+        snap.offRouteM < 45
+      ) {
+        const liveRemM = Math.max(0, snap.remainingDistM)
+        const progressedM = Math.max(0, this.state.lastSyncRemDistM - liveRemM)
+        const liveStepM =
+          typeof this.state.lastSyncStepDistM === 'number'
+            ? Math.max(0, this.state.lastSyncStepDistM - progressedM)
+            : liveRemM
+        this.state.nextStepDistM = liveStepM
+
+        const nextDistTxt = formatDistance(liveStepM)
+        if (nextDistTxt !== this.state.lastHudDist) {
+          this.state.lastHudDist = nextDistTxt
+          if (!this.state.wrongWayAlert && !this.state.dragActive && this.state.widgets.turnDist) {
+            this.state.widgets.turnDist.setProperty(prop.TEXT, nextDistTxt)
+          }
+        }
+
+        const liveEtaS =
+          typeof this.state.lastSyncEtaS === 'number'
+            ? Math.max(
+                0,
+                Math.round(
+                  this.state.lastSyncEtaS *
+                    Math.min(1.2, liveRemM / Math.max(1, this.state.lastSyncRemDistM))
+                )
+              )
+            : null
+        const nextBottomTxt = `${formatDistance(liveRemM)} · ${formatEta(liveEtaS)}`
+        if (nextBottomTxt !== this.state.lastBottomMainText) {
+          this.setBottomMain(nextBottomTxt)
+        }
+      }
+    },
+
+    updateLiveMapShift(now) {
+      if (
+        this.currentStyle() === 'vec' ||
+        !this.state.hasRealMapImg ||
+        this.state.freePan ||
+        this.state.overviewMode ||
+        this.state.dragActive ||
+        this.state.tilt25d
+      ) {
+        return
+      }
+      if (!this.state.lastMapUserFix || !this.state.snappedFix) return
+      if (now - this.state.lastLiveShiftTs < 120) return
+      this.state.lastLiveShiftTs = now
+
+      const off = this.calcTileScreenOffset(
+        {
+          lat: this.state.lastMapUserFix.lat,
+          lng: this.state.lastMapUserFix.lng,
+          zoom: this.state.tileZoom || this.activeTileZoom(),
+          heading: this.state.tileHeading || 0,
+          size: this.state.lastMapImgSize || MAP_IMG_SIZE
+        },
+        this.state.snappedFix
+      )
+      if (!off) return
+      const sx = Math.max(-85, Math.min(85, off.offX))
+      const sy = Math.max(-85, Math.min(85, off.offY))
+      if (Math.abs(sx - this.state.mapImgOffX) >= 2 || Math.abs(sy - this.state.mapImgOffY) >= 2) {
+        this.setMapImgOffset(sx, sy)
+      }
     },
 
     initSensors() {
@@ -1583,6 +1699,10 @@ Page(
                   lat,
                   lng
                 )
+                // Reject impossible single-tick GPS multipath teleports (> 80m in < 1.5s)
+                if (dtSec > 0 && dtSec < 1.5 && movedM > 80) {
+                  return
+                }
                 if (dtSec >= 0.4 && dtSec <= 15) {
                   const instKmh = (movedM / dtSec) * 3.6
                   if (instKmh <= 180) {
@@ -1594,7 +1714,7 @@ Page(
                 }
               }
 
-              // Track GPS course-over-ground using a dedicated anchor so slow speeds (< 12 km/h) still update accurately
+              // Track GPS course-over-ground with circular EMA smoothing to prevent multipath flips
               if (!this.state.courseAnchorFix) {
                 this.state.courseAnchorFix = { lat, lng }
               } else {
@@ -1604,13 +1724,19 @@ Page(
                   lat,
                   lng
                 )
-                if (courseDistM >= 6) {
-                  const moveBrg = bearingDegrees(
+                const minStepM = this.state.speedKmh >= 12 ? 7 : 9
+                if (courseDistM >= minStepM) {
+                  const rawBrg = bearingDegrees(
                     this.state.courseAnchorFix.lat,
                     this.state.courseAnchorFix.lng,
                     lat,
                     lng
                   )
+                  const moveBrg =
+                    typeof this.state.gpsMoveBearing === 'number' &&
+                    now - this.state.lastGpsMoveTs <= 12000
+                      ? smoothAngleDeg(this.state.gpsMoveBearing, rawBrg, 0.45)
+                      : rawBrg
                   this.state.gpsMoveBearing = moveBrg
                   this.state.lastGpsMoveTs = now
                   this.state.courseAnchorFix = { lat, lng }
@@ -1623,6 +1749,10 @@ Page(
               this.state.gpsFix = { lat, lng }
               if (!this.state.snappedFix) this.state.snappedFix = { lat, lng }
 
+              // 0ms local route projection, live turn distance & smooth map glide
+              this.updateLocalRouteProgress(lat, lng, now)
+              this.updateLiveMapShift(now)
+
               if (firstFix || now - (this.lastSavedFixTs || 0) > 15000) {
                 this.lastSavedFixTs = now
                 try {
@@ -1630,8 +1760,12 @@ Page(
                 } catch (_) {}
               }
 
-              const navInterval = this.state.nextStepDistM <= 400 ? 2000 : 3500
-              if (firstFix || now - this.state.lastNavSyncTs >= navInterval) {
+              const navInterval =
+                this.state.nextStepDistM <= 350 || this.state.offRouteM >= 25 ? 1200 : 2500
+              const urgentSync =
+                (this.state.offRouteM >= 40 && now - this.state.lastNavSyncTs >= 1000) ||
+                (this.state.nextStepDistM <= 12 && now - this.state.lastNavSyncTs >= 800)
+              if (firstFix || urgentSync || now - this.state.lastNavSyncTs >= navInterval) {
                 this.syncNavUpdate(false)
               }
 
@@ -1697,8 +1831,12 @@ Page(
             if (typeof angle === 'number' && !isNaN(angle)) {
               this.state.compassReady = true
               const now = Date.now()
-              // Only use wrist magnetometer when stationary; while moving, prefer GPS travel bearing
-              if (this.state.speedKmh < 4 && now - this.state.lastGpsMoveTs > 6000) {
+              // Keep on-route heading locked to GPS/route at stops so noisy wrist magnetometer never flips the arrow
+              const allowCompass =
+                this.state.speedKmh < 3 &&
+                now - this.state.lastGpsMoveTs > 20000 &&
+                (this.state.routePoints.length < 2 || this.state.offRouteM >= 25)
+              if (allowCompass) {
                 this.state.headingDeg = angle
                 this.throttledVectorDraw()
               }
@@ -1895,19 +2033,34 @@ Page(
 
           if (Array.isArray(res.points) && res.points.length >= 2) {
             this.state.routePoints = res.points
+            this.state.routeRemDist = buildRouteCumDist(res.points)
             this.state.routeVer += 1
-            if (res.rerouted && hadSession && !forceReroute) {
+            if (res.rerouted) {
+              this.state.lastRerouteTs = Date.now()
               this.state.wrongWayStreak = 0
-              showToast({ content: 'Missed turn · Rerouting' })
+              this.state.wrongWaySince = 0
+              this.state.offRouteStreak = 0
+              this.state.offRouteSince = 0
+              if (hadSession && !forceReroute) {
+                showToast({ content: 'Missed turn · Rerouting' })
+              }
+            }
+            if (this.state.lastGpsMoveTs === 0 && this.state.gpsFix) {
+              this.state.headingDeg = this.getRouteLookAheadBearing(this.state.gpsFix)
             }
           }
           if (typeof res.traveled_idx === 'number') {
             this.state.traveledIdx = res.traveled_idx
           }
+          this.state.lastSyncRemDistM =
+            typeof res.remaining_distance_m === 'number' ? res.remaining_distance_m : null
+          this.state.lastSyncEtaS =
+            typeof res.remaining_duration_s === 'number' ? res.remaining_duration_s : null
 
           if (res.arrived) {
             this.setWrongWayAlert(false)
             this.state.nextStepDistM = 0
+            this.state.lastSyncStepDistM = 0
             if (!this.state.arrivedNotified) {
               this.state.arrivedNotified = true
               this.pushTurnNotification('★ Arrived!', this.state.dest.name || 'Destination', 3)
@@ -1921,6 +2074,8 @@ Page(
               const ns = res.next_step
               this.state.nextStepDistM =
                 typeof ns.distance_m === 'number' ? ns.distance_m : 9999
+              this.state.lastSyncStepDistM =
+                typeof ns.distance_m === 'number' ? ns.distance_m : this.state.lastSyncRemDistM
               const arrow = maneuverArrow(ns.type, ns.mod)
               const label = maneuverLabel(ns.type, ns.mod, ns.name)
               this.setTopHud(arrow, formatDistance(ns.distance_m), label)
@@ -1947,6 +2102,7 @@ Page(
                 typeof res.remaining_distance_m === 'number'
                   ? res.remaining_distance_m
                   : 9999
+              this.state.lastSyncStepDistM = this.state.lastSyncRemDistM
               this.setTopHud(
                 '↑',
                 formatDistance(res.remaining_distance_m),
@@ -2012,24 +2168,39 @@ Page(
       const hasFreshGpsBrg =
         typeof this.state.gpsMoveBearing === 'number' && now - this.state.lastGpsMoveTs <= 10000
       const err = hasFreshGpsBrg ? angleDiffDeg(this.state.gpsMoveBearing, routeBrg) : 0
-      const moving = this.state.speedKmh >= 6
+      const inTurnOrReroute =
+        this.state.nextStepDistM <= 45 || now - this.state.lastRerouteTs < 6000
 
-      if (this.state.offRouteM >= 35) {
-        this.state.wrongWayStreak = 2
-        this.setWrongWayAlert(true, 'Off route · Turn back', hasFreshGpsBrg && err >= 120)
+      // Off-route check with persistence hysteresis (prevents single-tick GPS spike flashes)
+      if (this.state.offRouteM >= 45 && (!inTurnOrReroute || this.state.offRouteM >= 75)) {
+        this.state.offRouteStreak += 1
+        if (!this.state.offRouteSince) this.state.offRouteSince = now
+        if (this.state.offRouteStreak >= 3 && now - this.state.offRouteSince >= 2500) {
+          this.setWrongWayAlert(true, 'Off route · Turn back', hasFreshGpsBrg && err >= 125)
+        }
         return
+      } else {
+        this.state.offRouteStreak = 0
+        this.state.offRouteSince = 0
       }
 
-      if (moving && hasFreshGpsBrg && err >= 100) {
+      // Reverse-direction check gated by speed, turn suppression, streak & minimum duration
+      if (!inTurnOrReroute && this.state.speedKmh >= 10 && hasFreshGpsBrg && err >= 115) {
         this.state.wrongWayStreak += 1
-        if (this.state.wrongWayStreak >= 2) {
-          this.setWrongWayAlert(true, err >= 135 ? 'Turn around (U-turn)' : 'Turn onto route', err >= 135)
+        if (!this.state.wrongWaySince) this.state.wrongWaySince = now
+        if (this.state.wrongWayStreak >= 3 && now - this.state.wrongWaySince >= 3000) {
+          this.setWrongWayAlert(
+            true,
+            err >= 140 ? 'Turn around (U-turn)' : 'Turn onto route',
+            err >= 140
+          )
         }
         return
       }
 
       this.state.wrongWayStreak = 0
-      if (this.state.wrongWayAlert && this.state.offRouteM < 25 && (!hasFreshGpsBrg || err <= 55)) {
+      this.state.wrongWaySince = 0
+      if (this.state.wrongWayAlert && this.state.offRouteM < 25 && (!hasFreshGpsBrg || err <= 65)) {
         this.setWrongWayAlert(false)
         showToast({ content: 'Back on route' })
       }
@@ -2146,7 +2317,7 @@ Page(
     throttledVectorDraw() {
       if (this.currentStyle() !== 'vec') return
       const now = Date.now()
-      if (now - this.state.lastDrawTs < 250) return
+      if (now - this.state.lastDrawTs < 120) return
       this.state.lastDrawTs = now
       this.drawVectorMap()
     },

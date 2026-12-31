@@ -27,6 +27,108 @@ export function bearingDegrees(lat1, lng1, lat2, lng2) {
   return (theta + 360) % 360
 }
 
+export function smoothAngleDeg(prevDeg, nextDeg, alpha) {
+  const target = ((nextDeg % 360) + 360) % 360
+  if (typeof prevDeg !== 'number' || isNaN(prevDeg)) return target
+  const delta = ((((target - prevDeg) % 360) + 540) % 360) - 180
+  return (prevDeg + delta * alpha + 360) % 360
+}
+
+export function buildRouteCumDist(points) {
+  const n = Array.isArray(points) ? points.length : 0
+  if (n === 0) return []
+  const rem = new Array(n)
+  rem[n - 1] = 0
+  for (let i = n - 2; i >= 0; i--) {
+    rem[i] =
+      rem[i + 1] +
+      haversineDistance(points[i][0], points[i][1], points[i + 1][0], points[i + 1][1])
+  }
+  return rem
+}
+
+export function snapToPolyline(lat, lng, points, hintIdx, remDistArr) {
+  const n = Array.isArray(points) ? points.length : 0
+  if (n < 2) return null
+
+  const cosLat = Math.max(0.1, Math.cos(lat * DEG_TO_RAD))
+  const mPerDegLat = 110540
+  const mPerDegLng = 111320 * cosLat
+
+  const scanRange = (startIdx, endIdx) => {
+    let bestDistSq = Infinity
+    let bestSeg = startIdx
+    let bestLat = points[startIdx][0]
+    let bestLng = points[startIdx][1]
+
+    for (let i = startIdx; i <= endIdx; i++) {
+      const aLat = points[i][0]
+      const aLng = points[i][1]
+      const bLat = points[i + 1][0]
+      const bLng = points[i + 1][1]
+
+      const ax = (aLng - lng) * mPerDegLng
+      const ay = (aLat - lat) * mPerDegLat
+      const bx = (bLng - lng) * mPerDegLng
+      const by = (bLat - lat) * mPerDegLat
+
+      const vx = bx - ax
+      const vy = by - ay
+      const lenSq = vx * vx + vy * vy
+      let t = 0
+      if (lenSq > 1e-6) {
+        t = -(ax * vx + ay * vy) / lenSq
+        if (t < 0) t = 0
+        else if (t > 1) t = 1
+      }
+
+      const px = ax + t * vx
+      const py = ay + t * vy
+      const dSq = px * px + py * py
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq
+        bestSeg = i
+        bestLat = aLat + t * (bLat - aLat)
+        bestLng = aLng + t * (bLng - aLng)
+      }
+    }
+
+    return {
+      distM: Math.sqrt(bestDistSq),
+      segmentIndex: bestSeg,
+      snappedLat: bestLat,
+      snappedLng: bestLng
+    }
+  }
+
+  const maxSeg = n - 2
+  let best = null
+  if (typeof hintIdx === 'number' && hintIdx >= 0 && hintIdx <= maxSeg) {
+    const winStart = Math.max(0, hintIdx - 4)
+    const winEnd = Math.min(maxSeg, hintIdx + 28)
+    best = scanRange(winStart, winEnd)
+  }
+  if (!best || best.distM > 35) {
+    const full = scanRange(0, maxSeg)
+    if (!best || full.distM < best.distM) {
+      best = full
+    }
+  }
+
+  const nextPt = points[best.segmentIndex + 1]
+  const distToNext = haversineDistance(best.snappedLat, best.snappedLng, nextPt[0], nextPt[1])
+  const tailRem =
+    Array.isArray(remDistArr) && remDistArr.length === n ? remDistArr[best.segmentIndex + 1] : 0
+
+  return {
+    snappedLat: best.snappedLat,
+    snappedLng: best.snappedLng,
+    segmentIndex: best.segmentIndex,
+    offRouteM: best.distM,
+    remainingDistM: distToNext + tailRem
+  }
+}
+
 export function formatDistance(meters) {
   if (meters == null || isNaN(meters)) return '--'
   if (meters < 1000) {
