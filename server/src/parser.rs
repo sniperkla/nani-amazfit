@@ -33,6 +33,24 @@ fn dir_path_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)/maps/dir/([^?#]+)").unwrap())
 }
 
+/// Extracts Google Maps Place FTID (`0x<hex>:0x<hex>`) from `!1s...` or `?ftid=...`.
+fn google_ftid_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:!1s|[?&]ftid=)(0x[0-9a-f]+:0x[0-9a-f]+)").unwrap())
+}
+
+fn preview_json_coord_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[null,null,(-?\d+\.\d+),(-?\d+\.\d+)\]").unwrap())
+}
+
+fn thai_admin_prefix_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:Tambon|Amphoe|Chang\s+Wat|Subdistrict|District|Province)\s+").unwrap()
+    })
+}
+
 fn dms_coord_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -446,19 +464,95 @@ fn extract_pin_coords_from_html(body: &str, name_hint: Option<String>) -> Option
     None
 }
 
+pub fn extract_ftid_from_url(url_str: &str) -> Option<String> {
+    let decoded = percent_decode_basic(url_str);
+    for candidate in [url_str, decoded.as_str()] {
+        if let Some(caps) = google_ftid_regex().captures_iter(candidate).last() {
+            if let Some(m) = caps.get(1) {
+                return Some(m.as_str().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a Google Maps FTID (`0x...:0x...`) directly via `/maps/preview/place` deterministic JSON.
+async fn resolve_google_ftid(
+    client: &Client,
+    ftid: &str,
+    name_hint: Option<String>,
+) -> Option<ParsedLocation> {
+    let url = format!(
+        "https://www.google.com/maps/preview/place?hl=en&pb=!1m10!1s{}!3m8!1m3!1d10000!2d100.5!3d13.7!3m2!1i1024!2i768!4f13.1",
+        ftid
+    );
+    let resp = client
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(6))
+        .header("User-Agent", "Mozilla/5.0")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Accept-Encoding", "identity")
+        .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    let caps = preview_json_coord_regex().captures(&body)?;
+    let lat: f64 = caps.get(1)?.as_str().parse().ok()?;
+    let lng: f64 = caps.get(2)?.as_str().parse().ok()?;
+    if !is_valid_coord(lat, lng) {
+        return None;
+    }
+    let name = name_hint
+        .map(|h| clean_dir_place_name(&title_case_if_lower(&h)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Map Pin".to_string());
+    Some(ParsedLocation {
+        name,
+        lat,
+        lng,
+        source: "MAP",
+    })
+}
+
 async fn geocode_with_fallback(client: &Client, query: &str) -> Option<ParsedLocation> {
     if let Some(loc) = geocode_nominatim(client, query).await {
         return Some(loc);
     }
     let stripped = trailing_postal_regex().replace(query, "").trim().to_string();
-    if !stripped.is_empty() && stripped != query {
-        if let Some(loc) = geocode_nominatim(client, &stripped).await {
+    let cleaned = thai_admin_prefix_regex()
+        .replace_all(&stripped, "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !cleaned.is_empty() && cleaned != query {
+        if let Some(loc) = geocode_nominatim(client, &cleaned).await {
             return Some(loc);
         }
     }
-    if let Some(first_part) = query.split(',').next().map(str::trim) {
+    // Try Photon (handles transliterated Thai streets like "Soi Im Chit 3, Phuket" when Nominatim misses)
+    if let Some(loc) = geocode_photon(client, if cleaned.is_empty() { query } else { &cleaned }).await {
+        return Some(loc);
+    }
+    if let Some(first_part) = cleaned.split(',').next().map(str::trim) {
+        let last_part = cleaned.split(',').last().map(str::trim).unwrap_or("");
+        if first_part.len() >= 3 && !last_part.is_empty() && !first_part.eq_ignore_ascii_case(last_part) {
+            let compact = format!("{}, {}", first_part, last_part);
+            if let Some(loc) = geocode_nominatim(client, &compact).await {
+                return Some(loc);
+            }
+            if let Some(loc) = geocode_photon(client, &compact).await {
+                return Some(loc);
+            }
+        }
         if first_part.len() >= 3 && first_part != query {
-            return geocode_nominatim(client, first_part).await;
+            if let Some(loc) = geocode_nominatim(client, first_part).await {
+                return Some(loc);
+            }
+            return geocode_photon(client, first_part).await;
         }
     }
     None
@@ -499,6 +593,8 @@ fn unwrap_consent_continue_url(url_str: &str) -> Option<String> {
 
 async fn resolve_map_url(client: &Client, link: &str) -> Option<ParsedLocation> {
     let mut place_hint = extract_place_name_from_url(link);
+    let mut last_ftid = extract_ftid_from_url(link);
+    let mut resolved_http_200 = false;
 
     // Reuse a shared no-redirect Client (avoids rebuilding TLS cert store per message)
     // and walk redirects hop-by-hop so maps.app.goo.gl 302 Location headers are parsed
@@ -509,16 +605,28 @@ async fn resolve_map_url(client: &Client, link: &str) -> Option<ParsedLocation> 
             if let Some(unwrapped) = unwrap_consent_continue_url(&current) {
                 current = unwrapped;
             }
+            if place_hint.is_none() {
+                place_hint = extract_place_name_from_url(&current);
+            }
+            if let Some(ftid) = extract_ftid_from_url(&current) {
+                last_ftid = Some(ftid);
+            }
+
             if let Some(mut loc) = extract_coords_from_url(&current) {
                 if loc.name == "Map Pin" {
                     if let Some(hint) = place_hint.or_else(|| extract_place_name_from_url(&current)) {
-                        loc.name = title_case_if_lower(&hint);
+                        loc.name = clean_dir_place_name(&title_case_if_lower(&hint));
                     }
                 }
                 return Some(loc);
             }
-            if place_hint.is_none() {
-                place_hint = extract_place_name_from_url(&current);
+
+            // Modern mobile share links (`?g_st=ac`, `?g_st=ic`) redirect to `/maps/place/<name>/data=!4m2!3m1!1s<FTID>`
+            // with no coords in the URL: resolve the FTID directly via Google's preview/place JSON!
+            if let Some(ref ftid) = last_ftid {
+                if let Some(loc) = resolve_google_ftid(client, ftid, place_hint.clone()).await {
+                    return Some(loc);
+                }
             }
 
             let resp = match step_client
@@ -546,52 +654,60 @@ async fn resolve_map_url(client: &Client, link: &str) -> Option<ParsedLocation> 
                 break;
             }
 
+            resolved_http_200 = true;
             if let Ok(body) = resp.text().await {
                 if let Some(loc) = extract_pin_coords_from_html(&body, place_hint.clone()) {
                     return Some(loc);
+                }
+                if let Some(ftid) = extract_ftid_from_url(&body) {
+                    if let Some(loc) = resolve_google_ftid(client, &ftid, place_hint.clone()).await {
+                        return Some(loc);
+                    }
                 }
             }
             break;
         }
     }
 
-    // Final fallback: let default client follow redirects and inspect body / geocode hint
-    if let Ok(r) = client
-        .get(link)
-        .header("User-Agent", "Mozilla/5.0")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
-        .send()
-        .await
-    {
-        let final_url = r.url().to_string();
-        let effective_url = unwrap_consent_continue_url(&final_url).unwrap_or(final_url);
-        if let Some(mut loc) = extract_coords_from_url(&effective_url) {
-            if loc.name == "Map Pin" {
-                if let Some(hint) = place_hint.or_else(|| extract_place_name_from_url(&effective_url)) {
-                    loc.name = title_case_if_lower(&hint);
+    // Final fallback: only re-fetch if step_client didn't already receive an HTTP 200 response
+    if !resolved_http_200 {
+        if let Ok(r) = client
+            .get(link)
+            .header("User-Agent", "Mozilla/5.0")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
+            .send()
+            .await
+        {
+            let final_url = r.url().to_string();
+            let effective_url = unwrap_consent_continue_url(&final_url).unwrap_or(final_url);
+            if place_hint.is_none() {
+                place_hint = extract_place_name_from_url(&effective_url);
+            }
+            if let Some(mut loc) = extract_coords_from_url(&effective_url) {
+                if loc.name == "Map Pin" {
+                    if let Some(hint) = place_hint.clone() {
+                        loc.name = clean_dir_place_name(&title_case_if_lower(&hint));
+                    }
+                }
+                return Some(loc);
+            }
+            if let Some(ftid) = extract_ftid_from_url(&effective_url) {
+                if let Some(loc) = resolve_google_ftid(client, &ftid, place_hint.clone()).await {
+                    return Some(loc);
                 }
             }
-            return Some(loc);
-        }
-        let final_hint = place_hint
-            .clone()
-            .or_else(|| extract_place_name_from_url(&effective_url));
-        if let Ok(body) = r.text().await {
-            if let Some(loc) = extract_pin_coords_from_html(&body, final_hint.clone()) {
-                return Some(loc);
+            if let Ok(body) = r.text().await {
+                if let Some(loc) = extract_pin_coords_from_html(&body, place_hint.clone()) {
+                    return Some(loc);
+                }
             }
         }
-        if let Some(hint) = final_hint {
-            if let Some(mut loc) = geocode_with_fallback(client, &hint).await {
-                loc.name = title_case_if_lower(&hint);
-                loc.source = "MAP";
-                return Some(loc);
-            }
-        }
-    } else if let Some(hint) = place_hint {
+    }
+
+    if let Some(hint) = place_hint {
         if let Some(mut loc) = geocode_with_fallback(client, &hint).await {
-            loc.name = title_case_if_lower(&hint);
+            loc.name = clean_dir_place_name(&title_case_if_lower(&hint));
             loc.source = "MAP";
             return Some(loc);
         }
@@ -706,6 +822,64 @@ pub async fn reverse_geocode_name(client: &Client, lat: f64, lng: f64) -> Option
     })
 }
 
+#[derive(Deserialize)]
+struct PhotonResponse {
+    features: Vec<PhotonFeature>,
+}
+
+#[derive(Deserialize)]
+struct PhotonFeature {
+    geometry: PhotonGeometry,
+    properties: Option<PhotonProperties>,
+}
+
+#[derive(Deserialize)]
+struct PhotonGeometry {
+    coordinates: Vec<f64>,
+}
+
+#[derive(Deserialize)]
+struct PhotonProperties {
+    name: Option<String>,
+    street: Option<String>,
+}
+
+async fn geocode_photon(client: &Client, query: &str) -> Option<ParsedLocation> {
+    let resp = client
+        .get("https://photon.komoot.io/api/")
+        .query(&[("q", query), ("limit", "1")])
+        .timeout(std::time::Duration::from_secs(4))
+        .header("User-Agent", "AmazfitTGNavRust/1.0 (personal-watch-nav)")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed: PhotonResponse = resp.json().await.ok()?;
+    let feat = parsed.features.into_iter().next()?;
+    if feat.geometry.coordinates.len() < 2 {
+        return None;
+    }
+    let lng = feat.geometry.coordinates[0];
+    let lat = feat.geometry.coordinates[1];
+    if !is_valid_coord(lat, lng) {
+        return None;
+    }
+    let name = feat
+        .properties
+        .and_then(|p| p.name.or(p.street))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| query.to_string());
+    Some(ParsedLocation {
+        name,
+        lat,
+        lng,
+        source: "SEARCH",
+    })
+}
+
 async fn geocode_nominatim(client: &Client, query: &str) -> Option<ParsedLocation> {
     let resp = client
         .get("https://nominatim.openstreetmap.org/search")
@@ -790,7 +964,7 @@ pub async fn parse_user_text(client: &Client, text: &str) -> Option<ParsedLocati
         .unwrap_or(trimmed)
         .trim();
     if query.len() >= 2 && !query.starts_with('/') {
-        return geocode_nominatim(client, query).await;
+        return geocode_with_fallback(client, query).await;
     }
 
     None
@@ -878,5 +1052,17 @@ mod tests {
         assert!((loc.lat - 7.89081).abs() < 1e-5);
         assert!((loc.lng - 98.36624).abs() < 1e-5);
         assert_eq!(loc.name, "Central Phuket");
+    }
+
+    #[test]
+    fn extracts_ftid_and_clean_name_from_mobile_g_st_link() {
+        // Exact redirected URL from https://maps.app.goo.gl/bKQVhJBYsZwZAHG79?g_st=ac
+        let url = "https://www.google.com/maps/place/Soi+Im+Chit+3,+Tambon+Talat+Nuea,+Amphoe+Mueang+Phuket,+Chang+Wat+Phuket+83000/data=!4m2!3m1!1s0x305031e25b168063:0x1872b19ed85a17b9!18m1!1e1?utm_source=mstt_1&g_st=ac";
+        assert_eq!(
+            extract_ftid_from_url(url).as_deref(),
+            Some("0x305031e25b168063:0x1872b19ed85a17b9")
+        );
+        let hint = extract_place_name_from_url(url).unwrap();
+        assert_eq!(clean_dir_place_name(&hint), "Soi Im Chit 3");
     }
 }
