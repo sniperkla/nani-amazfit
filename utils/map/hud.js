@@ -55,6 +55,38 @@ export function buildMapWidgets(ctx) {
   })
   ctx.state.widgets.mapImg.setProperty(prop.VISIBLE, false)
 
+  // 2a. Top rim cap for Half-Screen Turn Card (sits behind bezelArc so the rim arc stays visible and NEVER blocks touch)
+  ctx.state.widgets.halfTopRim = createWidget(widget.FILL_RECT, {
+    x: 0,
+    y: 0,
+    w: SCREEN_W,
+    h: 22,
+    color: THEME.surface
+  })
+  ctx.state.widgets.halfTopRim.setProperty(prop.VISIBLE, false)
+
+  // 2b. Perimeter Top-Bezel Turn-Approach Arc (strictly BELOW touchLayer & all buttons so its 468x468 box never swallows touches)
+  createWidget(widget.ARC, {
+    x: 6,
+    y: 6,
+    w: 468,
+    h: 468,
+    start_angle: BEZEL_ARC_START,
+    end_angle: BEZEL_ARC_END,
+    line_width: 5,
+    color: THEME.borderSubtle
+  })
+  ctx.state.widgets.bezelArcFill = createWidget(widget.ARC, {
+    x: 6,
+    y: 6,
+    w: 468,
+    h: 468,
+    start_angle: BEZEL_ARC_START,
+    end_angle: BEZEL_ARC_START + 8,
+    line_width: 5,
+    color: THEME.cyan
+  })
+
   // 3. Full-screen transparent drag layer (sits below all HUD controls)
   const touchLayer = createWidget(widget.IMG, {
     x: 0,
@@ -601,12 +633,12 @@ export function buildMapWidgets(ctx) {
     } catch (_) {}
   }
 
-  // 11. Half-Screen Turn-Approach Takeover (strictly bezel-chord safe across every row)
+  // 11. Half-Screen Turn-Approach Takeover (strictly bezel-chord safe across every row; starts at y=18 below top bezel arc)
   ctx.state.widgets.halfBg = createWidget(widget.FILL_RECT, {
     x: 0,
-    y: 0,
+    y: 18,
     w: SCREEN_W,
-    h: 242,
+    h: 224,
     color: THEME.surface
   })
   ctx.state.widgets.halfDivider = createWidget(widget.FILL_RECT, {
@@ -618,7 +650,7 @@ export function buildMapWidgets(ctx) {
   })
   ctx.state.widgets.halfArrowBg = createWidget(widget.FILL_RECT, {
     x: 202,
-    y: 20,
+    y: 22,
     w: 76,
     h: 66,
     radius: 24,
@@ -626,7 +658,7 @@ export function buildMapWidgets(ctx) {
   })
   ctx.state.widgets.halfArrowStroke = createWidget(widget.STROKE_RECT, {
     x: 202,
-    y: 20,
+    y: 22,
     w: 76,
     h: 66,
     radius: 24,
@@ -635,7 +667,7 @@ export function buildMapWidgets(ctx) {
   })
   ctx.state.widgets.halfArrow = createWidget(widget.TEXT, {
     x: 202,
-    y: 20,
+    y: 22,
     w: 76,
     h: 66,
     color: THEME.cyan,
@@ -671,7 +703,7 @@ export function buildMapWidgets(ctx) {
   ctx.state.widgets.halfEtaMeta = createWidget(widget.TEXT, {
     x: 44,
     y: 170,
-    w: 276,
+    w: 266,
     h: 22,
     color: THEME.textMuted,
     text_size: 15,
@@ -683,7 +715,7 @@ export function buildMapWidgets(ctx) {
   ctx.state.widgets.halfProgTrack = createWidget(widget.FILL_RECT, {
     x: 44,
     y: 198,
-    w: 276,
+    w: 266,
     h: 10,
     radius: 5,
     color: THEME.surfaceMuted
@@ -699,28 +731,29 @@ export function buildMapWidgets(ctx) {
   const halfTapArea = createWidget(widget.IMG, {
     x: 0,
     y: 0,
-    w: 328,
-    h: 238,
+    w: SCREEN_W,
+    h: 242,
     src: ''
   })
   halfTapArea.addEventListener(event.CLICK_UP, () => {
     ctx.toggleHudLayout()
   })
   ctx.state.widgets.halfActionBtn = createWidget(widget.BUTTON, {
-    x: 332,
-    y: 180,
-    w: 102,
-    h: 38,
-    radius: 19,
+    x: 320,
+    y: 174,
+    w: 116,
+    h: 46,
+    radius: 23,
     normal_color: THEME.surfaceElevated,
     press_color: THEME.cyanAction,
-    color: THEME.textSecondary,
-    text_size: 16,
+    color: THEME.textPrimary,
+    text_size: 17,
     text: '▴ HIDE',
     click_func: () => ctx.toggleHudLayout()
   })
 
   ctx.state.widgets.halfTurnGroup = [
+    ctx.state.widgets.halfTopRim,
     ctx.state.widgets.halfBg,
     ctx.state.widgets.halfDivider,
     ctx.state.widgets.halfArrowBg,
@@ -739,28 +772,6 @@ export function buildMapWidgets(ctx) {
       ctx.state.widgets.halfTurnGroup[i].setProperty(prop.VISIBLE, false)
     } catch (_) {}
   }
-
-  // 11b. Perimeter Top-Bezel Turn-Approach Arc (sits cleanly above both Compact & Half-Screen HUD, below Exit Modal)
-  createWidget(widget.ARC, {
-    x: 6,
-    y: 6,
-    w: 468,
-    h: 468,
-    start_angle: BEZEL_ARC_START,
-    end_angle: BEZEL_ARC_END,
-    line_width: 5,
-    color: THEME.borderSubtle
-  })
-  ctx.state.widgets.bezelArcFill = createWidget(widget.ARC, {
-    x: 6,
-    y: 6,
-    w: 468,
-    h: 468,
-    start_angle: BEZEL_ARC_START,
-    end_angle: BEZEL_ARC_START + 8,
-    line_width: 5,
-    color: THEME.cyan
-  })
 
   // 12. Exit Confirmation Overlay (prevents accidental swipe-back mid-ride)
   const exitBlocker = createWidget(widget.IMG, {
@@ -929,7 +940,7 @@ export const hudMethods = {
   toggleHudLayout() {
     if (this.state.halfTurnVisible) {
       this.state.hudPinnedHalf = false
-      this.state.halfDismissedStepKey = this.state.nextStepKey || '__dismissed__'
+      this.state.halfDismissedStepKey = this.state.nextStepKey || '__none__'
       if (this.currentStyle() === 'txt') {
         this.state.mapStyleIdx = 0
         if (this.state.widgets.styleBtn) {
@@ -959,11 +970,12 @@ export const hudMethods = {
 
     const isTxtMode = this.currentStyle() === 'txt'
     const nearThreshM = this.state.halfTurnVisible ? HALF_TURN_HIDE_M : HALF_TURN_TRIGGER_M
+    const curStepKey = this.state.nextStepKey || '__none__'
     const isNearTurn =
       !this.state.arrivedNotified &&
       this.state.nextStepActionable &&
       this.state.nextStepDistM <= nearThreshM &&
-      this.state.nextStepKey !== this.state.halfDismissedStepKey
+      curStepKey !== this.state.halfDismissedStepKey
     const shouldShow =
       !this.destroyed &&
       !this.state.dragActive &&
@@ -1056,11 +1068,11 @@ export const hudMethods = {
           : ''
 
     const rawProgW = this.state.arrivedNotified
-      ? 276
+      ? 266
       : distM <= HALF_TURN_TRIGGER_M
-        ? Math.max(16, Math.round(276 * (1 - Math.max(0, distM) / HALF_TURN_TRIGGER_M)))
+        ? Math.max(16, Math.round(266 * (1 - Math.max(0, distM) / HALF_TURN_TRIGGER_M)))
         : 24
-    const progW = rawProgW >= 274 ? 276 : Math.max(16, Math.round(rawProgW / 4) * 4)
+    const progW = rawProgW >= 264 ? 266 : Math.max(16, Math.round(rawProgW / 4) * 4)
     const arrowText = this.state.lastHudArrow || '↑'
     const btnText = isTxtMode ? '▴ MAP' : '▴ HIDE'
 
@@ -1074,6 +1086,9 @@ export const hudMethods = {
     if (this.state.widgets.halfBg && (changed || c.halfBg !== bgColor)) {
       c.halfBg = bgColor
       this.state.widgets.halfBg.setProperty(prop.COLOR, bgColor)
+      if (this.state.widgets.halfTopRim) {
+        this.state.widgets.halfTopRim.setProperty(prop.COLOR, bgColor)
+      }
     }
     if (this.state.widgets.halfDivider && (changed || c.halfAccent !== accentColor)) {
       this.state.widgets.halfDivider.setProperty(prop.COLOR, accentColor)
