@@ -22,6 +22,17 @@ fn exact_pin_3d4d_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)").unwrap())
 }
 
+/// Google Maps `/maps/dir/` encodes destination waypoints as `!2m2!1d<LNG>!2d<LAT>` (longitude first!).
+fn dir_waypoint_1d2d_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"!2m2!1d(-?\d+\.\d+)!2d(-?\d+\.\d+)").unwrap())
+}
+
+fn dir_path_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)/maps/dir/([^?#]+)").unwrap())
+}
+
 fn dms_coord_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -71,7 +82,7 @@ fn place_name_regex() -> &'static Regex {
 
 fn query_name_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)[?&](?:q|query)=([^&]+)").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)[?&](?:q|query|destination|daddr)=([^&]+)").unwrap())
 }
 
 fn plain_coord_regex() -> &'static Regex {
@@ -105,6 +116,63 @@ fn parse_dms_coords(text: &str) -> Option<(f64, f64)> {
     }
 }
 
+/// Extracts the last non-empty destination path segment from a `/maps/dir/<origin>/<dest>/@...` URL.
+fn extract_dir_destination_segment(url_str: &str) -> Option<String> {
+    let caps = dir_path_regex().captures(url_str)?;
+    let tail = caps.get(1)?.as_str();
+    let mut last_seg: Option<&str> = None;
+    for seg in tail.split('/') {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.starts_with('@') || s.starts_with("data=") || s.starts_with("am=") {
+            break;
+        }
+        last_seg = Some(s);
+    }
+    let raw = last_seg?;
+    let clean = percent_decode_basic(raw).replace('+', " ");
+    let normalized = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn clean_dir_place_name(raw: &str) -> String {
+    let no_zip = trailing_postal_regex().replace(raw.trim(), "").trim().to_string();
+    // Keep concise readable title if comma-separated (e.g. "Roti Chaofa, 44 Chao Fa Rd, Phuket")
+    let mut primary = no_zip
+        .split(',')
+        .next()
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 3)
+        .unwrap_or(no_zip.as_str())
+        .to_string();
+    // Strip trailing Thai subdistrict/district boilerplate for crisp watch display
+    for marker in [" ตำบล", " ต.", " แขวง", " อำเภอ", " อ."] {
+        if let Some(pos) = primary.find(marker) {
+            if primary[..pos].chars().count() >= 3 {
+                primary.truncate(pos);
+            }
+        }
+    }
+    let trimmed = primary.trim();
+    if trimmed.chars().count() <= 44 {
+        return trimmed.to_string();
+    }
+    // Truncate cleanly on a word boundary when > 44 chars
+    let cut: String = trimmed.chars().take(44).collect();
+    if let Some(last_sp) = cut.rfind(' ') {
+        if last_sp >= 8 {
+            return cut[..last_sp].trim().to_string();
+        }
+    }
+    cut
+}
+
 pub fn extract_place_name_from_url(url_str: &str) -> Option<String> {
     if let Some(caps) = place_name_regex().captures(url_str) {
         let raw = caps.get(1)?.as_str();
@@ -114,6 +182,14 @@ pub fn extract_place_name_from_url(url_str: &str) -> Option<String> {
             && !dms_coord_regex().is_match(&clean)
         {
             return Some(clean);
+        }
+    }
+    if let Some(dir_dest) = extract_dir_destination_segment(url_str) {
+        if !plain_coord_regex().is_match(&dir_dest) && !dms_coord_regex().is_match(&dir_dest) {
+            let concise = clean_dir_place_name(&dir_dest);
+            if !concise.is_empty() {
+                return Some(concise);
+            }
         }
     }
     if let Some(caps) = query_name_regex().captures(url_str) {
@@ -129,9 +205,65 @@ pub fn extract_place_name_from_url(url_str: &str) -> Option<String> {
     None
 }
 
+fn extract_last_1d2d_waypoint(url_str: &str, decoded: &str) -> Option<(f64, f64)> {
+    for candidate in [url_str, decoded] {
+        if let Some(caps) = dir_waypoint_1d2d_regex().captures_iter(candidate).last() {
+            if let (Ok(lng), Ok(lat)) = (
+                caps.get(1).map(|m| m.as_str()).unwrap_or("").parse::<f64>(),
+                caps.get(2).map(|m| m.as_str()).unwrap_or("").parse::<f64>(),
+            ) {
+                if is_valid_coord(lat, lng) {
+                    return Some((lat, lng));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn extract_coords_from_url(url_str: &str) -> Option<ParsedLocation> {
     let decoded = percent_decode_basic(url_str);
     let name = extract_place_name_from_url(url_str).unwrap_or_else(|| "Map Pin".to_string());
+
+    // 0. Google Maps Directions links (`/maps/dir/<origin>/<dest>/@viewport/data=...!2m2!1d<LNG>!2d<LAT>`):
+    //    Always resolve the FINAL destination, never the origin or the `@` camera midpoint!
+    if url_str.to_ascii_lowercase().contains("/maps/dir/") {
+        if let Some(dest_seg) = extract_dir_destination_segment(url_str) {
+            // 0a. Destination segment itself is raw DMS or decimal coordinates (e.g. /maps/dir/Origin/7.89,98.36/)
+            if let Some((lat, lng)) = parse_dms_coords(&dest_seg) {
+                return Some(ParsedLocation {
+                    name,
+                    lat,
+                    lng,
+                    source: "MAP",
+                });
+            }
+            if let Some(caps) = plain_coord_regex().captures(&dest_seg) {
+                if let (Ok(lat), Ok(lng)) = (
+                    caps.get(1).map(|m| m.as_str()).unwrap_or("").parse::<f64>(),
+                    caps.get(2).map(|m| m.as_str()).unwrap_or("").parse::<f64>(),
+                ) {
+                    if is_valid_coord(lat, lng) {
+                        return Some(ParsedLocation {
+                            name,
+                            lat,
+                            lng,
+                            source: "MAP",
+                        });
+                    }
+                }
+            }
+        }
+        // 0b. Destination waypoint protobuf (`!2m2!1d<LNG>!2d<LAT>`) — take the LAST waypoint (= destination)
+        if let Some((lat, lng)) = extract_last_1d2d_waypoint(url_str, &decoded) {
+            return Some(ParsedLocation {
+                name,
+                lat,
+                lng,
+                source: "MAP",
+            });
+        }
+    }
 
     // 1. Prefer the last !3d<lat>!4d<lng> pin (exact destination pin, not @ camera center)
     for candidate in [url_str, decoded.as_str()] {
@@ -150,6 +282,16 @@ pub fn extract_coords_from_url(url_str: &str) -> Option<ParsedLocation> {
                 }
             }
         }
+    }
+
+    // 1b. Also check `!2m2!1d<lng>!2d<lat>` for non-dir protobuf URLs lacking !3d/!4d
+    if let Some((lat, lng)) = extract_last_1d2d_waypoint(url_str, &decoded) {
+        return Some(ParsedLocation {
+            name,
+            lat,
+            lng,
+            source: "MAP",
+        });
     }
 
     // 2. Check DMS coordinates in /maps/place/7°52'51.0"N+98°22'23.2"E/ before falling back to @ viewport
@@ -248,6 +390,43 @@ pub fn extract_coords_from_text(text: &str) -> Option<ParsedLocation> {
 }
 
 fn extract_pin_coords_from_html(body: &str, name_hint: Option<String>) -> Option<ParsedLocation> {
+    // 1. Exact !3d<LAT>!4d<LNG> pin first
+    if let Some(caps) = exact_pin_3d4d_regex().captures(body) {
+        if let (Ok(lat), Ok(lng)) = (
+            caps.get(1).map(|m| m.as_str()).unwrap_or("").parse::<f64>(),
+            caps.get(2).map(|m| m.as_str()).unwrap_or("").parse::<f64>(),
+        ) {
+            if is_valid_coord(lat, lng) {
+                return Some(ParsedLocation {
+                    name: name_hint
+                        .map(|h| title_case_if_lower(&h))
+                        .unwrap_or_else(|| "Map Pin".to_string()),
+                    lat,
+                    lng,
+                    source: "MAP",
+                });
+            }
+        }
+    }
+    // 2. Directions waypoint `!2m2!1d<LNG>!2d<LAT>` (last waypoint = destination)
+    if let Some(caps) = dir_waypoint_1d2d_regex().captures_iter(body).last() {
+        if let (Ok(lng), Ok(lat)) = (
+            caps.get(1).map(|m| m.as_str()).unwrap_or("").parse::<f64>(),
+            caps.get(2).map(|m| m.as_str()).unwrap_or("").parse::<f64>(),
+        ) {
+            if is_valid_coord(lat, lng) {
+                return Some(ParsedLocation {
+                    name: name_hint
+                        .map(|h| title_case_if_lower(&h))
+                        .unwrap_or_else(|| "Map Pin".to_string()),
+                    lat,
+                    lng,
+                    source: "MAP",
+                });
+            }
+        }
+    }
+    // 3. Fallback HTML pin patterns ([null,null,lat,lng], @lat,lng)
     for pat in html_pin_coord_patterns() {
         if let Some(caps) = pat.captures(body) {
             let lat: f64 = caps.get(1)?.as_str().parse().ok()?;
@@ -672,5 +851,32 @@ mod tests {
         assert!((loc.lat - 7.880833).abs() < 1e-4);
         assert!((loc.lng - 98.373111).abs() < 1e-4);
         assert_eq!(loc.name, "Home");
+    }
+
+    #[test]
+    fn extracts_dir_destination_1d2d_over_viewport_midpoint() {
+        // Exact redirected URL from https://maps.app.goo.gl/fhSP3QYzETPyG4JE8
+        let url = "https://www.google.com/maps/dir/7.8765833,98.38391/%E0%B9%82%E0%B8%A3%E0%B8%95%E0%B8%B5%E0%B9%80%E0%B8%88%E0%B9%89%E0%B8%B2%E0%B8%9F%E0%B9%89%E0%B8%B2+44+%E0%B8%96.+%E0%B9%80%E0%B8%88%E0%B9%89%E0%B8%B2%E0%B8%9F%E0%B9%89%E0%B8%B2%E0%B8%95%E0%B8%B0%E0%B8%A7%E0%B8%B1%E0%B8%99%E0%B8%AD%E0%B8%AD%E0%B8%81+%E0%B8%95%E0%B8%B3%E0%B8%9A%E0%B8%A5%E0%B8%95%E0%B8%A5%E0%B8%B2%E0%B8%94%E0%B9%80%E0%B8%AB%E0%B8%99%E0%B8%B7%E0%B8%AD+%E0%B8%AD%E0%B8%B3%E0%B9%80%E0%B8%A0%E0%B8%AD%E0%B9%80%E0%B8%A1%E0%B8%B7%E0%B8%AD%E0%B8%87%E0%B8%A0%E0%B8%B9%E0%B9%80%E0%B8%81%E0%B9%87%E0%B8%95+%E0%B8%A0%E0%B8%B9%E0%B9%80%E0%B8%81%E0%B9%87%E0%B8%95+83000/@7.8772919,98.3808989,448m/data=!3m2!1e3!4b1!4m9!4m8!1m1!4e1!1m5!1m1!1s0x305031e3d3af910b:0x36c3bb13102ad211!2m2!1d98.3805347!2d7.8782199?entry=tts";
+        let loc = extract_coords_from_url(url).unwrap();
+        assert!((loc.lat - 7.8782199).abs() < 1e-6);
+        assert!((loc.lng - 98.3805347).abs() < 1e-6);
+        assert!(loc.name.starts_with("โรตีเจ้าฟ้า"));
+    }
+
+    #[test]
+    fn extracts_dir_raw_coord_destination_over_origin_waypoint() {
+        let url = "https://www.google.com/maps/dir/Origin+Shop/7.89081,98.36624/@7.8800,98.3700,15z/data=!4m8!4m7!1m5!1m1!1s0x0:0x1!2m2!1d98.3800!2d7.8700!1m0";
+        let loc = extract_coords_from_url(url).unwrap();
+        assert!((loc.lat - 7.89081).abs() < 1e-5);
+        assert!((loc.lng - 98.36624).abs() < 1e-5);
+    }
+
+    #[test]
+    fn extracts_dir_last_waypoint_in_multi_stop_route() {
+        let url = "https://www.google.com/maps/dir/Start+A/Central+Phuket/@7.88,98.37,14z/data=!4m14!4m13!1m5!1m1!1s0x0:0x1!2m2!1d98.38391!2d7.87658!1m5!1m1!1s0x0:0x2!2m2!1d98.36624!2d7.89081!3e0";
+        let loc = extract_coords_from_url(url).unwrap();
+        assert!((loc.lat - 7.89081).abs() < 1e-5);
+        assert!((loc.lng - 98.36624).abs() < 1e-5);
+        assert_eq!(loc.name, "Central Phuket");
     }
 }
