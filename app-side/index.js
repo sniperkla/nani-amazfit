@@ -2,7 +2,7 @@ import { BaseSideService } from '@zeppos/zml/base-side'
 
 const MAX_DESTINATIONS = 25
 const MAX_OFFLINE_ROUTE_AGE_MS = 6 * 60 * 60 * 1000
-let mapTransferSeq = 0
+let mapTransferSeq = Math.floor(Date.now() / 1000) % 32
 let voiceTransferSeq = 0
 let activeMapTx = null
 let activeMapDl = null
@@ -104,7 +104,11 @@ function saveCachedOfflineRoute(params, data) {
 function matchOfflineRoute(cached, params) {
   if (!cached || !params) return false
   const reqMode = params.mode || getTravelMode()
-  if (cached.mode && reqMode && cached.mode !== reqMode) return false
+  if (cached.mode && reqMode && cached.mode !== reqMode) {
+    const cachedFoot = cached.mode === 'foot'
+    const reqFoot = reqMode === 'foot'
+    if (cachedFoot !== reqFoot) return false
+  }
   if (cached.dest_id && params.dest_id && String(cached.dest_id) === String(params.dest_id)) {
     return true
   }
@@ -246,7 +250,7 @@ async function handleNavUpdate(params) {
       return data
     } catch (err) {
       const cached = getCachedOfflineRoute()
-      if (cached && matchOfflineRoute(cached, payload) && !payload.session_id) {
+      if (cached && matchOfflineRoute(cached, payload) && (!payload.session_id || payload.force_reroute)) {
         return {
           ok: true,
           offline: true,

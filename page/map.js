@@ -131,6 +131,7 @@ Page(
                     filePath: it.filePath,
                     lat: it.lat,
                     lng: it.lng,
+                    userFix: it.userFix || null,
                     zoom: it.zoom,
                     style: it.style || 'dark',
                     heading: it.heading || 0,
@@ -138,6 +139,7 @@ Page(
                     size: it.size || MAP_IMG_SIZE,
                     routeVer: 0,
                     destId: it.destId || '',
+                    restoredFromDisk: true,
                     ts: it.ts
                   })
                 }
@@ -200,19 +202,18 @@ Page(
             this.state.gpsFix
           ) {
             const initCenter = this.state.gpsFix
-            const initHit =
-              this.findCachedMapTile(
-                initCenter,
-                this.activeTileZoom(),
-                this.effectiveTileStyle(),
-                0,
-                false,
-                true
-              ) || this.findBestOfflineTile(initCenter, this.effectiveTileStyle())
+            const initHit = this.findCachedMapTile(
+              initCenter,
+              this.activeTileZoom(),
+              this.effectiveTileStyle(),
+              0,
+              false,
+              false
+            )
             const curDestId = this.currentDestKey()
             if (
               initHit &&
-              initHit.distPx <= 155 &&
+              initHit.distPx <= 120 &&
               (!initHit.entry.destId || !curDestId || initHit.entry.destId === curDestId)
             ) {
               this.state.hasRealMapImg = true
@@ -220,7 +221,9 @@ Page(
               this.state.tileZoom = initHit.entry.zoom
               this.state.tileHeading = initHit.entry.heading || 0
               this.state.tileImgSize = initHit.entry.size || MAP_IMG_SIZE
-              this.state.lastMapUserFix = { lat: initHit.entry.lat, lng: initHit.entry.lng }
+              this.state.lastMapUserFix = initHit.entry.userFix
+                ? { lat: initHit.entry.userFix.lat, lng: initHit.entry.userFix.lng }
+                : { lat: initHit.entry.lat, lng: initHit.entry.lng }
               this.state.mapStatusTag = 'CACHE'
               if (this.state.widgets.mapImg) {
                 const initX = Math.max(-120, Math.min(120, initHit.offX || 0))

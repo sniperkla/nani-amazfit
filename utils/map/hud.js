@@ -1036,8 +1036,9 @@ export const hudMethods = {
           }
         }
       }
-      if (
-        !this.isVectorLayerActive() &&
+      if (this.isVectorLayerActive()) {
+        this.drawVectorMap()
+      } else if (
         this.state.hasRealMapImg &&
         !this.state.dragActive &&
         !this.state.freePan &&

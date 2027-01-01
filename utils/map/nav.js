@@ -60,7 +60,8 @@ export const navMethods = {
     }, 120000)
   },
 
-  // Lightweight 5s housekeeping: decays frozen speed at red lights & keeps arrival clock fresh
+  // Lightweight 5s housekeeping: decays frozen speed at red lights, keeps arrival clock fresh,
+  // and probes server recovery while offline even when stationary/indoors without fresh GPS ticks.
   startHousekeeping() {
     if (this.housekeepingTimer) clearInterval(this.housekeepingTimer)
     this.lastClockRefreshTs = Date.now()
@@ -79,6 +80,15 @@ export const navMethods = {
             this.updateHalfScreenTurnHud()
           }
         }
+      }
+      if (
+        this.state.offlineMode &&
+        !this.state.syncInFlight &&
+        this.state.gpsFix &&
+        this.state.dest &&
+        now - (this.state.lastNavSyncTs || 0) >= 10000
+      ) {
+        this.syncNavUpdate(Boolean(!this.state.sessionId), false)
       }
     }, 5000)
   },
@@ -238,7 +248,12 @@ export const navMethods = {
       if (typeof saved.ts !== 'number' || Date.now() - saved.ts > MAX_CACHED_ROUTE_AGE_MS) {
         return false
       }
-      if (saved.mode && saved.mode !== this.state.travelMode) return false
+      // Allow reusing cached moto <-> driving routes offline (same road network); only block foot <-> vehicle mismatch
+      if (saved.mode && saved.mode !== this.state.travelMode) {
+        const savedFoot = saved.mode === 'foot'
+        const curFoot = this.state.travelMode === 'foot'
+        if (savedFoot !== curFoot) return false
+      }
 
       const curKey = destKeyFor(this.state.dest)
       const sameKey = Boolean(curKey && saved.destKey && saved.destKey === curKey)
@@ -277,7 +292,7 @@ export const navMethods = {
     if (!Array.isArray(this.state.routePoints) || this.state.routePoints.length < 2) return
     if (!force && !this.routeCacheDirty) return
     const now = Date.now()
-    if (!force && now - (this.lastRouteCacheSaveTs || 0) < 15000) return
+    // routeCacheDirty is only flagged on route init/reroute — persist immediately so reroutes right after launch are never lost!
     this.routeCacheDirty = false
     this.lastRouteCacheSaveTs = now
     try {
@@ -302,12 +317,21 @@ export const navMethods = {
     const wasOffline = this.state.offlineMode
     this.state.offlineMode = true
     if (!wasOffline) {
-      this.updateBottomSub()
-      if (this.state.routePoints.length >= 2) {
-        showToast({ content: 'Offline · Cached route' })
+      // Remember 2.5D preference so we can restore it cleanly once back online
+      if (this.state.tilt25d) {
+        this.savedTiltBeforeOffline = true
       }
+      this.updateBottomSub()
       if (this.state.gpsFix) {
         this.updateLocalRouteProgress(this.state.gpsFix.lat, this.state.gpsFix.lng, Date.now())
+      }
+      if (this.currentStyle() !== 'vec') {
+        this.applyOfflineTileOrVector(this.state.snappedFix || this.state.gpsFix)
+      } else {
+        showToast({
+          content:
+            this.state.routePoints.length >= 2 ? 'Offline · Cached route' : 'Offline · Direct radar'
+        })
       }
     }
   },
@@ -320,6 +344,10 @@ export const navMethods = {
     this.state.offlineVectorFallback = false
     this.state.consecutiveSyncFails = 0
     this.state.consecutiveTileFails = 0
+    if (this.savedTiltBeforeOffline) {
+      this.state.tilt25d = true
+      this.savedTiltBeforeOffline = false
+    }
     if (wasVecFallback) {
       this.syncLayerVisibility()
       this.updateOrientBtn()
@@ -417,7 +445,33 @@ export const navMethods = {
   },
 
   updateLocalRouteProgress(lat, lng, now) {
-    if (this.state.arrivedNotified || this.state.routePoints.length < 2) return
+    if (this.state.arrivedNotified || !this.state.dest) return
+
+    // Direct offline guidance fallback when no cached polyline exists yet (never stuck on "Routing..." / "-- km")
+    if (this.state.routePoints.length < 2) {
+      if (!this.state.offlineMode) return
+      const directM = Math.max(
+        0,
+        haversineDistance(lat, lng, this.state.dest.lat, this.state.dest.lng)
+      )
+      const fallbackMps =
+        this.state.speedKmh >= 6
+          ? this.state.speedKmh / 3.6
+          : this.state.travelMode === 'foot'
+            ? 1.4
+            : 9.5
+      const directEtaS = Math.round(directM / fallbackMps)
+      this.state.lastLiveRemDistM = directM
+      this.state.lastLiveEtaS = directEtaS
+      const nextBottomTxt = `${formatDistance(directM)} · ${formatEta(directEtaS)}`
+      if (nextBottomTxt !== this.state.lastBottomMainText) {
+        this.setBottomMain(nextBottomTxt)
+      }
+      this.updateOfflineTurnGuidance(lat, lng, directM, directEtaS)
+      this.updateBottomSub()
+      return
+    }
+
     const snap = snapToPolyline(
       lat,
       lng,
@@ -479,12 +533,43 @@ export const navMethods = {
     this.state.lastLiveRemDistM = liveRemM
     this.state.lastLiveEtaS = liveEtaS
 
-    if (runOfflineEngine && snap.offRouteM < 85) {
-      const nextBottomTxt = `${formatDistance(liveRemM)} · ${formatEta(liveEtaS)}`
+    if (runOfflineEngine) {
+      // Even if rider detours off the cached polyline (>85m) while offline, keep distance, ETA, and arrival live!
+      const effRemM =
+        snap.offRouteM < 85
+          ? liveRemM
+          : Math.max(0, haversineDistance(lat, lng, this.state.dest.lat, this.state.dest.lng))
+      const effEtaS =
+        snap.offRouteM < 85
+          ? liveEtaS
+          : Math.round(
+              effRemM /
+                (this.state.speedKmh >= 6
+                  ? this.state.speedKmh / 3.6
+                  : this.state.travelMode === 'foot'
+                    ? 1.4
+                    : 9.5)
+            )
+      this.state.lastLiveRemDistM = effRemM
+      this.state.lastLiveEtaS = effEtaS
+      const nextBottomTxt = `${formatDistance(effRemM)} · ${formatEta(effEtaS)}`
       if (nextBottomTxt !== this.state.lastBottomMainText) {
         this.setBottomMain(nextBottomTxt)
       }
-      this.updateOfflineTurnGuidance(lat, lng, liveRemM, liveEtaS)
+      if (snap.offRouteM < 85) {
+        this.updateOfflineTurnGuidance(lat, lng, effRemM, effEtaS)
+      } else {
+        // Detoured off cached route while offline: show direct bearing + still check arrival
+        if (effRemM <= 35) {
+          this.updateOfflineTurnGuidance(lat, lng, effRemM, effEtaS)
+        } else {
+          const brg = Math.round(bearingDegrees(lat, lng, this.state.dest.lat, this.state.dest.lng))
+          this.state.nextStepDistM = effRemM
+          this.state.nextStepActionable = false
+          this.setTopHud('↑', formatDistance(effRemM), `Direct · ${brg}°`)
+          this.updateHalfScreenTurnHud()
+        }
+      }
       this.updateBottomSub()
       return
     }
@@ -914,12 +999,11 @@ export const navMethods = {
           this.state.consecutiveSyncFails = (this.state.consecutiveSyncFails || 0) + 1
           const bypass = Boolean(this.pendingBypassMapCache)
           this.pendingBypassMapCache = false
-          // Require 2 consecutive failures before flashing OFFLINE to avoid tower-handoff flapping
-          if (this.state.consecutiveSyncFails >= 2 && this.state.routePoints.length >= 2) {
+          // Cold start offline (no sessionId yet) -> activate offline map IMMEDIATELY on first failure;
+          // mid-ride -> require 2 consecutive failures (or explicit offline + tile fail) to avoid tower-handoff flapping.
+          const coldOffline = !this.state.sessionId && Boolean(res && res.offline)
+          if (coldOffline || this.state.consecutiveSyncFails >= 2) {
             this.enterOfflineMode()
-            if (!this.state.hasRealMapImg || this.state.offlineVectorFallback) {
-              this.applyOfflineTileOrVector(this.state.snappedFix || this.state.gpsFix)
-            }
             return
           }
           if ((!this.state.hasRealMapImg || bypass) && this.currentStyle() !== 'vec') {
@@ -1103,11 +1187,12 @@ export const navMethods = {
         if (this.currentStyle() === 'vec') {
           this.drawVectorMap()
         } else if (
-          !this.state.freePan &&
-          !this.state.overviewMode &&
-          (!this.state.hasRealMapImg || !hadSession || res.rerouted || bypass || recoveredFromOffline)
+          recoveredFromOffline ||
+          (!this.state.freePan &&
+            !this.state.overviewMode &&
+            (!this.state.hasRealMapImg || !hadSession || res.rerouted || bypass))
         ) {
-          this.queueMapTile(true, bypass)
+          this.queueMapTile(true, bypass || recoveredFromOffline)
         }
       })
       .catch(() => {
@@ -1116,11 +1201,9 @@ export const navMethods = {
         this.state.consecutiveSyncFails = (this.state.consecutiveSyncFails || 0) + 1
         const bypass = Boolean(this.pendingBypassMapCache)
         this.pendingBypassMapCache = false
-        if (this.state.consecutiveSyncFails >= 2 && this.state.routePoints.length >= 2) {
+        // BLE completely disconnected or timed out: enter offline immediately on cold start or after 2 failures mid-ride
+        if (!this.state.sessionId || this.state.consecutiveSyncFails >= 2) {
           this.enterOfflineMode()
-          if (!this.state.hasRealMapImg || this.state.offlineVectorFallback) {
-            this.applyOfflineTileOrVector(this.state.snappedFix || this.state.gpsFix)
-          }
           return
         }
         if ((!this.state.hasRealMapImg || bypass) && this.currentStyle() !== 'vec') {

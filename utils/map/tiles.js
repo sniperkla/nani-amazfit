@@ -122,7 +122,7 @@ export const tileMethods = {
     return best
   },
 
-  // Relaxed search across all surrounding cached tiles (cross-zoom & tilt fallback) for tunnel/dead-zone recovery
+  // Relaxed search across surrounding cached 2D tiles (only flat 2D tiles from this session or fresh non-tilted tiles)
   findBestOfflineTile(centerFix, preferredStyle) {
     const list = this.state.mapTileCache
     if (!Array.isArray(list) || list.length === 0 || !centerFix) return null
@@ -132,10 +132,14 @@ export const tileMethods = {
     let bestScore = Infinity
     for (let i = 0; i < list.length; i++) {
       const it = list[i]
-      if (!it || !it.filePath) continue
+      // Never shift a 2.5D perspective tile in 2D offset math or trust unverified cross-session disk slots offline
+      if (!it || !it.filePath || it.tilt || it.restoredFromDisk) continue
       const off = this.calcTileScreenOffset(it, centerFix)
-      if (!off || off.distPx > 230) continue
-      const stylePenalty = it.style === preferredStyle ? 0 : 40
+      if (!off || off.distPx > 140) continue
+      // Only reuse tile if its baked orientation closely matches current view (avoids backwards arrow!)
+      const wantHeading = this.state.headingUp ? this.state.headingDeg || 0 : 0
+      if (angleDiffDeg(it.heading || 0, wantHeading) > 25) continue
+      const stylePenalty = it.style === preferredStyle ? 0 : 35
       const zoomPenalty = Math.abs((it.zoom || 16) - targetZoom) * 28
       const destPenalty = curDestId && it.destId && it.destId !== curDestId ? 90 : 0
       const score = off.distPx + stylePenalty + zoomPenalty + destPenalty
@@ -147,25 +151,43 @@ export const tileMethods = {
     return best
   },
 
-  // Falls back cleanly to best covering cached tile or offline vector route canvas when cellular drops
+  // Falls back cleanly to a verified nearby 2D tile or real-time Vector Radar (works with cached route OR direct bearing!)
   applyOfflineTileOrVector(centerFix) {
     if (this.destroyed || this.currentStyle() === 'vec') return false
     const fix = centerFix || this.state.snappedFix || this.state.gpsFix
-    if (!fix) return false
+    if (!fix && !this.state.dest) return false
 
-    const hit = this.findBestOfflineTile(fix, this.effectiveTileStyle())
-    if (hit && hit.distPx <= 210 && this.state.widgets.mapImg && !this.state.dragActive) {
+    // Cancel any in-flight raster tile retry loop while offline; 8s syncNavUpdate handles recovery cleanly
+    this.state.mapReqSeq += 1
+    this.clearMapWatchdog()
+    this.clearMapRetry()
+    this.state.mapFetchInFlight = false
+    this.state.pendingMapReload = false
+
+    // Only keep a static PNG if we are in 2D mode, nearly stationary on a verified session tile, and not moving fast
+    const canUseStaticTile =
+      Boolean(fix) &&
+      !this.state.tilt25d &&
+      !this.state.offlineVectorFallback &&
+      this.state.speedKmh < 8 &&
+      this.state.widgets.mapImg &&
+      !this.state.dragActive
+
+    const hit = canUseStaticTile ? this.findBestOfflineTile(fix, this.effectiveTileStyle()) : null
+    if (hit && hit.distPx <= 55) {
       this.state.offlineVectorFallback = false
       this.state.hasRealMapImg = true
       this.state.tileCenterFix = { lat: hit.entry.lat, lng: hit.entry.lng }
       this.state.tileZoom = hit.entry.zoom
       this.state.tileHeading = hit.entry.heading || 0
       this.state.tileImgSize = hit.entry.size || MAP_IMG_SIZE
-      this.state.lastMapUserFix = { lat: hit.entry.lat, lng: hit.entry.lng }
+      this.state.lastMapUserFix = hit.entry.userFix
+        ? { lat: hit.entry.userFix.lat, lng: hit.entry.userFix.lng }
+        : { lat: hit.entry.lat, lng: hit.entry.lng }
       this.state.mapStatusTag = 'OFF-TILE'
       this.syncLayerVisibility()
-      const ox = Math.max(-180, Math.min(180, hit.offX))
-      const oy = Math.max(-180, Math.min(180, hit.offY + this.liveMapBaseY()))
+      const ox = Math.max(-90, Math.min(90, hit.offX))
+      const oy = Math.max(-90, Math.min(140, hit.offY + this.liveMapBaseY()))
       this.setMapImgOffset(ox, oy)
       this.activeMapFilePath = hit.entry.filePath
       this.setMapImgVisible(true)
@@ -176,25 +198,21 @@ export const tileMethods = {
       return true
     }
 
-    // Rider has moved past all cached raster tiles while offline: engage automatic vector route fallback
-    if (this.state.routePoints.length >= 2) {
-      const wasVec = this.state.offlineVectorFallback
-      this.state.mapReqSeq += 1
-      this.clearMapWatchdog()
-      this.state.mapFetchInFlight = false
-      this.state.offlineVectorFallback = true
-      this.state.mapStatusTag = 'OFF-VEC'
-      this.syncLayerVisibility()
-      this.updateOrientBtn()
-      this.updateBottomSub()
-      this.drawVectorMap()
-      if (!wasVec) {
-        showToast({ content: 'Offline · Vector map' })
-      }
-      return true
+    // Engage smooth live Vector Radar fallback (works with cached route polyline OR direct bearing when no route cached)
+    const wasVec = this.state.offlineVectorFallback
+    this.state.offlineVectorFallback = true
+    this.state.mapStatusTag = 'OFF-VEC'
+    this.syncLayerVisibility()
+    this.updateOrientBtn()
+    this.updateBottomSub()
+    this.drawVectorMap()
+    if (!wasVec) {
+      showToast({
+        content:
+          this.state.routePoints.length >= 2 ? 'Offline · Vector route' : 'Offline · Direct radar'
+      })
     }
-
-    return false
+    return true
   },
 
   clearDragIdleTimer() {
@@ -487,18 +505,16 @@ export const tileMethods = {
   },
 
   scheduleMapRetry() {
-    if (this.destroyed || this.currentStyle() === 'vec') return
-    if (!this.state.offlineMode && this.mapRetryCount >= 3 && this.state.hasRealMapImg) return
+    if (this.destroyed || this.currentStyle() === 'vec' || this.state.offlineMode) return
+    if (this.mapRetryCount >= 3 && this.state.hasRealMapImg) return
     this.clearMapRetry()
-    const delays = this.state.offlineMode
-      ? [8000, 15000, 25000, 30000]
-      : [2500, 4500, 7000, 12000]
+    const delays = [2500, 4500, 7000, 12000]
     const idx = Math.min(this.mapRetryCount, delays.length - 1)
     const waitMs = delays[idx]
     this.mapRetryCount = Math.min(this.mapRetryCount + 1, 10)
     this.mapRetryTimer = setTimeout(() => {
       this.mapRetryTimer = null
-      if (this.destroyed || this.currentStyle() === 'vec') return
+      if (this.destroyed || this.currentStyle() === 'vec' || this.state.offlineMode) return
       if (!this.state.mapFetchInFlight) {
         this.sendMapTileRequest()
       }
@@ -506,7 +522,7 @@ export const tileMethods = {
   },
 
   flushPendingMapReload() {
-    if (this.destroyed) return
+    if (this.destroyed || this.state.offlineMode) return
     if (this.state.pendingMapReload && this.currentStyle() !== 'vec') {
       this.state.pendingMapReload = false
       this.sendMapTileRequest()
@@ -516,6 +532,12 @@ export const tileMethods = {
   sendMapTileRequest() {
     if (this.destroyed) return
     if (this.currentStyle() === 'vec') return
+    // While offline, stay on verified cached tile / smooth Vector Radar without spamming BLE tile downloads;
+    // syncNavUpdate() probes every 8s and calls exitOfflineMode() + queueMapTile(true) as soon as signal returns.
+    if (this.state.offlineMode) {
+      this.applyOfflineTileOrVector(this.state.snappedFix || this.state.gpsFix)
+      return
+    }
     const style = this.effectiveTileStyle()
     this.clearMapRetry()
 
@@ -564,7 +586,7 @@ export const tileMethods = {
     const cachedHit = !bypassCache
       ? this.findCachedMapTile(centerFix, reqZoom, style, reqHeading, useTilt, false)
       : null
-    const instantHitPx = this.state.freePan ? 135 : this.state.offlineMode ? 140 : 72
+    const instantHitPx = this.state.freePan ? 135 : 72
     if (cachedHit && cachedHit.distPx <= instantHitPx) {
       // Bump reqSeq + cancel timers so any delayed preempted BLE tile cannot hijack this cached view
       this.state.mapReqSeq += 1
@@ -578,27 +600,24 @@ export const tileMethods = {
       this.state.tileHeading = cachedHit.entry.heading || 0
       this.state.tileImgSize = cachedHit.entry.size || MAP_IMG_SIZE
       this.state.lastMapFetchFix = { lat: cachedHit.entry.lat, lng: cachedHit.entry.lng }
+      this.state.lastMapUserFix = cachedHit.entry.userFix
+        ? { lat: cachedHit.entry.userFix.lat, lng: cachedHit.entry.userFix.lng }
+        : { lat: cachedHit.entry.lat, lng: cachedHit.entry.lng }
       this.state.lastMapFetchHeading = cachedHit.entry.heading || 0
       this.state.lastMapFetchStyle = cachedHit.entry.style
       this.state.lastMapFetchTilt = Boolean(cachedHit.entry.tilt)
       this.state.lastMapImgSize = cachedHit.entry.size || MAP_IMG_SIZE
-      this.state.mapStatusTag = this.state.offlineMode
-        ? 'OFF-TILE'
-        : this.state.overviewMode
-          ? 'ALL'
-          : this.state.freePan
-            ? 'CACHE'
-            : 'LIVE'
+      this.state.mapStatusTag = this.state.overviewMode
+        ? 'ALL'
+        : this.state.freePan
+          ? 'CACHE'
+          : 'LIVE'
       this.syncLayerVisibility()
       if (this.state.widgets.mapImg && !this.state.dragActive) {
-        const hitX =
-          this.state.freePan || this.state.offlineMode
-            ? Math.max(-220, Math.min(220, cachedHit.offX))
-            : 0
-        const hitY =
-          this.state.freePan || this.state.offlineMode
-            ? Math.max(-220, Math.min(220, cachedHit.offY + this.liveMapBaseY()))
-            : this.liveMapBaseY()
+        const hitX = this.state.freePan ? Math.max(-220, Math.min(220, cachedHit.offX)) : 0
+        const hitY = this.state.freePan
+          ? Math.max(-220, Math.min(220, cachedHit.offY + this.liveMapBaseY()))
+          : this.liveMapBaseY()
         this.setMapImgOffset(hitX, hitY)
         this.activeMapFilePath = cachedHit.entry.filePath
         this.setMapImgVisible(true)
@@ -608,15 +627,6 @@ export const tileMethods = {
       }
       this.refreshHud()
       return
-    }
-
-    // If offline and no strict cache match, try relaxed offline tile / vector fallback immediately
-    if (this.state.offlineMode && !bypassCache) {
-      this.applyOfflineTileOrVector(centerFix)
-      // Throttle probe attempts while offline so BLE stays responsive
-      if (Date.now() - this.state.lastMapFetchTs < 12000) {
-        return
-      }
     }
 
     // When panning (including from 2.5D mode), pre-show a nearby cached tile while the crisp 2D tile transfers
@@ -695,6 +705,7 @@ export const tileMethods = {
     this.state.mapReqMeta[reqSeq] = {
       lat: centerFix.lat,
       lng: centerFix.lng,
+      userFix: liveFix ? { lat: liveFix.lat, lng: liveFix.lng } : null,
       zoom: reqZoom,
       style,
       heading: reqHeading,
@@ -749,10 +760,9 @@ export const tileMethods = {
           this.state.mapFetchInFlight = false
           this.state.consecutiveTileFails = (this.state.consecutiveTileFails || 0) + 1
           if ((res && res.offline) || this.state.consecutiveTileFails >= 2) {
-            if (this.state.routePoints.length >= 2) {
-              this.enterOfflineMode()
-            }
+            this.enterOfflineMode()
             this.applyOfflineTileOrVector(centerFix)
+            return
           } else {
             this.state.mapStatusTag = errMsg.slice(0, 12)
             this.updateBottomSub()
@@ -773,11 +783,10 @@ export const tileMethods = {
         this.clearMapWatchdog()
         this.state.mapFetchInFlight = false
         this.state.consecutiveTileFails = (this.state.consecutiveTileFails || 0) + 1
-        if (this.state.offlineMode || this.state.consecutiveTileFails >= 2) {
-          if (this.state.routePoints.length >= 2) {
-            this.enterOfflineMode()
-          }
+        if (this.state.offlineMode || this.state.consecutiveTileFails >= 2 || !this.state.hasRealMapImg) {
+          this.enterOfflineMode()
           this.applyOfflineTileOrVector(centerFix)
+          return
         } else {
           this.state.mapStatusTag = 'TIMEOUT'
           this.updateBottomSub()
@@ -854,6 +863,7 @@ export const tileMethods = {
               filePath: file.filePath,
               lat: tileLat,
               lng: tileLng,
+              userFix: meta && meta.userFix ? meta.userFix : null,
               zoom: rxZoom,
               style: rxStyle,
               heading: rxHeading,
@@ -861,6 +871,7 @@ export const tileMethods = {
               size: rxSize,
               routeVer: rxRouteVer,
               destId: this.currentDestKey(),
+              restoredFromDisk: false,
               ts: Date.now()
             })
           }
@@ -955,15 +966,11 @@ export const tileMethods = {
   },
 
   shouldAutoRefreshMap(now, lat, lng, firstFix) {
-    if (this.currentStyle() === 'vec') return false
+    if (this.currentStyle() === 'vec' || this.state.offlineMode) return false
     if (this.state.freePan || this.state.overviewMode || this.state.dragActive) return false
     if (firstFix || !this.state.hasRealMapImg) return true
 
     const elapsed = now - this.state.lastMapFetchTs
-    if (this.state.offlineMode) {
-      // While offline, probe sparingly for network recovery while relying on cached tiles/vector
-      return elapsed >= 15000
-    }
     const refFix = this.state.lastMapUserFix || this.state.lastMapFetchFix
     const movedM = refFix ? haversineDistance(refFix.lat, refFix.lng, lat, lng) : 9999
 
@@ -987,11 +994,16 @@ export const tileMethods = {
       !this.state.hasRealMapImg ||
       this.state.freePan ||
       this.state.overviewMode ||
-      this.state.dragActive ||
-      this.state.tilt25d
+      this.state.dragActive
     ) {
       return
     }
+    // While offline in 2.5D mode or moving, never freeze on a static PNG — switch smoothly to live Vector Radar
+    if (this.state.offlineMode && (this.state.tilt25d || this.state.speedKmh >= 8)) {
+      this.applyOfflineTileOrVector(this.state.snappedFix || this.state.gpsFix)
+      return
+    }
+    if (this.state.tilt25d) return
     if (!this.state.lastMapUserFix || !this.state.snappedFix) return
     if (now - this.state.lastLiveShiftTs < 400) return
     this.state.lastLiveShiftTs = now
@@ -1008,16 +1020,15 @@ export const tileMethods = {
     )
     if (!off) return
 
-    // If rider moves beyond the edge of the cached tile while offline, swap to next cached tile or offline vector
-    if (this.state.offlineMode && off.distPx > 175) {
+    // If rider moves past the verified tile center while offline, engage live Vector Radar immediately
+    if (this.state.offlineMode && off.distPx > 65) {
       this.applyOfflineTileOrVector(this.state.snappedFix)
       return
     }
 
     const baseY = this.liveMapBaseY()
-    const limitX = this.state.offlineMode ? 160 : 85
-    const sx = Math.max(-limitX, Math.min(limitX, off.offX))
-    const sy = Math.max(-limitX, Math.min(baseY ? 180 : limitX, off.offY + baseY))
+    const sx = Math.max(-85, Math.min(85, off.offX))
+    const sy = Math.max(-85, Math.min(baseY ? 160 : 85, off.offY + baseY))
     if (Math.abs(sx - this.state.mapImgOffX) >= 3 || Math.abs(sy - this.state.mapImgOffY) >= 3) {
       this.setMapImgOffset(sx, sy)
     }
@@ -1025,8 +1036,10 @@ export const tileMethods = {
 
   cycleMapStyle() {
     this.state.mapStyleIdx = (this.state.mapStyleIdx + 1) % MAP_STYLES.length
-    this.state.offlineVectorFallback = false
     const style = this.currentStyle()
+    if (!this.state.offlineMode || style === 'vec') {
+      this.state.offlineVectorFallback = false
+    }
     if (this.state.widgets.styleBtn) {
       this.state.widgets.styleBtn.setProperty(prop.TEXT, STYLE_LABELS[style])
     }
@@ -1044,7 +1057,14 @@ export const tileMethods = {
       showToast({ content: 'Vector map' })
     } else if (style === 'txt') {
       showToast({ content: 'Half-screen text mode' })
-      this.queueMapTile(false)
+      if (this.state.offlineMode) {
+        this.applyOfflineTileOrVector(this.state.snappedFix || this.state.gpsFix)
+      } else {
+        this.queueMapTile(false)
+      }
+    } else if (this.state.offlineMode) {
+      showToast({ content: 'Offline · Using vector map' })
+      this.applyOfflineTileOrVector(this.state.snappedFix || this.state.gpsFix)
     } else {
       showToast({ content: `Loading ${STYLE_LABELS[style]}...` })
       this.queueMapTile(true)

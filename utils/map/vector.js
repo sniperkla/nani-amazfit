@@ -28,14 +28,21 @@ export const vectorMethods = {
     canvas.clear({ x: 0, y: 0, w: SCREEN_W, h: SCREEN_H })
     canvas.drawRect({ x1: 0, y1: 0, x2: SCREEN_W, y2: SCREEN_H, color: THEME.bg })
 
+    const viewCy =
+      this.state.halfTurnVisible && !this.state.freePan && !this.state.overviewMode ? 316 : MAP_CY
+    const ringR =
+      this.state.halfTurnVisible && !this.state.freePan && !this.state.overviewMode
+        ? 110
+        : RING_RADIUS_PX
+
     // Precision concentric radar range rings + cardinal tick marks
     canvas.setPaint({ color: 0x132036, line_width: 2 })
-    canvas.strokeCircle({ center_x: MAP_CX, center_y: MAP_CY, radius: RING_RADIUS_PX })
+    canvas.strokeCircle({ center_x: MAP_CX, center_y: viewCy, radius: ringR })
     canvas.setPaint({ color: 0x0f1a2e, line_width: 1 })
     canvas.strokeCircle({
       center_x: MAP_CX,
-      center_y: MAP_CY,
-      radius: Math.round(RING_RADIUS_PX * 0.52)
+      center_y: viewCy,
+      radius: Math.round(ringR * 0.52)
     })
 
     const mapHeading =
@@ -46,14 +53,14 @@ export const vectorMethods = {
     // Subtle E / S / W cardinal ticks + crisp crimson North compass pointer
     for (let deg = 0; deg < 360; deg += 90) {
       const r = (deg - mapHeading - 90) * (Math.PI / 180)
-      const x1 = Math.round(MAP_CX + Math.cos(r) * (RING_RADIUS_PX - 8))
-      const y1 = Math.round(MAP_CY + Math.sin(r) * (RING_RADIUS_PX - 8))
-      const x2 = Math.round(MAP_CX + Math.cos(r) * (RING_RADIUS_PX + 2))
-      const y2 = Math.round(MAP_CY + Math.sin(r) * (RING_RADIUS_PX + 2))
+      const x1 = Math.round(MAP_CX + Math.cos(r) * (ringR - 8))
+      const y1 = Math.round(viewCy + Math.sin(r) * (ringR - 8))
+      const x2 = Math.round(MAP_CX + Math.cos(r) * (ringR + 2))
+      const y2 = Math.round(viewCy + Math.sin(r) * (ringR + 2))
       if (deg === 0) {
         canvas.drawCircle({
-          center_x: Math.round(MAP_CX + Math.cos(r) * (RING_RADIUS_PX - 12)),
-          center_y: Math.round(MAP_CY + Math.sin(r) * (RING_RADIUS_PX - 12)),
+          center_x: Math.round(MAP_CX + Math.cos(r) * (ringR - 12)),
+          center_y: Math.round(viewCy + Math.sin(r) * (ringR - 12)),
           radius: 7,
           color: THEME.crimson
         })
@@ -65,7 +72,7 @@ export const vectorMethods = {
 
     const fix = this.state.snappedFix || this.state.gpsFix
     if (!fix || !this.state.dest) {
-      canvas.drawCircle({ center_x: MAP_CX, center_y: MAP_CY, radius: 12, color: THEME.amber })
+      canvas.drawCircle({ center_x: MAP_CX, center_y: viewCy, radius: 12, color: THEME.amber })
       return
     }
 
@@ -109,7 +116,7 @@ export const vectorMethods = {
         metersPerPx,
         mapHeading,
         MAP_CX,
-        MAP_CY
+        viewCy
       )
     }
 
@@ -158,7 +165,7 @@ export const vectorMethods = {
       metersPerPx,
       mapHeading,
       MAP_CX,
-      MAP_CY
+      viewCy
     )
     if (
       destScreen.x >= -30 &&
@@ -186,10 +193,10 @@ export const vectorMethods = {
       })
     } else {
       const dx = destScreen.x - MAP_CX
-      const dy = destScreen.y - MAP_CY
+      const dy = destScreen.y - viewCy
       const len = Math.sqrt(dx * dx + dy * dy) || 1
-      const ex = Math.round(MAP_CX + (dx / len) * RING_RADIUS_PX)
-      const ey = Math.round(MAP_CY + (dy / len) * RING_RADIUS_PX)
+      const ex = Math.round(MAP_CX + (dx / len) * ringR)
+      const ey = Math.round(viewCy + (dy / len) * ringR)
       canvas.drawCircle({ center_x: ex, center_y: ey, radius: 10, color: 0x5c1111 })
       canvas.drawCircle({ center_x: ex, center_y: ey, radius: 6, color: THEME.crimson })
     }
@@ -203,7 +210,7 @@ export const vectorMethods = {
       metersPerPx,
       mapHeading,
       MAP_CX,
-      MAP_CY
+      viewCy
     )
     const arrowDeg =
       this.state.headingUp && !this.state.freePan && !this.state.overviewMode
