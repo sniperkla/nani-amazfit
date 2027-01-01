@@ -123,13 +123,13 @@ pub async fn run_telegram_worker(
                     backoff_secs = (backoff_secs * 2).min(60);
                 }
                 Err(err) => {
-                    warn!(error = %err, "Failed to decode Telegram updates");
+                    warn!(error = %err.without_url(), "Failed to decode Telegram updates");
                     sleep_or_shutdown(&mut shutdown, backoff_secs).await;
                     backoff_secs = (backoff_secs * 2).min(60);
                 }
             },
             Err(err) => {
-                error!(error = %err, "Telegram polling network error");
+                error!(error = %err.without_url(), "Telegram polling network error");
                 sleep_or_shutdown(&mut shutdown, backoff_secs).await;
                 backoff_secs = (backoff_secs * 2).min(60);
             }
@@ -159,7 +159,7 @@ async fn send_reply(client: &Client, token: &str, chat_id: i64, text: &str) {
         Ok(r) if !r.status().is_success() => {
             warn!(chat_id, status = %r.status(), "Telegram sendMessage failed");
         }
-        Err(err) => warn!(chat_id, error = %err, "Telegram sendMessage network error"),
+        Err(err) => warn!(chat_id, error = %err.without_url(), "Telegram sendMessage network error"),
         _ => {}
     }
 }
@@ -180,7 +180,7 @@ async fn send_location_pin(client: &Client, token: &str, chat_id: i64, lat: f64,
         Ok(r) if !r.status().is_success() => {
             warn!(chat_id, status = %r.status(), "Telegram sendLocation failed");
         }
-        Err(err) => warn!(chat_id, error = %err, "Telegram sendLocation network error"),
+        Err(err) => warn!(chat_id, error = %err.without_url(), "Telegram sendLocation network error"),
         _ => {}
     }
 }

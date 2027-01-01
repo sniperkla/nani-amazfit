@@ -165,11 +165,14 @@ fn check_auth(cfg: &Config, headers: &HeaderMap, query_key: Option<&str>) -> Res
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let now_ms = Utc::now().timestamp_millis();
     let active_sessions = state
         .sessions
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .len();
+        .values()
+        .filter(|s| now_ms - s.last_updated_ms < SESSION_TTL_MS)
+        .count();
     Json(serde_json::json!({
         "ok": true,
         "service": "tg-nav-server",

@@ -4,7 +4,8 @@ App(
   BaseApp({
     globalData: {
       selectedDestination: null,
-      travelMode: 'driving',
+      travelMode: 'moto',
+      voiceLang: 'th',
       lastFix: null
     },
     onCreate() {},

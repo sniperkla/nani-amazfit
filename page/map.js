@@ -76,7 +76,16 @@ Page(
               if (restored && typeof restored.lat === 'number') this.state.dest = restored
             } catch (_) {}
           }
-          this.state.travelMode = gd.travelMode || 'moto'
+          let restoredMode = gd.travelMode
+          if (restoredMode !== 'moto' && restoredMode !== 'driving' && restoredMode !== 'foot') {
+            try {
+              const savedMode = storage.getItem('tg_nav_mode')
+              if (savedMode === 'moto' || savedMode === 'driving' || savedMode === 'foot') {
+                restoredMode = savedMode
+              }
+            } catch (_) {}
+          }
+          this.state.travelMode = restoredMode || 'moto'
 
           if (gd.voiceLang && VOICE_MODES.includes(gd.voiceLang)) {
             this.state.voiceLang = gd.voiceLang
@@ -214,7 +223,9 @@ Page(
               this.state.lastMapUserFix = { lat: initHit.entry.lat, lng: initHit.entry.lng }
               this.state.mapStatusTag = 'CACHE'
               if (this.state.widgets.mapImg) {
-                this.setMapImgOffset(0, 0)
+                const initX = Math.max(-120, Math.min(120, initHit.offX || 0))
+                const initY = Math.max(-120, Math.min(120, initHit.offY || 0))
+                this.setMapImgOffset(initX, initY)
                 this.activeMapFilePath = initHit.entry.filePath
                 this.setMapImgVisible(true)
                 try {
@@ -230,6 +241,7 @@ Page(
 
           this.syncLayerVisibility()
           this.initSensors()
+          this.startHousekeeping()
           if (this.state.gpsFix && !this.state.syncInFlight) {
             // Compute route session first so the initial map PNG includes the full cyan route
             this.syncNavUpdate(true)
@@ -247,6 +259,10 @@ Page(
           if (this.keepAliveTimer) {
             clearInterval(this.keepAliveTimer)
             this.keepAliveTimer = null
+          }
+          if (this.housekeepingTimer) {
+            clearInterval(this.housekeepingTimer)
+            this.housekeepingTimer = null
           }
           if (this.wrongWayVibTimer) {
             clearInterval(this.wrongWayVibTimer)

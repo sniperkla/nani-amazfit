@@ -256,7 +256,7 @@ export function buildMapWidgets(ctx) {
   ]
 
   // 6. Left Edge Rail: Slim Zoom Rocker + 270-deg Circular Speedometer Gauge Pod
-  createWidget(widget.FILL_RECT, {
+  const zoomBg = createWidget(widget.FILL_RECT, {
     x: 16,
     y: 146,
     w: 48,
@@ -265,7 +265,7 @@ export function buildMapWidgets(ctx) {
     color: THEME.surface,
     alpha: 238
   })
-  createWidget(widget.STROKE_RECT, {
+  const zoomStroke = createWidget(widget.STROKE_RECT, {
     x: 16,
     y: 146,
     w: 48,
@@ -274,7 +274,7 @@ export function buildMapWidgets(ctx) {
     line_width: 2,
     color: THEME.border
   })
-  createWidget(widget.BUTTON, {
+  const zoomPlusBtn = createWidget(widget.BUTTON, {
     x: 18,
     y: 148,
     w: 44,
@@ -287,14 +287,14 @@ export function buildMapWidgets(ctx) {
     text: '+',
     click_func: () => ctx.changeZoom(-1)
   })
-  createWidget(widget.FILL_RECT, {
+  const zoomDiv = createWidget(widget.FILL_RECT, {
     x: 26,
     y: 199,
     w: 28,
     h: 2,
     color: THEME.border
   })
-  createWidget(widget.BUTTON, {
+  const zoomMinusBtn = createWidget(widget.BUTTON, {
     x: 18,
     y: 202,
     w: 44,
@@ -407,6 +407,19 @@ export function buildMapWidgets(ctx) {
     text: VOICE_LABELS[ctx.state.voiceLang] || 'TH',
     click_func: () => ctx.cycleVoiceLang()
   })
+
+  // Mid-rail controls hidden cleanly whenever Half-Screen Turn Card opens (prevents half-sliced buttons under divider)
+  ctx.state.widgets.halfObscuredGroup = [
+    zoomBg,
+    zoomStroke,
+    zoomPlusBtn,
+    zoomDiv,
+    zoomMinusBtn,
+    ctx.state.widgets.styleRing,
+    ctx.state.widgets.styleBtn,
+    ctx.state.widgets.voiceRing,
+    ctx.state.widgets.voiceBtn
+  ]
 
   ctx.state.widgets.orientRing = createWidget(widget.STROKE_RECT, {
     x: 410,
@@ -992,6 +1005,14 @@ export const hudMethods = {
         for (let i = 0; i < topGroup.length; i++) {
           try {
             topGroup[i].setProperty(prop.VISIBLE, !shouldShow)
+          } catch (_) {}
+        }
+      }
+      const obscuredGroup = this.state.widgets.halfObscuredGroup
+      if (Array.isArray(obscuredGroup)) {
+        for (let i = 0; i < obscuredGroup.length; i++) {
+          try {
+            obscuredGroup[i].setProperty(prop.VISIBLE, !shouldShow)
           } catch (_) {}
         }
       }

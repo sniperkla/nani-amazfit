@@ -25,6 +25,7 @@ import {
   VOICE_LABELS,
   MAX_CACHED_ROUTE_AGE_MS,
   THEME,
+  isValidCoord,
   angleDiffDeg,
   round5,
   destKeyFor,
@@ -57,6 +58,29 @@ export const navMethods = {
       if (this.destroyed) return
       this.applyDisplayKeepAlive()
     }, 120000)
+  },
+
+  // Lightweight 5s housekeeping: decays frozen speed at red lights & keeps arrival clock fresh
+  startHousekeeping() {
+    if (this.housekeepingTimer) clearInterval(this.housekeepingTimer)
+    this.lastClockRefreshTs = Date.now()
+    this.housekeepingTimer = setInterval(() => {
+      if (this.destroyed) return
+      const now = Date.now()
+      if (this.state.speedKmh > 0 && this.state.prevGpsTs > 0 && now - this.state.prevGpsTs >= 6000) {
+        this.state.speedKmh = 0
+        this.updateSpeedBadge()
+      }
+      if (now - (this.lastClockRefreshTs || 0) >= 30000) {
+        this.lastClockRefreshTs = now
+        if (!this.state.dragActive) {
+          this.updateBottomSub()
+          if (this.state.halfTurnVisible) {
+            this.updateHalfScreenTurnHud()
+          }
+        }
+      }
+    }, 5000)
   },
 
   initMediaPlayer() {
@@ -559,12 +583,13 @@ export const navMethods = {
     try {
       this.geo = new Geolocation()
       this.geoCallback = () => {
-        if (this.destroyed) return
-        if (this.geo.getStatus() === 'A') {
-          const lat = this.geo.getLatitude()
-          const lng = this.geo.getLongitude()
-          if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng)) {
-            const now = Date.now()
+        if (this.destroyed || !this.geo) return
+        try {
+          if (this.geo.getStatus() === 'A') {
+            const lat = this.geo.getLatitude()
+            const lng = this.geo.getLongitude()
+            if (isValidCoord(lat, lng)) {
+              const now = Date.now()
             const firstLiveFix = !this.state.hasLiveGps
             const jumpedFromCache =
               firstLiveFix &&
@@ -751,8 +776,9 @@ export const navMethods = {
             }
 
             this.throttledVectorDraw()
+            }
           }
-        }
+        } catch (_) {}
       }
       this.geo.start()
       this.geo.onChange(this.geoCallback)
@@ -777,24 +803,26 @@ export const navMethods = {
         ) {
           return
         }
-        const now = Date.now()
-        if (now - (this.lastCompassTs || 0) < 500) return
-        this.lastCompassTs = now
-        if (this.compass.getStatus()) {
-          const angle = this.compass.getDirectionAngle()
-          if (typeof angle === 'number' && !isNaN(angle)) {
-            this.state.compassReady = true
-            // Keep on-route heading locked to GPS/route at stops so noisy wrist magnetometer never flips the arrow
-            const allowCompass =
-              this.state.speedKmh < 3 &&
-              now - this.state.lastGpsMoveTs > 20000 &&
-              (this.state.routePoints.length < 2 || this.state.offRouteM >= 25)
-            if (allowCompass) {
-              this.state.headingDeg = angle
-              this.throttledVectorDraw()
+        try {
+          const now = Date.now()
+          if (now - (this.lastCompassTs || 0) < 500) return
+          this.lastCompassTs = now
+          if (this.compass.getStatus()) {
+            const angle = this.compass.getDirectionAngle()
+            if (typeof angle === 'number' && isFinite(angle)) {
+              this.state.compassReady = true
+              // Keep on-route heading locked to GPS/route at stops so noisy wrist magnetometer never flips the arrow
+              const allowCompass =
+                this.state.speedKmh < 3 &&
+                now - this.state.lastGpsMoveTs > 20000 &&
+                (this.state.routePoints.length < 2 || this.state.offRouteM >= 25)
+              if (allowCompass) {
+                this.state.headingDeg = angle
+                this.throttledVectorDraw()
+              }
             }
           }
-        }
+        } catch (_) {}
       }
       this.compass.start()
       this.compass.onChange(this.compassCallback)
@@ -886,10 +914,8 @@ export const navMethods = {
           this.state.consecutiveSyncFails = (this.state.consecutiveSyncFails || 0) + 1
           const bypass = Boolean(this.pendingBypassMapCache)
           this.pendingBypassMapCache = false
-          if (
-            ((res && res.offline) || this.state.consecutiveSyncFails >= 2) &&
-            this.state.routePoints.length >= 2
-          ) {
+          // Require 2 consecutive failures before flashing OFFLINE to avoid tower-handoff flapping
+          if (this.state.consecutiveSyncFails >= 2 && this.state.routePoints.length >= 2) {
             this.enterOfflineMode()
             if (!this.state.hasRealMapImg || this.state.offlineVectorFallback) {
               this.applyOfflineTileOrVector(this.state.snappedFix || this.state.gpsFix)
@@ -920,7 +946,12 @@ export const navMethods = {
           this.state.offRouteM = res.off_route_m
         }
 
-        if (Array.isArray(res.points) && res.points.length >= 2) {
+        if (
+          Array.isArray(res.points) &&
+          res.points.length >= 2 &&
+          Array.isArray(res.points[0]) &&
+          isValidCoord(res.points[0][0], res.points[0][1])
+        ) {
           this.state.routePoints = res.points
           this.state.routeRemDist = buildRouteCumDist(res.points)
           if (Array.isArray(res.steps)) {

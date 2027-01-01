@@ -179,6 +179,9 @@ export const tileMethods = {
     // Rider has moved past all cached raster tiles while offline: engage automatic vector route fallback
     if (this.state.routePoints.length >= 2) {
       const wasVec = this.state.offlineVectorFallback
+      this.state.mapReqSeq += 1
+      this.clearMapWatchdog()
+      this.state.mapFetchInFlight = false
       this.state.offlineVectorFallback = true
       this.state.mapStatusTag = 'OFF-VEC'
       this.syncLayerVisibility()
@@ -563,6 +566,11 @@ export const tileMethods = {
       : null
     const instantHitPx = this.state.freePan ? 135 : this.state.offlineMode ? 140 : 72
     if (cachedHit && cachedHit.distPx <= instantHitPx) {
+      // Bump reqSeq + cancel timers so any delayed preempted BLE tile cannot hijack this cached view
+      this.state.mapReqSeq += 1
+      this.clearMapWatchdog()
+      this.clearMapRetry()
+      this.state.mapFetchInFlight = false
       this.state.offlineVectorFallback = false
       this.state.hasRealMapImg = true
       this.state.tileCenterFix = { lat: cachedHit.entry.lat, lng: cachedHit.entry.lng }
@@ -783,23 +791,33 @@ export const tileMethods = {
   },
 
   onReceivedFile(file) {
+    if (!file || typeof file.on !== 'function') return
     file.on('progress', (prog) => {
       if (this.destroyed) return
-      const params = file.params || {}
-      if (params.type === 'map' && prog && prog.data && prog.data.fileSize > 0) {
-        const rxSeq = parseInt(params.req_seq, 10) || 0
-        if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) return
-        const pct = Math.round((prog.data.loadedSize / prog.data.fileSize) * 100)
-        const now = Date.now()
-        if (pct < 100 && now - (this.lastProgressUiTs || 0) < 500) return
-        this.lastProgressUiTs = now
-        this.state.mapStatusTag = `TX ${pct}%`
-        this.updateBottomSub()
-      }
+      try {
+        const params = file.params || {}
+        if (params.type === 'map' && prog && prog.data && prog.data.fileSize > 0) {
+          const rxSeq = parseInt(params.req_seq, 10) || 0
+          if (rxSeq > 0 && rxSeq < this.state.mapReqSeq) return
+          const pct = Math.round((prog.data.loadedSize / prog.data.fileSize) * 100)
+          const now = Date.now()
+          if (pct < 100 && now - (this.lastProgressUiTs || 0) < 500) return
+          this.lastProgressUiTs = now
+          this.state.mapStatusTag = `TX ${pct}%`
+          this.updateBottomSub()
+        }
+      } catch (_) {}
     })
 
     file.on('change', (ev) => {
       if (this.destroyed) return
+      try {
+        this._handleReceivedFileChange(file, ev)
+      } catch (_) {}
+    })
+  },
+
+  _handleReceivedFileChange(file, ev) {
       const st = ev && ev.data && ev.data.readyState
       const params = file.params || {}
       if (st === 'transferred') {
@@ -934,7 +952,6 @@ export const tileMethods = {
           }
         }
       }
-    })
   },
 
   shouldAutoRefreshMap(now, lat, lng, firstFix) {
@@ -1019,6 +1036,11 @@ export const tileMethods = {
     this.updateBottomSub()
 
     if (style === 'vec') {
+      this.state.mapReqSeq += 1
+      this.clearMapWatchdog()
+      this.clearMapRetry()
+      this.state.mapFetchInFlight = false
+      this.state.pendingMapReload = false
       showToast({ content: 'Vector map' })
     } else if (style === 'txt') {
       showToast({ content: 'Half-screen text mode' })

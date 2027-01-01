@@ -5,7 +5,13 @@ import { Geolocation, Vibrator } from '@zos/sensor'
 import { LocalStorage } from '@zos/storage'
 import { BasePage } from '@zeppos/zml/base-page'
 import { haversineDistance, formatDistance, formatEta } from '../utils/geo'
-import { SCREEN_W, SCREEN_H, MAX_CACHED_FIX_AGE_MS, THEME } from '../utils/map/constants'
+import {
+  SCREEN_W,
+  SCREEN_H,
+  MAX_CACHED_FIX_AGE_MS,
+  THEME,
+  isValidCoord
+} from '../utils/map/constants'
 
 const MODES = ['moto', 'driving', 'foot']
 const MODE_META = {
@@ -18,8 +24,7 @@ const storage = new LocalStorage()
 function isFreshFix(fix) {
   return Boolean(
     fix &&
-      typeof fix.lat === 'number' &&
-      typeof fix.lng === 'number' &&
+      isValidCoord(fix.lat, fix.lng) &&
       typeof fix.ts === 'number' &&
       Date.now() - fix.ts <= MAX_CACHED_FIX_AGE_MS
   )
@@ -58,6 +63,9 @@ Page(
       this.destroyed = false
       this.gpsPaused = false
       this.holdTimer = null
+      this.modeTimer = null
+      this.syncWatchdog = null
+      this.syncSeq = 0
       this.lastListRenderKey = ''
       try {
         this.vibrator = new Vibrator()
@@ -228,43 +236,45 @@ Page(
         this.geo = new Geolocation()
         this.geoCallback = () => {
           if (this.destroyed || this.gpsPaused || !this.geo) return
-          if (this.geo.getStatus() === 'A') {
-            const lat = this.geo.getLatitude()
-            const lng = this.geo.getLongitude()
-            if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng)) {
-              const firstLiveFix = !this.state.hasLiveGps
-              const now = Date.now()
-              const prevSynced = this.state.lastSyncedFix
-              const movedFar =
-                !prevSynced || haversineDistance(prevSynced.lat, prevSynced.lng, lat, lng) >= 100
-              this.state.hasLiveGps = true
-              this.state.gpsFix = { lat, lng, ts: now }
-              if (firstLiveFix || now - (this.lastSavedFixTs || 0) >= 60000) {
-                this.lastSavedFixTs = now
-                try {
-                  storage.setItem('tg_nav_last_fix', this.state.gpsFix)
-                } catch (_) {}
-              }
-              const app = getApp()
-              if (app && app.globalData) app.globalData.lastFix = this.state.gpsFix
-              if (firstLiveFix) {
-                if (this.state.widgets.gpsPillStroke) {
-                  this.state.widgets.gpsPillStroke.setProperty(prop.COLOR, THEME.emerald)
+          try {
+            if (this.geo.getStatus() === 'A') {
+              const lat = this.geo.getLatitude()
+              const lng = this.geo.getLongitude()
+              if (isValidCoord(lat, lng)) {
+                const firstLiveFix = !this.state.hasLiveGps
+                const now = Date.now()
+                const prevSynced = this.state.lastSyncedFix
+                const movedFar =
+                  !prevSynced || haversineDistance(prevSynced.lat, prevSynced.lng, lat, lng) >= 100
+                this.state.hasLiveGps = true
+                this.state.gpsFix = { lat, lng, ts: now }
+                if (firstLiveFix || now - (this.lastSavedFixTs || 0) >= 60000) {
+                  this.lastSavedFixTs = now
+                  try {
+                    storage.setItem('tg_nav_last_fix', this.state.gpsFix)
+                  } catch (_) {}
                 }
-                if (this.state.widgets.gpsBadge) {
-                  this.state.widgets.gpsBadge.setProperty(prop.MORE, {
-                    text: '● GPS LOCKED',
-                    color: THEME.emeraldBright
-                  })
+                const app = getApp()
+                if (app && app.globalData) app.globalData.lastFix = this.state.gpsFix
+                if (firstLiveFix) {
+                  if (this.state.widgets.gpsPillStroke) {
+                    this.state.widgets.gpsPillStroke.setProperty(prop.COLOR, THEME.emerald)
+                  }
+                  if (this.state.widgets.gpsBadge) {
+                    this.state.widgets.gpsBadge.setProperty(prop.MORE, {
+                      text: '● GPS LOCKED',
+                      color: THEME.emeraldBright
+                    })
+                  }
                 }
-              }
-              if (firstLiveFix || movedFar) {
-                this.state.lastSyncedFix = { lat, lng }
-                this.renderList()
-                this.syncNow(false)
+                if (firstLiveFix || movedFar) {
+                  this.state.lastSyncedFix = { lat, lng }
+                  this.renderList()
+                  this.syncNow(false)
+                }
               }
             }
-          }
+          } catch (_) {}
         }
         this.geo.start()
         this.geo.onChange(this.geoCallback)
@@ -282,12 +292,35 @@ Page(
       }
     },
 
+    clearSyncWatchdog() {
+      if (this.syncWatchdog) {
+        clearTimeout(this.syncWatchdog)
+        this.syncWatchdog = null
+      }
+    },
+
     syncNow(showFeedback) {
-      if (this.state.syncing) return
+      if (this.state.syncing) {
+        if (showFeedback) showToast({ content: 'Syncing...' })
+        return
+      }
+      this.syncSeq = (this.syncSeq || 0) + 1
+      const reqSeq = this.syncSeq
       this.state.syncing = true
       if (this.state.widgets.syncBtn) {
         this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Syncing...')
       }
+      this.clearSyncWatchdog()
+      this.syncWatchdog = setTimeout(() => {
+        this.syncWatchdog = null
+        if (this.destroyed || reqSeq !== this.syncSeq) return
+        if (this.state.syncing) {
+          this.state.syncing = false
+          if (this.state.widgets.syncBtn) {
+            this.state.widgets.syncBtn.setProperty(prop.TEXT, '↻ Sync Places')
+          }
+        }
+      }, 12000)
 
       const syncParams = { mode: this.state.travelMode }
       if (this.state.gpsFix) {
@@ -296,8 +329,9 @@ Page(
       }
       this.request({ method: 'SYNC_TELEGRAM', params: syncParams }, { timeout: 10000 })
         .then((res) => {
+          if (this.destroyed || reqSeq < this.syncSeq) return
+          this.clearSyncWatchdog()
           this.state.syncing = false
-          if (this.destroyed) return
           if (this.state.widgets.syncBtn) {
             this.state.widgets.syncBtn.setProperty(prop.TEXT, '↻ Sync Places')
           }
@@ -310,7 +344,7 @@ Page(
           }
 
           this.state.destinations = Array.isArray(res.destinations) ? res.destinations : []
-          if (res.travelMode && MODES.includes(res.travelMode)) {
+          if (!this.modeTimer && res.travelMode && MODES.includes(res.travelMode)) {
             this.state.travelMode = res.travelMode
             this.updateModeButton()
           }
@@ -328,8 +362,10 @@ Page(
           this.renderList()
         })
         .catch(() => {
+          if (this.destroyed || reqSeq < this.syncSeq) return
+          this.clearSyncWatchdog()
           this.state.syncing = false
-          if (this.destroyed || this.gpsPaused) return
+          if (this.gpsPaused) return
           if (this.state.widgets.syncBtn) {
             this.state.widgets.syncBtn.setProperty(prop.TEXT, '↻ Sync Places')
           }
@@ -345,12 +381,26 @@ Page(
       this.saveCachedDestinations()
       const app = getApp()
       if (app && app.globalData) app.globalData.travelMode = this.state.travelMode
-      this.request({
-        method: 'SET_MODE',
-        params: { mode: this.state.travelMode }
-      })
-        .then(() => this.syncNow(false))
-        .catch(() => {})
+      if (this.modeTimer) {
+        clearTimeout(this.modeTimer)
+        this.modeTimer = null
+      }
+      const chosenMode = this.state.travelMode
+      this.modeTimer = setTimeout(() => {
+        this.modeTimer = null
+        if (this.destroyed) return
+        this.request({
+          method: 'SET_MODE',
+          params: { mode: chosenMode }
+        })
+          .then(() => {
+            if (!this.destroyed && !this.gpsPaused) {
+              this.state.syncing = false
+              this.syncNow(false)
+            }
+          })
+          .catch(() => {})
+      }, 350)
     },
 
     updateModeButton() {
@@ -731,6 +781,11 @@ Page(
       this.destroyed = true
       this.gpsPaused = true
       this.clearHoldTimer()
+      this.clearSyncWatchdog()
+      if (this.modeTimer) {
+        clearTimeout(this.modeTimer)
+        this.modeTimer = null
+      }
       if (this.state.hasLiveGps && this.state.gpsFix) {
         try {
           storage.setItem('tg_nav_last_fix', this.state.gpsFix)

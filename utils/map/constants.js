@@ -77,11 +77,22 @@ export function speedGaugeColor(kmh) {
   return THEME.cyan
 }
 
+export function isValidCoord(lat, lng) {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    isFinite(lat) &&
+    isFinite(lng) &&
+    Math.abs(lat) <= 90 &&
+    Math.abs(lng) <= 180 &&
+    (Math.abs(lat) > 0.001 || Math.abs(lng) > 0.001)
+  )
+}
+
 export function isFreshFix(fix) {
   return Boolean(
     fix &&
-      typeof fix.lat === 'number' &&
-      typeof fix.lng === 'number' &&
+      isValidCoord(fix.lat, fix.lng) &&
       typeof fix.ts === 'number' &&
       Date.now() - fix.ts <= MAX_CACHED_FIX_AGE_MS
   )
