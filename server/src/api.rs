@@ -90,6 +90,60 @@ pub struct ActiveSessionSnapshot {
     pub last_updated_ms: i64,
 }
 
+/// Returns true if `user_id` is a server admin (either listed in `TELEGRAM_ADMIN_CHAT_IDS`
+/// or matching the persisted `primary_owner_uid` locked at initial setup).
+pub fn is_admin(cfg: &Config, db: &Database, user_id: i64) -> bool {
+    if user_id == 0 {
+        return false;
+    }
+    if cfg.telegram_admin_chat_ids.contains(&user_id) {
+        return true;
+    }
+    let owner = db.primary_owner_uid();
+    owner != 0 && user_id == owner
+}
+
+/// Returns the freshest active session per `user_id` within `max_age_ms` (for admin `/users`).
+pub fn active_sessions_by_user(
+    sessions: &RwLock<HashMap<String, NavSession>>,
+    max_age_ms: i64,
+) -> HashMap<i64, ActiveSessionSnapshot> {
+    let now_ms = Utc::now().timestamp_millis();
+    let map = sessions.read().unwrap_or_else(|e| e.into_inner());
+    let mut best: HashMap<i64, ActiveSessionSnapshot> = HashMap::new();
+    for s in map.values() {
+        if now_ms - s.last_updated_ms > max_age_ms {
+            continue;
+        }
+        let replace = best
+            .get(&s.user_id)
+            .map(|prev| s.last_updated_ms > prev.last_updated_ms)
+            .unwrap_or(true);
+        if replace {
+            best.insert(
+                s.user_id,
+                ActiveSessionSnapshot {
+                    session_id: s.id.clone(),
+                    dest_name: s.dest_name.clone(),
+                    dest_lat: s.dest_lat,
+                    dest_lng: s.dest_lng,
+                    mode: s.mode.clone(),
+                    provider: s.route.provider.clone(),
+                    lat: s.last_lat,
+                    lng: s.last_lng,
+                    remaining_distance_m: s.last_rem_dist_m,
+                    remaining_duration_s: s.last_rem_dur_s,
+                    off_route_m: s.last_off_route_m,
+                    arrived: s.arrived,
+                    next_step: s.last_next_step_label.clone(),
+                    last_updated_ms: s.last_updated_ms,
+                },
+            );
+        }
+    }
+    best
+}
+
 /// Returns a lightweight snapshot of the most recently active navigation session for `user_id`
 /// within `max_age_ms`. Strictly scoped per user to prevent cross-user location leakage.
 pub fn latest_active_session(
@@ -251,6 +305,7 @@ async fn whoami(
     Ok(Json(serde_json::json!({
         "ok": true,
         "user_id": user_id,
+        "is_admin": is_admin(&state.cfg, &state.db, user_id),
         "travel_mode": travel_mode,
         "saved_places": places
     })))

@@ -12,6 +12,7 @@ pub struct Config {
     pub max_concurrent_renders: usize,
     pub telegram_bot_token: Option<String>,
     pub telegram_allowed_chat_ids: HashSet<i64>,
+    pub telegram_admin_chat_ids: HashSet<i64>,
     pub google_maps_api_key: Option<String>,
     pub osrm_base_url: String,
     pub tile_url_template: String,
@@ -71,6 +72,16 @@ impl Config {
             }
         }
 
+        let mut telegram_admin_chat_ids = HashSet::new();
+        if let Ok(raw) = env::var("TELEGRAM_ADMIN_CHAT_IDS") {
+            for part in raw.split(',') {
+                let p = part.trim();
+                if let Ok(id) = p.parse::<i64>() {
+                    telegram_admin_chat_ids.insert(id);
+                }
+            }
+        }
+
         let google_maps_api_key = env::var("GOOGLE_MAPS_API_KEY")
             .ok()
             .map(|s| s.trim().to_string())
@@ -104,6 +115,7 @@ impl Config {
             max_concurrent_renders,
             telegram_bot_token,
             telegram_allowed_chat_ids,
+            telegram_admin_chat_ids,
             google_maps_api_key,
             osrm_base_url,
             tile_url_template,

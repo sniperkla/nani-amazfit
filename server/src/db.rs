@@ -22,9 +22,20 @@ pub struct Destination {
 
 #[derive(Debug, Clone)]
 pub struct UserAccount {
+    #[allow(dead_code)]
     pub user_id: i64,
     pub api_key: String,
+    #[allow(dead_code)]
     pub travel_mode: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserSummary {
+    pub user_id: i64,
+    pub label: String,
+    pub travel_mode: String,
+    pub places_count: usize,
+    pub has_api_key: bool,
 }
 
 pub struct Database {
@@ -88,6 +99,17 @@ impl Database {
                 updated_at INTEGER NOT NULL
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_users_api_key ON users (api_key);
+
+            CREATE TABLE IF NOT EXISTS allowed_users (
+                user_id INTEGER PRIMARY KEY,
+                label TEXT NOT NULL DEFAULT '',
+                added_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS blocked_users (
+                user_id INTEGER PRIMARY KEY,
+                blocked_at INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -235,6 +257,97 @@ impl Database {
         conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0)
             .max(0) as usize
+    }
+
+    pub fn allow_user(&self, user_id: i64, label: &str) -> Result<UserAccount, rusqlite::Error> {
+        let now = Utc::now().timestamp_millis();
+        let clean_label: String = label.trim().chars().take(32).collect();
+        {
+            let conn = self.lock_conn();
+            conn.execute("DELETE FROM blocked_users WHERE user_id = ?1", params![user_id])?;
+            conn.execute(
+                "INSERT INTO allowed_users (user_id, label, added_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                   label = CASE WHEN excluded.label != '' THEN excluded.label ELSE allowed_users.label END",
+                params![user_id, clean_label, now],
+            )?;
+        }
+        self.ensure_user(user_id)
+    }
+
+    pub fn revoke_user(&self, user_id: i64) -> Result<(), rusqlite::Error> {
+        let now = Utc::now().timestamp_millis();
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM allowed_users WHERE user_id = ?1", params![user_id])?;
+        conn.execute("DELETE FROM users WHERE user_id = ?1", params![user_id])?;
+        conn.execute(
+            "INSERT INTO blocked_users (user_id, blocked_at)
+             VALUES (?1, ?2)
+             ON CONFLICT(user_id) DO UPDATE SET blocked_at = excluded.blocked_at",
+            params![user_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_user_allowed(&self, user_id: i64) -> bool {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT 1 FROM allowed_users WHERE user_id = ?1",
+            params![user_id],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn is_user_blocked(&self, user_id: i64) -> bool {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT 1 FROM blocked_users WHERE user_id = ?1",
+            params![user_id],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn count_blocked_users(&self) -> usize {
+        let conn = self.lock_conn();
+        conn.query_row("SELECT COUNT(*) FROM blocked_users", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as usize
+    }
+
+    pub fn list_users_summary(&self) -> Result<Vec<UserSummary>, rusqlite::Error> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT uid,
+                    COALESCE((SELECT label FROM allowed_users a WHERE a.user_id = uid), ''),
+                    COALESCE((SELECT travel_mode FROM users u WHERE u.user_id = uid), 'moto'),
+                    (SELECT COUNT(*) FROM destinations d WHERE d.user_id = uid),
+                    EXISTS(SELECT 1 FROM users u WHERE u.user_id = uid)
+             FROM (
+                 SELECT user_id AS uid FROM users
+                 UNION
+                 SELECT user_id AS uid FROM allowed_users
+             )
+             ORDER BY uid ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(UserSummary {
+                user_id: row.get(0)?,
+                label: row.get(1)?,
+                travel_mode: row.get(2)?,
+                places_count: row.get::<_, i64>(3)?.max(0) as usize,
+                has_api_key: row.get::<_, i32>(4)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn get_user_mode(&self, user_id: i64) -> String {
@@ -509,6 +622,42 @@ mod tests {
         assert!(!keys.contains_key(&old_k));
         assert_eq!(keys.get(&rotated.api_key), Some(&2002));
         assert!(db.delete_destination(1001, &d1.id).unwrap());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path));
+        let _ = std::fs::remove_file(format!("{}-shm", path));
+    }
+
+    #[test]
+    fn admin_allow_and_revoke_user_lifecycle() {
+        let path = format!("/tmp/tg_nav_admin_test_{}.db", Uuid::new_v4());
+        let db = Database::open(&path, Some(1001)).unwrap();
+
+        assert!(!db.is_user_allowed(3003));
+        assert!(!db.is_user_blocked(3003));
+
+        let acc = db.allow_user(3003, "John").unwrap();
+        assert!(db.is_user_allowed(3003));
+        assert!(!db.is_user_blocked(3003));
+        assert!(acc.api_key.starts_with("tgn_"));
+
+        let summary = db.list_users_summary().unwrap();
+        let john = summary.iter().find(|u| u.user_id == 3003).unwrap();
+        assert_eq!(john.label, "John");
+        assert!(john.has_api_key);
+
+        // Revoke removes allow entry, deletes API key, and blocks user
+        db.revoke_user(3003).unwrap();
+        assert!(!db.is_user_allowed(3003));
+        assert!(db.is_user_blocked(3003));
+        assert_eq!(db.count_blocked_users(), 1);
+        assert!(!db.load_all_api_keys().unwrap().contains_key(&acc.api_key));
+
+        // Re-allowing unblocks and issues a brand-new key
+        let acc2 = db.allow_user(3003, "John").unwrap();
+        assert!(db.is_user_allowed(3003));
+        assert!(!db.is_user_blocked(3003));
+        assert_ne!(acc.api_key, acc2.api_key);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path));

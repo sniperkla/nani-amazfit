@@ -1,4 +1,6 @@
-use crate::api::{latest_active_session, ActiveSessionSnapshot, NavSession};
+use crate::api::{
+    active_sessions_by_user, is_admin, latest_active_session, ActiveSessionSnapshot, NavSession,
+};
 use crate::config::Config;
 use crate::db::Database;
 use crate::geo::is_valid_coord;
@@ -355,6 +357,19 @@ fn format_live_status_message(snap: &ActiveSessionSnapshot, now_ms: i64, include
     lines.join("\n")
 }
 
+fn is_chat_allowed(cfg: &Config, db: &Database, chat_id: i64) -> bool {
+    if is_admin(cfg, db, chat_id) {
+        return true;
+    }
+    if db.is_user_blocked(chat_id) {
+        return false;
+    }
+    if cfg.telegram_allowed_chat_ids.is_empty() {
+        return true;
+    }
+    cfg.telegram_allowed_chat_ids.contains(&chat_id) || db.is_user_allowed(chat_id)
+}
+
 fn ensure_user_cached(
     db: &Database,
     user_keys: &RwLock<HashMap<String, i64>>,
@@ -376,9 +391,22 @@ async fn handle_message(
     msg: TgMessage,
 ) {
     let chat_id = msg.chat.id;
-    if !cfg.telegram_allowed_chat_ids.is_empty() && !cfg.telegram_allowed_chat_ids.contains(&chat_id)
-    {
+    let admin = is_admin(cfg, db, chat_id);
+    let raw_text = msg.text.as_deref().or(msg.caption.as_deref()).unwrap_or("");
+    let raw_trimmed = raw_text.trim();
+
+    if !is_chat_allowed(cfg, db, chat_id) {
         warn!(chat_id, "Ignoring Telegram message from unauthorized chat");
+        // On /start, share numeric User ID so a friend can ask the admin to run `/allow <id>`
+        if let Some((cmd, _)) = parse_bot_command(raw_trimmed) {
+            if cmd == "/start" {
+                let msg_txt = format!(
+                    "Access restricted on this TG Nav server.\n\nShare your User ID with the server admin to request access:\nUser ID: {}",
+                    chat_id
+                );
+                send_reply(client, token, chat_id, &msg_txt).await;
+            }
+        }
         return;
     }
 
@@ -433,11 +461,181 @@ async fn handle_message(
     if let Some((cmd, arg)) = parse_bot_command(trimmed) {
         match cmd.as_str() {
             "/start" | "/help" => {
+                let role_tag = if admin { "ADMIN" } else { "USER" };
+                let admin_block = if admin {
+                    "\n\nAdmin Commands:\n/users - list registered users & active watch rides\n/allow <user_id> [name] - approve a user (no restart needed)\n/kick <user_id> - revoke access, API key & active sessions"
+                } else {
+                    ""
+                };
                 let reply = format!(
-                    "TG Nav Rust Engine (User ID: {})\n\nSend any of:\n• Location pin (paperclip -> Location)\n• Lat, Lng (e.g. 7.9519, 98.3381 Home)\n• Google Maps / Apple Maps link\n• Place name (e.g. Central Phuket)\n\nCommands:\n/key - get your personal watch API key (multi-user isolated)\n/rotatekey - revoke old key & issue a fresh watch API key\n/status - live ETA & remaining distance from your watch\n/share - live ETA + GPS location pin to forward\n/list - your saved places\n/name <#> <new name> - rename place (or /name <label> for #1)\n/fav <#> - pin/unpin favorite\n/del <#> - delete place\n/clear - clear non-favorites\n/mode <moto|car|walk> - your default mode",
-                    chat_id
+                    "TG Nav Rust Engine (User ID: {} · Role: {})\n\nSend any of:\n• Location pin (paperclip -> Location)\n• Lat, Lng (e.g. 7.9519, 98.3381 Home)\n• Google Maps / Apple Maps link\n• Place name (e.g. Central Phuket)\n\nCommands:\n/key - get your personal watch API key (multi-user isolated)\n/rotatekey - revoke old key & issue a fresh watch API key\n/status - live ETA & remaining distance from your watch\n/share - live ETA + GPS location pin to forward\n/list - your saved places\n/name <#> <new name> - rename place (or /name <label> for #1)\n/fav <#> - pin/unpin favorite\n/del <#> - delete place\n/clear - clear non-favorites\n/mode <moto|car|walk> - your default mode{}",
+                    chat_id, role_tag, admin_block
                 );
                 send_reply(client, token, chat_id, &reply).await;
+                return;
+            }
+            "/users" => {
+                if !admin {
+                    send_reply(client, token, chat_id, "Admin only command.").await;
+                    return;
+                }
+                let users = db.list_users_summary().unwrap_or_default();
+                let active_map = active_sessions_by_user(sessions, 1_800_000);
+                let now_ms = Utc::now().timestamp_millis();
+                let blocked_n = db.count_blocked_users();
+                let access_mode = if cfg.telegram_allowed_chat_ids.is_empty() {
+                    "Open (except blocked)"
+                } else {
+                    "Whitelist"
+                };
+
+                let mut lines = vec![
+                    format!(
+                        "TG Nav Users ({} registered · {} riding · {} blocked)",
+                        users.len(),
+                        active_map.len(),
+                        blocked_n
+                    ),
+                    format!("Access mode: {}", access_mode),
+                    String::new(),
+                ];
+
+                if users.is_empty() {
+                    lines.push("No users registered yet.".to_string());
+                } else {
+                    for u in &users {
+                        let role = if is_admin(cfg, db, u.user_id) {
+                            " [ADMIN]"
+                        } else {
+                            ""
+                        };
+                        let name_part = if u.label.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", u.label)
+                        };
+                        let key_tag = if u.has_api_key { "key:ok" } else { "key:none" };
+                        let mut line = format!(
+                            "• {}{}{} · {} places · {} · {}",
+                            u.user_id, name_part, role, u.places_count, u.travel_mode, key_tag
+                        );
+                        if let Some(snap) = active_map.get(&u.user_id) {
+                            let age_s = ((now_ms - snap.last_updated_ms).max(0)) / 1000;
+                            line.push_str(&format!(
+                                " · ACTIVE: {} ({}s ago)",
+                                snap.dest_name, age_s
+                            ));
+                        }
+                        lines.push(line);
+                    }
+                }
+                lines.push(String::new());
+                lines.push("Manage: /allow <user_id> [name] · /kick <user_id>".to_string());
+                send_reply(client, token, chat_id, &lines.join("\n")).await;
+                return;
+            }
+            "/allow" => {
+                if !admin {
+                    send_reply(client, token, chat_id, "Admin only command.").await;
+                    return;
+                }
+                let mut parts = arg.trim().splitn(2, char::is_whitespace);
+                let id_str = parts.next().unwrap_or("").trim();
+                let label = parts.next().map(str::trim).unwrap_or("");
+                let Ok(target_id) = id_str.parse::<i64>() else {
+                    send_reply(
+                        client,
+                        token,
+                        chat_id,
+                        "Usage: /allow <user_id> [optional name]\nExample: /allow 123456789 John",
+                    )
+                    .await;
+                    return;
+                };
+                if target_id == 0 {
+                    send_reply(client, token, chat_id, "Invalid User ID.").await;
+                    return;
+                }
+                match db.allow_user(target_id, label) {
+                    Ok(acc) => {
+                        {
+                            let mut guard = user_keys.write().unwrap_or_else(|e| e.into_inner());
+                            guard.retain(|_, &mut uid| uid != target_id);
+                            guard.insert(acc.api_key.clone(), target_id);
+                        }
+                        let label_txt = if label.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", label)
+                        };
+                        send_reply(
+                            client,
+                            token,
+                            chat_id,
+                            &format!(
+                                "Approved user {}{}.\nThey can now send /key to this bot to get their personal watch API key.",
+                                target_id, label_txt
+                            ),
+                        )
+                        .await;
+                        if target_id != chat_id {
+                            send_reply(
+                                client,
+                                token,
+                                target_id,
+                                "Your TG Nav access has been approved by the admin!\n\nSend /key to receive your personal watch API key, or send any Google Maps link to start navigating.",
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        error!(error = %err, target_id, "Failed to allow user");
+                        send_reply(client, token, chat_id, "Failed to approve user.").await;
+                    }
+                }
+                return;
+            }
+            "/kick" | "/ban" | "/revoke" => {
+                if !admin {
+                    send_reply(client, token, chat_id, "Admin only command.").await;
+                    return;
+                }
+                let Ok(target_id) = arg.trim().parse::<i64>() else {
+                    send_reply(client, token, chat_id, "Usage: /kick <user_id>").await;
+                    return;
+                };
+                if is_admin(cfg, db, target_id) {
+                    send_reply(client, token, chat_id, "Cannot kick an admin account.").await;
+                    return;
+                }
+                match db.revoke_user(target_id) {
+                    Ok(()) => {
+                        {
+                            let mut guard = user_keys.write().unwrap_or_else(|e| e.into_inner());
+                            guard.retain(|_, &mut uid| uid != target_id);
+                        }
+                        let evicted_sessions = {
+                            let mut smap = sessions.write().unwrap_or_else(|e| e.into_inner());
+                            let before = smap.len();
+                            smap.retain(|_, s| s.user_id != target_id);
+                            before.saturating_sub(smap.len())
+                        };
+                        send_reply(
+                            client,
+                            token,
+                            chat_id,
+                            &format!(
+                                "Revoked access for user {}.\nAPI key invalidated immediately and {} active watch session(s) terminated.",
+                                target_id, evicted_sessions
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        error!(error = %err, target_id, "Failed to revoke user");
+                        send_reply(client, token, chat_id, "Failed to revoke user.").await;
+                    }
+                }
                 return;
             }
             "/key" => {
@@ -686,5 +884,47 @@ mod tests {
         assert!(msg.contains("7 min"));
         assert!(msg.contains("Turn left · Chao Fa Rd (180 m)"));
         assert!(msg.contains("https://maps.google.com/?q=7.87680,98.38390"));
+    }
+
+    #[test]
+    fn admin_and_dynamic_whitelist_access_control() {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        let path = format!("/tmp/tg_nav_tg_acl_{}.db", uuid::Uuid::new_v4());
+        let db = Database::open(&path, Some(1001)).unwrap();
+        let cfg = Config {
+            bind_addr: "127.0.0.1:3200".into(),
+            api_key: "master".into(),
+            database_path: path.clone(),
+            tile_cache_dir: PathBuf::from("/tmp/tc"),
+            tile_cache_memory_max: 512,
+            max_concurrent_renders: 4,
+            telegram_bot_token: None,
+            telegram_allowed_chat_ids: HashSet::from([1001]),
+            telegram_admin_chat_ids: HashSet::new(),
+            google_maps_api_key: None,
+            osrm_base_url: "https://router.project-osrm.org".into(),
+            tile_url_template: String::new(),
+            off_route_threshold_m: 45.0,
+            arrival_threshold_m: 35.0,
+        };
+
+        // Primary owner is automatically Admin and always allowed
+        assert!(is_admin(&cfg, &db, 1001));
+        assert!(!is_admin(&cfg, &db, 2002));
+        assert!(is_chat_allowed(&cfg, &db, 1001));
+        assert!(!is_chat_allowed(&cfg, &db, 2002));
+
+        // Admin /allow grants access dynamically without editing .env
+        db.allow_user(2002, "Alice").unwrap();
+        assert!(is_chat_allowed(&cfg, &db, 2002));
+
+        // Admin /kick revokes access immediately
+        db.revoke_user(2002).unwrap();
+        assert!(!is_chat_allowed(&cfg, &db, 2002));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path));
+        let _ = std::fs::remove_file(format!("{}-shm", path));
     }
 }
