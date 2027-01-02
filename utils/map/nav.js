@@ -945,21 +945,30 @@ export const navMethods = {
     this.state.lastNavSyncTs = now
     this.state.lastNavSyncFix = { lat: this.state.gpsFix.lat, lng: this.state.gpsFix.lng }
 
+    const navParams = {
+      session_id: this.state.sessionId || undefined,
+      dest_id: this.state.dest.id,
+      to_lat: round5(this.state.dest.lat),
+      to_lng: round5(this.state.dest.lng),
+      to_name: this.state.dest.name,
+      lat: round5(this.state.gpsFix.lat),
+      lng: round5(this.state.gpsFix.lng),
+      mode: this.state.travelMode,
+      lang: this.state.voiceLang === 'en' ? 'en' : 'th',
+      force_reroute: Boolean(forceReroute),
+      speed_kmh: Math.round(this.state.speedKmh || 0)
+    }
+    if (
+      typeof this.state.gpsMoveBearing === 'number' &&
+      (this.state.speedKmh >= 4 || now - this.state.lastGpsMoveTs <= 15000)
+    ) {
+      navParams.heading = Math.round(((this.state.gpsMoveBearing % 360) + 360) % 360) % 360
+    }
+
     this.request(
       {
         method: 'NAV_UPDATE',
-        params: {
-          session_id: this.state.sessionId || undefined,
-          dest_id: this.state.dest.id,
-          to_lat: round5(this.state.dest.lat),
-          to_lng: round5(this.state.dest.lng),
-          to_name: this.state.dest.name,
-          lat: round5(this.state.gpsFix.lat),
-          lng: round5(this.state.gpsFix.lng),
-          mode: this.state.travelMode,
-          lang: this.state.voiceLang === 'en' ? 'en' : 'th',
-          force_reroute: Boolean(forceReroute)
-        }
+        params: navParams
       },
       { timeout: 8000 }
     )
@@ -1066,7 +1075,20 @@ export const navMethods = {
             this.state.offRouteStreak = 0
             this.state.offRouteSince = 0
             if (hadSession && !forceReroute) {
-              showToast({ content: 'Missed turn · Rerouting' })
+              const reason = res.route_reason || ''
+              const toastMsg =
+                reason === 'alt_switch'
+                  ? 'Alternate route active'
+                  : reason === 'traffic_avoid'
+                    ? 'Faster route · Less traffic'
+                    : reason === 'forward_reroute'
+                      ? 'Rerouted · Continuing ahead'
+                      : 'Rerouting...'
+              showToast({ content: toastMsg })
+            } else if (!hadSession && res.route_reason === 'traffic_avoid') {
+              showToast({ content: 'Faster route · Avoiding traffic' })
+            } else if (!hadSession && res.route_reason === 'faster_alt') {
+              showToast({ content: 'Best route · Faster ETA' })
             }
           }
           if (this.state.lastGpsMoveTs === 0 && this.state.gpsFix) {

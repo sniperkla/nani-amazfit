@@ -5,7 +5,9 @@ use crate::geo::{
     snap_to_polyline_hint,
 };
 use crate::map_renderer::MapRenderer;
-use crate::router_engine::{compute_road_matrix, compute_route, ComputedRoute, RouteStep};
+use crate::router_engine::{
+    compute_road_matrix, compute_route, ComputedRoute, RouteOptions, RouteStep,
+};
 use crate::voice::{
     build_auto_voice_cue, build_current_voice_phrase, normalize_lang, VoiceCue, VoiceEngine,
 };
@@ -30,6 +32,14 @@ const SESSION_TTL_MS: i64 = 7_200_000;
 const REROUTE_COOLDOWN_MS: i64 = 5_000;
 const SEVERE_REROUTE_COOLDOWN_MS: i64 = 3_500;
 
+pub struct CachedAltRoute {
+    pub route: Arc<ComputedRoute>,
+    pub full_points: Arc<Vec<[f64; 2]>>,
+    pub full_rem_m: Arc<Vec<f64>>,
+    pub watch_rem_m: Arc<Vec<f64>>,
+    pub step_rem_m: Arc<Vec<Option<f64>>>,
+}
+
 pub struct NavSession {
     #[allow(dead_code)]
     pub id: String,
@@ -43,10 +53,13 @@ pub struct NavSession {
     pub full_rem_m: Arc<Vec<f64>>,
     pub watch_rem_m: Arc<Vec<f64>>,
     pub step_rem_m: Arc<Vec<Option<f64>>>,
+    pub alt_routes: Vec<Arc<CachedAltRoute>>,
     pub last_traveled_idx: usize,
     pub last_watch_idx: usize,
     pub last_lat: f64,
     pub last_lng: f64,
+    pub last_raw_lat: f64,
+    pub last_raw_lng: f64,
     pub last_rem_dist_m: i64,
     pub last_rem_dur_s: i64,
     pub last_off_route_m: f64,
@@ -356,6 +369,8 @@ struct NavUpdateRequest {
     to_name: Option<String>,
     lat: f64,
     lng: f64,
+    heading: Option<f64>,
+    speed_kmh: Option<f64>,
     mode: Option<String>,
     lang: Option<String>,
     force_reroute: Option<bool>,
@@ -367,6 +382,8 @@ struct NavUpdateResponse {
     session_id: String,
     provider: String,
     rerouted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route_reason: Option<String>,
     arrived: bool,
     is_direct: bool,
     snapped_lat: f64,
@@ -409,10 +426,53 @@ struct ExistingSessionSnap {
     full_rem_m: Arc<Vec<f64>>,
     watch_rem_m: Arc<Vec<f64>>,
     step_rem_m: Arc<Vec<Option<f64>>>,
+    alt_routes: Vec<Arc<CachedAltRoute>>,
     full_snap: Option<crate::geo::SnapResult>,
     watch_snap: Option<crate::geo::SnapResult>,
+    last_raw_lat: f64,
+    last_raw_lng: f64,
+    last_updated_ms: i64,
+    last_off_route_m: f64,
+    last_rem_dist_m: i64,
+    last_rem_dur_s: i64,
     off_route_streak: u8,
     last_reroute_ms: i64,
+}
+
+fn build_cached_alt(route: ComputedRoute) -> Arc<CachedAltRoute> {
+    let f_pts = Arc::new(route.full_points.clone());
+    let f_rem = Arc::new(build_cum_rem_dist(&route.full_points));
+    let w_rem = Arc::new(build_cum_rem_dist(&route.watch_points));
+    let s_rem = Arc::new(precompute_step_rem_m(&route.full_points, &f_rem, &route.steps));
+    Arc::new(CachedAltRoute {
+        route: Arc::new(route),
+        full_points: f_pts,
+        full_rem_m: f_rem,
+        watch_rem_m: w_rem,
+        step_rem_m: s_rem,
+    })
+}
+
+fn angle_diff_deg_api(a: f64, b: f64) -> f64 {
+    ((((a - b) % 360.0) + 540.0) % 360.0 - 180.0).abs()
+}
+
+fn route_lookahead_bearing(points: &[[f64; 2]], seg_idx: usize, lat: f64, lng: f64) -> Option<f64> {
+    if points.len() < 2 {
+        return None;
+    }
+    let start = (seg_idx + 1).min(points.len() - 1);
+    for p in points.iter().skip(start) {
+        if haversine_m(lat, lng, p[0], p[1]) >= 25.0 {
+            return Some(bearing_deg(lat, lng, p[0], p[1]));
+        }
+    }
+    let last = *points.last()?;
+    if haversine_m(lat, lng, last[0], last[1]) >= 3.0 {
+        Some(bearing_deg(lat, lng, last[0], last[1]))
+    } else {
+        None
+    }
 }
 
 async fn nav_update(
@@ -498,8 +558,15 @@ async fn nav_update(
                     full_rem_m: Arc::clone(&s.full_rem_m),
                     watch_rem_m: Arc::clone(&s.watch_rem_m),
                     step_rem_m: Arc::clone(&s.step_rem_m),
+                    alt_routes: s.alt_routes.clone(),
                     full_snap,
                     watch_snap,
+                    last_raw_lat: s.last_raw_lat,
+                    last_raw_lng: s.last_raw_lng,
+                    last_updated_ms: s.last_updated_ms,
+                    last_off_route_m: s.last_off_route_m,
+                    last_rem_dist_m: s.last_rem_dist_m,
+                    last_rem_dur_s: s.last_rem_dur_s,
                     off_route_streak: s.off_route_streak,
                     last_reroute_ms: s.last_reroute_ms,
                 })
@@ -508,6 +575,25 @@ async fn nav_update(
             }
         })
     };
+
+    // Derive live movement heading: prefer watch GPS course-over-ground (when moving >= 4 km/h),
+    // falling back to server-side delta from previous raw fix so older watch builds also benefit.
+    let live_heading: Option<f64> = req
+        .heading
+        .filter(|h| h.is_finite() && req.speed_kmh.unwrap_or(10.0) >= 4.0)
+        .map(|h| h.rem_euclid(360.0))
+        .or_else(|| {
+            existing.as_ref().and_then(|ex| {
+                let dt_ms = now_ms - ex.last_updated_ms;
+                if dt_ms > 0 && dt_ms <= 15_000 {
+                    let moved_m = haversine_m(ex.last_raw_lat, ex.last_raw_lng, req.lat, req.lng);
+                    if moved_m >= 8.0 {
+                        return Some(bearing_deg(ex.last_raw_lat, ex.last_raw_lng, req.lat, req.lng));
+                    }
+                }
+                None
+            })
+        });
 
     let is_initial_route = existing.is_none();
     let mut next_streak = 0u8;
@@ -521,13 +607,22 @@ async fn nav_update(
         } else if let Some(snap) = ex.full_snap {
             let off_m = snap.distance_to_route_m;
             if off_m > state.cfg.off_route_threshold_m {
-                next_streak = ex.off_route_streak.saturating_add(1);
-                let severe = off_m > state.cfg.off_route_threshold_m * 2.2;
-                let since_reroute = now_ms - ex.last_reroute_ms;
-                if severe {
-                    since_reroute >= SEVERE_REROUTE_COOLDOWN_MS
+                // If rider is actively converging back onto the default route (e.g. frontage lane / merge),
+                // hold the default route instead of firing an unnecessary reroute.
+                let converging_back =
+                    off_m < ex.last_off_route_m - 6.0 && off_m < state.cfg.off_route_threshold_m * 1.8;
+                if converging_back {
+                    next_streak = ex.off_route_streak.saturating_sub(1);
+                    false
                 } else {
-                    next_streak >= 2 && since_reroute >= REROUTE_COOLDOWN_MS
+                    next_streak = ex.off_route_streak.saturating_add(1);
+                    let severe = off_m > state.cfg.off_route_threshold_m * 2.2;
+                    let since_reroute = now_ms - ex.last_reroute_ms;
+                    if severe {
+                        since_reroute >= SEVERE_REROUTE_COOLDOWN_MS
+                    } else {
+                        next_streak >= 2 && since_reroute >= REROUTE_COOLDOWN_MS
+                    }
                 }
             } else {
                 false
@@ -539,84 +634,161 @@ async fn nav_update(
         false
     };
 
-    let (route, full_points, full_rem_m, watch_rem_m, step_rem_m, full_snap, watch_snap, rerouted, last_reroute_ms) =
-        if need_route {
-            let computed = compute_route(
-                &state.client,
-                &state.cfg,
-                req.lat,
-                req.lng,
-                dest_lat,
-                dest_lng,
-                &mode,
-            )
-            .await;
-
-            // Never downgrade a valid road route to a direct-line fallback on transient API failure
-            // unless force-requested or user drifted > 150m off the old route.
-            let keep_existing = computed.is_direct
-                && !force
-                && existing
-                    .as_ref()
-                    .map(|ex| {
-                        !ex.route.is_direct
-                            && ex
-                                .full_snap
-                                .map(|s| s.distance_to_route_m < 150.0)
-                                .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-
-            if keep_existing {
-                let ex = existing.unwrap();
-                (
-                    ex.route,
-                    ex.full_points,
-                    ex.full_rem_m,
-                    ex.watch_rem_m,
-                    ex.step_rem_m,
-                    ex.full_snap,
-                    ex.watch_snap,
-                    false,
-                    ex.last_reroute_ms,
-                )
-            } else {
-                let f_pts = Arc::new(computed.full_points.clone());
-                let f_rem = Arc::new(build_cum_rem_dist(&computed.full_points));
-                let w_rem = Arc::new(build_cum_rem_dist(&computed.watch_points));
-                let s_rem = Arc::new(precompute_step_rem_m(
-                    &computed.full_points,
-                    &f_rem,
-                    &computed.steps,
-                ));
-                let f_snap = snap_to_polyline_hint(
-                    req.lat,
-                    req.lng,
-                    &computed.full_points,
-                    Some(&f_rem),
-                    Some(0),
-                );
-                let w_snap = snap_to_polyline_hint(
-                    req.lat,
-                    req.lng,
-                    &computed.watch_points,
-                    Some(&w_rem),
-                    Some(0),
-                );
-                next_streak = 0;
-                (
-                    Arc::new(computed),
-                    f_pts,
-                    f_rem,
-                    w_rem,
-                    s_rem,
-                    f_snap,
-                    w_snap,
-                    true,
-                    now_ms,
-                )
+    // 0ms Instant Alternative Route Switch:
+    // - When off-route triggers a reroute (`need_route`), snap immediately to any cached alternative
+    //   (including the prior default route) within 28m and heading within 75°.
+    // - Even on tick 1 before full reroute cooldown (`!need_route`), if rider clearly took a known
+    //   alternate fork (>32m off current route, <=22m on alt, >=15m closer to alt, aligned <=55°),
+    //   switch immediately after 3s hysteresis with zero HTTP latency!
+    let alt_switch_hit: Option<(usize, crate::geo::SnapResult)> = if !force {
+        existing.as_ref().and_then(|ex| {
+            if ex.alt_routes.is_empty() {
+                return None;
             }
-        } else {
+            let cur_off_m = ex
+                .full_snap
+                .map(|s| s.distance_to_route_m)
+                .unwrap_or(f64::INFINITY);
+            let early_fork_eligible =
+                !need_route && cur_off_m > 32.0 && (now_ms - ex.last_reroute_ms >= 3_000);
+            if !need_route && !early_fork_eligible {
+                return None;
+            }
+            let max_alt_dist = if need_route { 28.0 } else { 22.0 };
+            let max_hdg_err = if need_route { 75.0 } else { 55.0 };
+
+            let mut best: Option<(usize, crate::geo::SnapResult)> = None;
+            for (idx, alt) in ex.alt_routes.iter().enumerate() {
+                if let Some(alt_snap) = snap_to_polyline_hint(
+                    req.lat,
+                    req.lng,
+                    &alt.route.full_points,
+                    Some(&alt.full_rem_m),
+                    None,
+                ) {
+                    if alt_snap.distance_to_route_m <= max_alt_dist
+                        && (need_route || alt_snap.distance_to_route_m + 15.0 < cur_off_m)
+                    {
+                        let heading_ok = match (
+                            live_heading,
+                            route_lookahead_bearing(
+                                &alt.route.full_points,
+                                alt_snap.segment_index,
+                                alt_snap.snapped_lat,
+                                alt_snap.snapped_lng,
+                            ),
+                        ) {
+                            (Some(h), Some(b)) => angle_diff_deg_api(h, b) <= max_hdg_err,
+                            _ => need_route,
+                        };
+                        if heading_ok
+                            && best
+                                .map(|(_, bs)| alt_snap.distance_to_route_m < bs.distance_to_route_m)
+                                .unwrap_or(true)
+                        {
+                            best = Some((idx, alt_snap));
+                        }
+                    }
+                }
+            }
+            best
+        })
+    } else {
+        None
+    };
+
+    let (
+        route,
+        full_points,
+        full_rem_m,
+        watch_rem_m,
+        step_rem_m,
+        alt_routes,
+        full_snap,
+        watch_snap,
+        rerouted,
+        route_reason,
+        last_reroute_ms,
+    ) = if let Some((alt_idx, alt_f_snap)) = alt_switch_hit {
+        let mut ex = existing.unwrap();
+        let chosen_alt = ex.alt_routes.remove(alt_idx);
+        // Preserve previous default route as an alternative so cutting back onto it is also instant
+        let mut new_alts = ex.alt_routes;
+        if !ex.route.is_direct {
+            new_alts.insert(
+                0,
+                Arc::new(CachedAltRoute {
+                    route: ex.route,
+                    full_points: ex.full_points,
+                    full_rem_m: ex.full_rem_m,
+                    watch_rem_m: ex.watch_rem_m,
+                    step_rem_m: ex.step_rem_m,
+                }),
+            );
+            new_alts.truncate(2);
+        }
+        let w_snap = snap_to_polyline_hint(
+            req.lat,
+            req.lng,
+            &chosen_alt.route.watch_points,
+            Some(&chosen_alt.watch_rem_m),
+            None,
+        );
+        next_streak = 0;
+        (
+            Arc::clone(&chosen_alt.route),
+            Arc::clone(&chosen_alt.full_points),
+            Arc::clone(&chosen_alt.full_rem_m),
+            Arc::clone(&chosen_alt.watch_rem_m),
+            Arc::clone(&chosen_alt.step_rem_m),
+            new_alts,
+            Some(alt_f_snap),
+            w_snap,
+            true,
+            Some("alt_switch".to_string()),
+            now_ms,
+        )
+    } else if need_route {
+        let opts = RouteOptions {
+            heading_deg: live_heading,
+            is_reroute: !is_initial_route && !force,
+            prev_rem_dist_m: existing
+                .as_ref()
+                .map(|ex| ex.last_rem_dist_m as f64)
+                .filter(|&d| d > 50.0),
+            prev_rem_dur_s: existing
+                .as_ref()
+                .map(|ex| ex.last_rem_dur_s as f64)
+                .filter(|&d| d > 10.0),
+        };
+        let mut computed = compute_route(
+            &state.client,
+            &state.cfg,
+            req.lat,
+            req.lng,
+            dest_lat,
+            dest_lng,
+            &mode,
+            &opts,
+        )
+        .await;
+
+        // Never downgrade a valid road route to a direct-line fallback on transient API failure
+        // unless force-requested or user drifted > 150m off the old route.
+        let keep_existing = computed.is_direct
+            && !force
+            && existing
+                .as_ref()
+                .map(|ex| {
+                    !ex.route.is_direct
+                        && ex
+                            .full_snap
+                            .map(|s| s.distance_to_route_m < 150.0)
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+
+        if keep_existing {
             let ex = existing.unwrap();
             (
                 ex.route,
@@ -624,12 +796,90 @@ async fn nav_update(
                 ex.full_rem_m,
                 ex.watch_rem_m,
                 ex.step_rem_m,
+                ex.alt_routes,
                 ex.full_snap,
                 ex.watch_snap,
                 false,
+                None,
                 ex.last_reroute_ms,
             )
-        };
+        } else {
+            let raw_alts = std::mem::take(&mut computed.alternatives);
+            let mut new_alts: Vec<Arc<CachedAltRoute>> =
+                raw_alts.into_iter().map(build_cached_alt).collect();
+            // On mid-ride reroute, also retain the prior default road route as an alternative
+            // so rejoining it later switches instantaneously without another HTTP round-trip.
+            if let Some(ex) = existing {
+                if !ex.route.is_direct && new_alts.len() < 2 {
+                    new_alts.push(Arc::new(CachedAltRoute {
+                        route: ex.route,
+                        full_points: ex.full_points,
+                        full_rem_m: ex.full_rem_m,
+                        watch_rem_m: ex.watch_rem_m,
+                        step_rem_m: ex.step_rem_m,
+                    }));
+                }
+            }
+            new_alts.truncate(2);
+
+            let reason = if computed.selection_reason.is_empty() {
+                None
+            } else {
+                Some(computed.selection_reason.clone())
+            };
+            let f_pts = Arc::new(computed.full_points.clone());
+            let f_rem = Arc::new(build_cum_rem_dist(&computed.full_points));
+            let w_rem = Arc::new(build_cum_rem_dist(&computed.watch_points));
+            let s_rem = Arc::new(precompute_step_rem_m(
+                &computed.full_points,
+                &f_rem,
+                &computed.steps,
+            ));
+            let f_snap = snap_to_polyline_hint(
+                req.lat,
+                req.lng,
+                &computed.full_points,
+                Some(&f_rem),
+                Some(0),
+            );
+            let w_snap = snap_to_polyline_hint(
+                req.lat,
+                req.lng,
+                &computed.watch_points,
+                Some(&w_rem),
+                Some(0),
+            );
+            next_streak = 0;
+            (
+                Arc::new(computed),
+                f_pts,
+                f_rem,
+                w_rem,
+                s_rem,
+                new_alts,
+                f_snap,
+                w_snap,
+                true,
+                reason,
+                now_ms,
+            )
+        }
+    } else {
+        let ex = existing.unwrap();
+        (
+            ex.route,
+            ex.full_points,
+            ex.full_rem_m,
+            ex.watch_rem_m,
+            ex.step_rem_m,
+            ex.alt_routes,
+            ex.full_snap,
+            ex.watch_snap,
+            false,
+            None,
+            ex.last_reroute_ms,
+        )
+    };
 
     let (snapped_lat, snapped_lng, off_route_m, rem_dist_m) = match full_snap {
         Some(s) => (
@@ -735,6 +985,8 @@ async fn nav_update(
                 sess.last_watch_idx = traveled_idx;
                 sess.last_lat = snapped_lat_r5;
                 sess.last_lng = snapped_lng_r5;
+                sess.last_raw_lat = req.lat;
+                sess.last_raw_lng = req.lng;
                 sess.last_rem_dist_m = rem_dist_i64;
                 sess.last_rem_dur_s = rem_dur_i64;
                 sess.last_off_route_m = off_route_m.round();
@@ -768,10 +1020,13 @@ async fn nav_update(
                     full_rem_m,
                     watch_rem_m,
                     step_rem_m,
+                    alt_routes,
                     last_traveled_idx: full_seg_idx,
                     last_watch_idx: traveled_idx,
                     last_lat: snapped_lat_r5,
                     last_lng: snapped_lng_r5,
+                    last_raw_lat: req.lat,
+                    last_raw_lng: req.lng,
                     last_rem_dist_m: rem_dist_i64,
                     last_rem_dur_s: rem_dur_i64,
                     last_off_route_m: off_route_m.round(),
@@ -790,6 +1045,7 @@ async fn nav_update(
             session_id = %session_id,
             provider = %route.provider,
             rerouted,
+            reason = route_reason.as_deref().unwrap_or("none"),
             arrived,
             off_route_m = off_route_m.round(),
             rem_m = rem_dist_i64,
@@ -802,6 +1058,7 @@ async fn nav_update(
         session_id,
         provider: route.provider.clone(),
         rerouted,
+        route_reason,
         arrived,
         is_direct: route.is_direct,
         snapped_lat: snapped_lat_r5,
@@ -1138,10 +1395,13 @@ mod tests {
             provider: "osrm:driving".into(),
             distance_m: 1200.0,
             duration_s: 180.0,
+            static_duration_s: None,
+            selection_reason: "nearest".into(),
             full_points: vec![[7.88, 98.39], [7.89, 98.39]],
             watch_points: vec![[7.88, 98.39], [7.89, 98.39]],
             steps: vec![],
             is_direct: false,
+            alternatives: Vec::new(),
         });
         let make_sess = |id: &str, name: &str, updated_ms: i64| NavSession {
             id: id.into(),
@@ -1155,10 +1415,13 @@ mod tests {
             full_rem_m: Arc::new(vec![1200.0, 0.0]),
             watch_rem_m: Arc::new(vec![1200.0, 0.0]),
             step_rem_m: Arc::new(vec![]),
+            alt_routes: Vec::new(),
             last_traveled_idx: 0,
             last_watch_idx: 0,
             last_lat: 7.885,
             last_lng: 98.39,
+            last_raw_lat: 7.885,
+            last_raw_lng: 98.39,
             last_rem_dist_m: 600,
             last_rem_dur_s: 90,
             last_off_route_m: 2.0,
