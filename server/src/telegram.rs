@@ -9,7 +9,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 #[derive(Deserialize)]
@@ -56,6 +57,7 @@ pub async fn run_telegram_worker(
     db: Arc<Database>,
     client: Client,
     sessions: Arc<RwLock<HashMap<String, NavSession>>>,
+    user_keys: Arc<RwLock<HashMap<String, i64>>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Some(token) = cfg.telegram_bot_token.clone() else {
@@ -70,8 +72,9 @@ pub async fn run_telegram_worker(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
 
+    let msg_sem = Arc::new(Semaphore::new(8));
     let mut backoff_secs = 2u64;
-    info!(offset, "Telegram 24/7 long-polling worker started");
+    info!(offset, "Telegram 24/7 multi-user long-polling worker started");
 
     loop {
         if *shutdown.borrow() {
@@ -99,15 +102,31 @@ pub async fn run_telegram_worker(
                     backoff_secs = 2;
                     let updates = parsed.result.unwrap_or_default();
                     let mut max_id = offset - 1;
+                    let mut batch = JoinSet::new();
 
                     for upd in updates {
                         if upd.update_id > max_id {
                             max_id = upd.update_id;
                         }
                         if let Some(msg) = upd.message.or(upd.edited_message) {
-                            handle_message(&cfg, &db, &client, &sessions, &token, msg).await;
+                            let cfg_c = cfg.clone();
+                            let db_c = db.clone();
+                            let cli_c = client.clone();
+                            let sess_c = sessions.clone();
+                            let keys_c = user_keys.clone();
+                            let tok_c = token.clone();
+                            let sem_c = msg_sem.clone();
+                            batch.spawn(async move {
+                                let _permit = sem_c.acquire().await;
+                                handle_message(
+                                    &cfg_c, &db_c, &cli_c, &sess_c, &keys_c, &tok_c, msg,
+                                )
+                                .await;
+                            });
                         }
                     }
+
+                    while batch.join_next().await.is_some() {}
 
                     if max_id >= offset {
                         offset = max_id + 1;
@@ -211,18 +230,14 @@ async fn send_destination_summary(
     source: &str,
     send_map_preview: bool,
 ) {
-    let mode = db
-        .get_kv("travel_mode")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "moto".to_string());
+    let mode = db.get_user_mode(chat_id);
     let (mode_icon, mode_label) = match mode.as_str() {
         "foot" => ("🚶", "Walk (foot)"),
         "driving" => ("🚗", "Car (driving)"),
         _ => ("🏍", "Motorbike (moto)"),
     };
 
-    let list = db.list_destinations(25).unwrap_or_default();
+    let list = db.list_destinations(chat_id, 25).unwrap_or_default();
     let total = list.len();
     let slot = list
         .iter()
@@ -340,11 +355,23 @@ fn format_live_status_message(snap: &ActiveSessionSnapshot, now_ms: i64, include
     lines.join("\n")
 }
 
+fn ensure_user_cached(
+    db: &Database,
+    user_keys: &RwLock<HashMap<String, i64>>,
+    chat_id: i64,
+) -> Option<String> {
+    let acc = db.ensure_user(chat_id).ok()?;
+    let mut guard = user_keys.write().unwrap_or_else(|e| e.into_inner());
+    guard.entry(acc.api_key.clone()).or_insert(chat_id);
+    Some(acc.api_key)
+}
+
 async fn handle_message(
     cfg: &Config,
     db: &Database,
     client: &Client,
     sessions: &RwLock<HashMap<String, NavSession>>,
+    user_keys: &RwLock<HashMap<String, i64>>,
     token: &str,
     msg: TgMessage,
 ) {
@@ -354,6 +381,9 @@ async fn handle_message(
         warn!(chat_id, "Ignoring Telegram message from unauthorized chat");
         return;
     }
+
+    // Auto-provision an isolated account + personal API key for this Telegram user
+    let user_api_key = ensure_user_cached(db, user_keys, chat_id);
 
     // 1. Telegram Location / Venue pin
     if let Some(loc) = msg.location {
@@ -369,7 +399,7 @@ async fn handle_message(
                     .await
                     .unwrap_or_else(|| format!("Pin ({:.4}, {:.4})", loc.latitude, loc.longitude)),
             };
-            match db.add_destination(&name, loc.latitude, loc.longitude, "PIN") {
+            match db.add_destination(chat_id, &name, loc.latitude, loc.longitude, "PIN") {
                 Ok(dest) => {
                     send_destination_summary(
                         db,
@@ -404,15 +434,51 @@ async fn handle_message(
         match cmd.as_str() {
             "/start" | "/help" => {
                 let reply = format!(
-                    "TG Nav Rust Engine (Chat ID: {})\n\nSend any of:\n• Location pin (paperclip -> Location)\n• Lat, Lng (e.g. 7.9519, 98.3381 Home)\n• Google Maps / Apple Maps link\n• Place name (e.g. Central Phuket)\n\nCommands:\n/status - live ETA & remaining distance from watch\n/share - live ETA + GPS location pin to forward\n/list - saved places\n/name <#> <new name> - rename place (or /name <label> for #1)\n/fav <#> - pin/unpin favorite\n/del <#> - delete place\n/clear - clear non-favorites\n/mode <moto|car|walk> - default mode",
+                    "TG Nav Rust Engine (User ID: {})\n\nSend any of:\n• Location pin (paperclip -> Location)\n• Lat, Lng (e.g. 7.9519, 98.3381 Home)\n• Google Maps / Apple Maps link\n• Place name (e.g. Central Phuket)\n\nCommands:\n/key - get your personal watch API key (multi-user isolated)\n/rotatekey - revoke old key & issue a fresh watch API key\n/status - live ETA & remaining distance from your watch\n/share - live ETA + GPS location pin to forward\n/list - your saved places\n/name <#> <new name> - rename place (or /name <label> for #1)\n/fav <#> - pin/unpin favorite\n/del <#> - delete place\n/clear - clear non-favorites\n/mode <moto|car|walk> - your default mode",
                     chat_id
                 );
                 send_reply(client, token, chat_id, &reply).await;
                 return;
             }
+            "/key" => {
+                match user_api_key {
+                    Some(k) => {
+                        let reply = format!(
+                            "Your personal TG Nav Watch API Key (User ID: {}):\n\n{}\n\nPaste this into Zepp App -> TG Nav Settings -> API Key.\nYour saved places, travel mode, and /status live ETA are 100% isolated from other users.\n\nSend /rotatekey anytime to revoke and replace this key.",
+                            chat_id, k
+                        );
+                        send_reply(client, token, chat_id, &reply).await;
+                    }
+                    None => {
+                        send_reply(client, token, chat_id, "Failed to provision API key.").await;
+                    }
+                }
+                return;
+            }
+            "/rotatekey" => {
+                match db.rotate_user_api_key(chat_id) {
+                    Ok(acc) => {
+                        {
+                            let mut guard = user_keys.write().unwrap_or_else(|e| e.into_inner());
+                            guard.retain(|_, &mut uid| uid != chat_id);
+                            guard.insert(acc.api_key.clone(), chat_id);
+                        }
+                        let reply = format!(
+                            "Rotated your TG Nav Watch API Key (old key revoked immediately):\n\n{}\n\nUpdate this in Zepp App -> TG Nav Settings -> API Key.",
+                            acc.api_key
+                        );
+                        send_reply(client, token, chat_id, &reply).await;
+                    }
+                    Err(err) => {
+                        error!(error = %err, chat_id, "Failed to rotate user API key");
+                        send_reply(client, token, chat_id, "Failed to rotate API key.").await;
+                    }
+                }
+                return;
+            }
             "/status" | "/eta" | "/share" => {
                 let drop_pin = cmd == "/share" || arg.to_lowercase().contains("pin");
-                match latest_active_session(sessions, 1_800_000) {
+                match latest_active_session(sessions, chat_id, 1_800_000) {
                     Some(snap) => {
                         let now_ms = Utc::now().timestamp_millis();
                         let reply = format_live_status_message(&snap, now_ms, drop_pin);
@@ -434,7 +500,7 @@ async fn handle_message(
                 return;
             }
             "/list" => {
-                let list = db.list_destinations(25).unwrap_or_default();
+                let list = db.list_destinations(chat_id, 25).unwrap_or_default();
                 if list.is_empty() {
                     send_reply(client, token, chat_id, "No saved destinations yet.").await;
                 } else {
@@ -452,7 +518,7 @@ async fn handle_message(
             }
             "/rename" | "/name" => {
                 let rest = arg.trim();
-                let list = db.list_destinations(30).unwrap_or_default();
+                let list = db.list_destinations(chat_id, 30).unwrap_or_default();
                 if !rest.is_empty() && !list.is_empty() {
                     let mut parts = rest.splitn(2, char::is_whitespace);
                     let first = parts.next().unwrap_or("");
@@ -465,7 +531,7 @@ async fn handle_message(
                         };
                     if idx >= 1 && idx <= list.len() {
                         let d = &list[idx - 1];
-                        if db.rename_destination(&d.id, new_name).unwrap_or(false) {
+                        if db.rename_destination(chat_id, &d.id, new_name).unwrap_or(false) {
                             send_reply(
                                 client,
                                 token,
@@ -488,10 +554,10 @@ async fn handle_message(
             }
             "/fav" => {
                 if let Ok(idx) = arg.trim().parse::<usize>() {
-                    let list = db.list_destinations(30).unwrap_or_default();
+                    let list = db.list_destinations(chat_id, 30).unwrap_or_default();
                     if idx >= 1 && idx <= list.len() {
                         let d = &list[idx - 1];
-                        if let Ok(Some(fav)) = db.toggle_favorite(&d.id) {
+                        if let Ok(Some(fav)) = db.toggle_favorite(chat_id, &d.id) {
                             let msg = if fav {
                                 format!("Pinned favorite: ★ {}", d.name)
                             } else {
@@ -507,10 +573,10 @@ async fn handle_message(
             }
             "/del" => {
                 if let Ok(idx) = arg.trim().parse::<usize>() {
-                    let list = db.list_destinations(30).unwrap_or_default();
+                    let list = db.list_destinations(chat_id, 30).unwrap_or_default();
                     if idx >= 1 && idx <= list.len() {
                         let d = &list[idx - 1];
-                        let _ = db.delete_destination(&d.id);
+                        let _ = db.delete_destination(chat_id, &d.id);
                         send_reply(client, token, chat_id, &format!("Deleted: {}", d.name)).await;
                         return;
                     }
@@ -520,9 +586,9 @@ async fn handle_message(
             }
             "/clear" => {
                 let count = if arg.to_lowercase().contains("all") {
-                    db.clear_all().unwrap_or(0)
+                    db.clear_all(chat_id).unwrap_or(0)
                 } else {
-                    db.clear_non_favorites().unwrap_or(0)
+                    db.clear_non_favorites(chat_id).unwrap_or(0)
                 };
                 send_reply(
                     client,
@@ -543,12 +609,12 @@ async fn handle_message(
                         return;
                     }
                 };
-                let _ = db.set_kv("travel_mode", mode);
+                let _ = db.set_user_mode(chat_id, mode);
                 send_reply(
                     client,
                     token,
                     chat_id,
-                    &format!("Default travel mode set to: {}", mode),
+                    &format!("Your default travel mode set to: {}", mode),
                 )
                 .await;
                 return;
@@ -560,7 +626,7 @@ async fn handle_message(
 
     // 3. Parse URL / coords / place name
     match parse_user_text(client, trimmed).await {
-        Some(loc) => match db.add_destination(&loc.name, loc.lat, loc.lng, loc.source) {
+        Some(loc) => match db.add_destination(chat_id, &loc.name, loc.lat, loc.lng, loc.source) {
             Ok(dest) => {
                 send_destination_summary(
                     db,

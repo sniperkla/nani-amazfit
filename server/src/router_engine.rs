@@ -8,6 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 const ROUTE_TIMEOUT_SECS: u64 = 6;
@@ -67,12 +68,18 @@ type MatrixCache = Mutex<LruCache<MatrixCacheKey, MatrixEntry>>;
 fn route_cache() -> &'static Mutex<LruCache<RouteCacheKey, (Instant, ComputedRoute)>> {
     static CACHE: OnceLock<Mutex<LruCache<RouteCacheKey, (Instant, ComputedRoute)>>> =
         OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())))
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())))
 }
 
 fn matrix_cache() -> &'static MatrixCache {
     static CACHE: OnceLock<MatrixCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())))
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap())))
+}
+
+/// Bounds concurrent upstream routing/matrix HTTP calls so multi-user bursts queue smoothly.
+fn upstream_route_sem() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(8))
 }
 
 /// Quantizes lat/lng to a grid cell (~25m for `scale=4000`, ~150m for `scale=700`).
@@ -322,7 +329,11 @@ pub async fn compute_route(
         }
     }
 
+    let _upstream_permit = upstream_route_sem().acquire().await.ok();
+
     // 1. Prefer Google Routes API v2 if API key is configured (TRAFFIC_AWARE_OPTIMAL + TWO_WHEELER + alternatives)
+    let _upstream_permit = upstream_route_sem().acquire().await.ok();
+
     if let Some(api_key) = cfg.google_maps_api_key.as_deref() {
         match fetch_google_route(
             client, api_key, from_lat, from_lng, to_lat, to_lng, mode, opts,
@@ -956,6 +967,8 @@ pub async fn compute_road_matrix(
             }
         }
     }
+
+    let _upstream_permit = upstream_route_sem().acquire().await.ok();
 
     if let Some(api_key) = cfg.google_maps_api_key.as_deref() {
         match fetch_google_matrix(client, api_key, from_lat, from_lng, destinations, mode).await {

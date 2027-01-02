@@ -1,11 +1,15 @@
 use std::collections::HashSet;
 use std::env;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind_addr: String,
     pub api_key: String,
     pub database_path: String,
+    pub tile_cache_dir: PathBuf,
+    pub tile_cache_memory_max: usize,
+    pub max_concurrent_renders: usize,
     pub telegram_bot_token: Option<String>,
     pub telegram_allowed_chat_ids: HashSet<i64>,
     pub google_maps_api_key: Option<String>,
@@ -25,6 +29,32 @@ impl Config {
 
         let database_path =
             env::var("DATABASE_PATH").unwrap_or_else(|_| "./data/tg_nav.db".to_string());
+
+        let tile_cache_dir = env::var("TILE_CACHE_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let db_parent = PathBuf::from(&database_path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("./data"));
+                db_parent.join("tile_cache")
+            });
+
+        let tile_cache_memory_max = env::var("TILE_CACHE_MEMORY_MAX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1536)
+            .clamp(128, 4096);
+
+        let max_concurrent_renders = env::var("MAX_CONCURRENT_RENDERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 16);
 
         let telegram_bot_token = env::var("TELEGRAM_BOT_TOKEN")
             .ok()
@@ -69,6 +99,9 @@ impl Config {
             bind_addr,
             api_key,
             database_path,
+            tile_cache_dir,
+            tile_cache_memory_max,
+            max_concurrent_renders,
             telegram_bot_token,
             telegram_allowed_chat_ids,
             google_maps_api_key,

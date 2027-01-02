@@ -466,7 +466,7 @@ AppSettingsPage({
           ),
           Text(
             { style: { fontSize: '12px', color: '#64748b', lineHeight: '18px' } },
-            'Bot commands: /status (live ETA), /share (GPS pin), /list, /name <#> <label>, /fav <#>, /del <#>, /mode moto|car|walk'
+            'Bot commands: /key (personal watch API key), /rotatekey, /status (live ETA), /share (GPS pin), /list, /name <#> <label>, /fav <#>, /del <#>, /mode moto|car|walk'
           )
         ])
       ]

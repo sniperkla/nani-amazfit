@@ -7,11 +7,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 const MIN_MAP_SIZE: u32 = 240;
@@ -19,6 +20,9 @@ const DEFAULT_MAP_SIZE: u32 = 256;
 const MAX_MAP_SIZE: u32 = 480;
 const TILE_SIZE: i32 = 256;
 const RENDER_CACHE_TTL_SECS: u64 = 15;
+const DISK_TILE_TTL_SECS: u64 = 72 * 3600;
+const MAX_DISK_TILES: usize = 12_000;
+const DISK_PRUNE_INTERVAL_WRITES: u64 = 256;
 
 const PERSP_HORIZON_V: f64 = 0.16;
 const PERSP_Z_MIN: f64 = 0.30;
@@ -91,6 +95,14 @@ impl MapStyle {
         }
     }
 
+    fn cache_tag(&self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Street => "street",
+            Self::Satellite => "sat",
+        }
+    }
+
     fn route_color(&self) -> (u8, u8, u8) {
         match self {
             Self::Dark => (0, 229, 255),
@@ -129,13 +141,6 @@ struct RenderCacheKey {
     route_hash: u64,
 }
 
-struct PrefetchGuard(Arc<AtomicBool>);
-impl Drop for PrefetchGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
 struct InFlightGuard {
     map: InFlightMap,
     key: TileKey,
@@ -151,26 +156,57 @@ impl Drop for InFlightGuard {
 
 pub struct MapRenderer {
     tile_url_template: String,
+    tile_cache_dir: Option<Arc<PathBuf>>,
+    disk_writes: Arc<AtomicU64>,
     cache: TileCache,
     inflight: InFlightMap,
     render_cache: RenderCache,
-    prefetch_busy: Arc<AtomicBool>,
+    render_sem: Arc<Semaphore>,
+    upstream_tile_sem: Arc<Semaphore>,
+    prefetch_sem: Arc<Semaphore>,
+    max_concurrent_renders: usize,
 }
 
 impl MapRenderer {
-    pub fn new(tile_url_template: String, max_cached_tiles: usize) -> Self {
+    pub fn new(
+        tile_url_template: String,
+        max_cached_tiles: usize,
+        tile_cache_dir: Option<PathBuf>,
+        max_concurrent_renders: usize,
+    ) -> Self {
         let cap = NonZeroUsize::new(max_cached_tiles.max(64)).unwrap();
+        let dir_opt = tile_cache_dir.and_then(|p| {
+            if std::fs::create_dir_all(&p).is_ok() {
+                Some(Arc::new(p))
+            } else {
+                None
+            }
+        });
+        let render_permits = max_concurrent_renders.clamp(1, 16);
         Self {
             tile_url_template,
+            tile_cache_dir: dir_opt,
+            disk_writes: Arc::new(AtomicU64::new(0)),
             cache: Arc::new(Mutex::new(LruCache::new(cap))),
             inflight: Arc::new(Mutex::new(HashMap::new())),
-            render_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(48).unwrap()))),
-            prefetch_busy: Arc::new(AtomicBool::new(false)),
+            render_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap()))),
+            render_sem: Arc::new(Semaphore::new(render_permits)),
+            upstream_tile_sem: Arc::new(Semaphore::new(12)),
+            prefetch_sem: Arc::new(Semaphore::new(2)),
+            max_concurrent_renders: render_permits,
         }
     }
 
     pub fn tile_cache_len(&self) -> usize {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn max_concurrent_renders(&self) -> usize {
+        self.max_concurrent_renders
+    }
+
+    pub fn disk_cache_enabled(&self) -> bool {
+        self.tile_cache_dir.is_some()
     }
 
     /// Renders a real map PNG (240..=480px, Dark / Street / Satellite) with optional Heading-Up
@@ -296,12 +332,18 @@ impl MapRenderer {
                 let cache = self.cache.clone();
                 let inflight = self.inflight.clone();
                 let tmpl = self.tile_url_template.clone();
+                let disk_dir = self.tile_cache_dir.clone();
+                let disk_writes = self.disk_writes.clone();
+                let upstream_sem = self.upstream_tile_sem.clone();
                 set.spawn(async move {
                     let img = fetch_tile_singleflight(
                         &cli,
                         &cache,
                         &inflight,
                         &tmpl,
+                        disk_dir.as_deref().map(|p| p.as_path()),
+                        &disk_writes,
+                        &upstream_sem,
                         cache_style,
                         z,
                         wx,
@@ -331,7 +373,14 @@ impl MapRenderer {
             traveled_idx,
         );
 
-        // 2. Offload CPU-bound tile blitting, rotation, vector rasterization, 2.5D warp, and PNG encoding
+        // 2. Acquire bounded CPU render permit so bursts queue smoothly without starving sibling services
+        let _render_permit = self
+            .render_sem
+            .acquire()
+            .await
+            .map_err(|_| "Render semaphore closed".to_string())?;
+
+        // Offload CPU-bound tile blitting, rotation, vector rasterization, 2.5D warp, and PNG encoding
         let png_out = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
             let bg_pixel = if use_dark_filter || style == MapStyle::Street {
                 Rgb([242, 239, 233])
@@ -636,15 +685,10 @@ impl MapRenderer {
         route_points: &[[f64; 2]],
         traveled_idx: usize,
     ) {
-        // At most 1 background prefetch task at a time to avoid upstream OSM rate-limiting
-        if self
-            .prefetch_busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        // Up to 2 concurrent background prefetch tasks across active users without flooding OSM
+        let Ok(permit) = self.prefetch_sem.clone().try_acquire_owned() else {
             return;
-        }
-        let guard = PrefetchGuard(self.prefetch_busy.clone());
+        };
 
         let mut candidates: Vec<(u8, i32, i32)> = Vec::with_capacity(14);
         let push_unique = |list: &mut Vec<(u8, i32, i32)>, cand: (u8, i32, i32)| {
@@ -729,24 +773,41 @@ impl MapRenderer {
         };
 
         if to_fetch.is_empty() {
-            drop(guard);
+            drop(permit);
             return;
         }
 
         let cache = self.cache.clone();
         let inflight = self.inflight.clone();
         let tmpl = self.tile_url_template.clone();
+        let disk_dir = self.tile_cache_dir.clone();
+        let disk_writes = self.disk_writes.clone();
+        let upstream_sem = self.upstream_tile_sem.clone();
         tokio::spawn(async move {
-            let _guard = guard;
+            let _permit = permit;
             let mut set = JoinSet::new();
             for (tz, tx, ty) in to_fetch {
                 let cli = client.clone();
                 let cache_c = cache.clone();
                 let inflight_c = inflight.clone();
                 let tmpl_c = tmpl.clone();
+                let disk_dir_c = disk_dir.clone();
+                let disk_writes_c = disk_writes.clone();
+                let upstream_sem_c = upstream_sem.clone();
                 set.spawn(async move {
                     let _ = fetch_tile_singleflight(
-                        &cli, &cache_c, &inflight_c, &tmpl_c, style, tz, tx, ty, 2000,
+                        &cli,
+                        &cache_c,
+                        &inflight_c,
+                        &tmpl_c,
+                        disk_dir_c.as_deref().map(|p| p.as_path()),
+                        &disk_writes_c,
+                        &upstream_sem_c,
+                        style,
+                        tz,
+                        tx,
+                        ty,
+                        2000,
                     )
                     .await;
                 });
@@ -820,15 +881,75 @@ where
     pb.finish()
 }
 
-/// Fetches a single map tile with in-flight deduplication and off-Tokio PNG decoding.
-/// When `Dark` or `Street` fetches a standard OSM tile, it also populates the companion style
-/// cache if we're using the default OSM source, eliminating redundant upstream tile downloads.
+fn disk_tile_path(dir: &Path, style: MapStyle, z: u8, wx: i32, ty: i32) -> PathBuf {
+    dir.join(format!("{}_{}_{}_{}.tile", style.cache_tag(), z, wx, ty))
+}
+
+fn read_disk_tile_if_fresh(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let age = SystemTime::now().duration_since(modified).ok()?;
+    if age.as_secs() > DISK_TILE_TTL_SECS {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 32 {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn write_disk_tile_atomic(path: &Path, bytes: &[u8], seq: u64) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let tmp = parent.join(format!(".tmp_{}_{}.tile", std::process::id(), seq));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn prune_disk_tile_cache(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("tile") {
+            continue;
+        }
+        if let Ok(meta) = e.metadata() {
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push((mtime, p));
+        }
+    }
+    if files.len() <= MAX_DISK_TILES {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    let drop_count = files.len().saturating_sub(MAX_DISK_TILES - 1500);
+    for (_, p) in files.into_iter().take(drop_count) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Fetches a single map tile with 3-tier caching:
+/// 1. In-memory decoded LRU (`1536` tiles)
+/// 2. Persistent disk cache (`72h` TTL, atomic writes, survives container restarts)
+/// 3. Bounded singleflight upstream HTTP fetch (max 12 concurrent upstream sockets)
 #[allow(clippy::too_many_arguments)]
 async fn fetch_tile_singleflight(
     cli: &Client,
     cache: &TileCache,
     inflight: &InFlightMap,
     tmpl: &str,
+    disk_dir: Option<&Path>,
+    disk_writes: &Arc<AtomicU64>,
+    upstream_sem: &Arc<Semaphore>,
     style: MapStyle,
     z: u8,
     wx: i32,
@@ -837,14 +958,14 @@ async fn fetch_tile_singleflight(
 ) -> Option<Arc<RgbImage>> {
     let key: TileKey = (style, z, wx, ty);
 
-    // Fast path: already cached
+    // Tier 1: In-memory decoded LRU hit
     if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Some(Arc::clone(hit));
     }
 
     let (url, apply_dark_filter) = style.tile_url(tmpl, z, wx, ty);
 
-    // Singleflight: wait if another request/prefetch is already fetching this exact tile
+    // Singleflight: wait if another request/prefetch is already loading this exact tile
     let waiter = {
         let mut map = inflight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(notify) = map.get(&key) {
@@ -866,7 +987,7 @@ async fn fetch_tile_singleflight(
             .cloned();
     }
 
-    // We own the fetch; RAII guard ensures waiters are always woken even on panic/cancellation
+    // We own the load; RAII guard ensures waiters are always woken even on panic/cancellation
     let notify_ref = {
         let map = inflight.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&key).cloned()
@@ -877,6 +998,32 @@ async fn fetch_tile_singleflight(
         notify: n,
     });
 
+    // Tier 2: Persistent disk cache lookup (zero upstream OSM/ArcGIS traffic!)
+    let disk_path = disk_dir.map(|d| disk_tile_path(d, style, z, wx, ty));
+    if let Some(ref p) = disk_path {
+        let p_clone = p.clone();
+        let disk_decoded = tokio::task::spawn_blocking(move || -> Option<RgbImage> {
+            let raw = read_disk_tile_if_fresh(&p_clone)?;
+            let mut img = image::load_from_memory(&raw).ok()?.to_rgb8();
+            if apply_dark_filter {
+                apply_amoled_dark_filter(&mut img);
+            }
+            Some(img)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(decoded) = disk_decoded {
+            let arc = Arc::new(decoded);
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(key, Arc::clone(&arc));
+            return Some(arc);
+        }
+    }
+
+    // Tier 3: Bounded upstream HTTP fetch
     let fallback_url = match style {
         MapStyle::Dark | MapStyle::Street => Some(format!(
             "https://a.tile.openstreetmap.fr/osmfr/{}/{}/{}.png",
@@ -887,37 +1034,52 @@ async fn fetch_tile_singleflight(
 
     let tile_timeout = Duration::from_millis(timeout_ms);
     let mut bytes_opt = None;
-    if let Ok(resp) = cli
-        .get(&url)
-        .timeout(tile_timeout)
-        .header("User-Agent", "AmazfitTGNavRust/1.0 (personal-watch-nav)")
-        .send()
-        .await
     {
-        if resp.status().is_success() {
-            bytes_opt = resp.bytes().await.ok();
+        let _up_permit = upstream_sem.acquire().await.ok()?;
+        if let Ok(resp) = cli
+            .get(&url)
+            .timeout(tile_timeout)
+            .header("User-Agent", "AmazfitTGNavRust/1.0 (personal-watch-nav)")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                bytes_opt = resp.bytes().await.ok();
+            }
         }
-    }
-    if bytes_opt.is_none() {
-        if let Some(ref fb) = fallback_url {
-            if let Ok(resp) = cli
-                .get(fb)
-                .timeout(tile_timeout)
-                .header("User-Agent", "AmazfitTGNavRust/1.0 (personal-watch-nav)")
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    bytes_opt = resp.bytes().await.ok();
+        if bytes_opt.is_none() {
+            if let Some(ref fb) = fallback_url {
+                if let Ok(resp) = cli
+                    .get(fb)
+                    .timeout(tile_timeout)
+                    .header("User-Agent", "AmazfitTGNavRust/1.0 (personal-watch-nav)")
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        bytes_opt = resp.bytes().await.ok();
+                    }
                 }
             }
         }
     }
     let bytes = bytes_opt?;
 
-    // Offload PNG/JPEG decoding & pixel filter off Tokio async worker threads
+    // Offload PNG/JPEG decoding, optional dark filter, and atomic disk persistence off Tokio pool
+    let save_path = disk_path;
+    let write_seq = disk_writes.fetch_add(1, Ordering::Relaxed);
+    let should_prune = write_seq > 0 && write_seq % DISK_PRUNE_INTERVAL_WRITES == 0;
+    let prune_dir = disk_dir.map(|d| d.to_path_buf());
     let decoded = tokio::task::spawn_blocking(move || -> Option<RgbImage> {
         let mut img = image::load_from_memory(&bytes).ok()?.to_rgb8();
+        if let Some(ref p) = save_path {
+            write_disk_tile_atomic(p, &bytes, write_seq);
+            if should_prune {
+                if let Some(ref dir) = prune_dir {
+                    prune_disk_tile_cache(dir);
+                }
+            }
+        }
         if apply_dark_filter {
             apply_amoled_dark_filter(&mut img);
         }
@@ -1230,5 +1392,18 @@ mod tests {
         uniq.sort_unstable();
         uniq.dedup();
         assert_eq!(uniq.len(), 16);
+    }
+
+    #[test]
+    fn disk_tile_cache_roundtrip_and_atomic_write() {
+        let dir = PathBuf::from(format!("/tmp/tg_nav_tile_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = disk_tile_path(&dir, MapStyle::Street, 16, 50700, 31300);
+        let payload = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8,
+                           9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26];
+        write_disk_tile_atomic(&p, &payload, 1);
+        let loaded = read_disk_tile_if_fresh(&p).expect("fresh disk tile should read back");
+        assert_eq!(loaded, payload);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

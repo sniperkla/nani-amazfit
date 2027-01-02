@@ -124,7 +124,13 @@ async fn main() {
         }
     };
 
-    let db = match Database::open(&cfg.database_path) {
+    let default_owner_uid = if cfg.telegram_allowed_chat_ids.len() == 1 {
+        cfg.telegram_allowed_chat_ids.iter().next().copied()
+    } else {
+        None
+    };
+
+    let db = match Database::open(&cfg.database_path, default_owner_uid) {
         Ok(d) => Arc::new(d),
         Err(e) => {
             error!(error = %e, path = %cfg.database_path, "Failed to open SQLite database");
@@ -132,19 +138,27 @@ async fn main() {
         }
     };
 
+    let initial_keys = db.load_all_api_keys().unwrap_or_default();
+    let user_keys = Arc::new(RwLock::new(initial_keys));
+
     let client = Client::builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(5))
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(16)
+        .pool_max_idle_per_host(32)
         .tcp_keepalive(Duration::from_secs(30))
         .gzip(true)
         .user_agent("AmazfitTGNavRust/1.0")
         .build()
         .expect("Failed to build HTTP client");
 
-    let renderer = Arc::new(MapRenderer::new(cfg.tile_url_template.clone(), 512));
-    let voice = Arc::new(VoiceEngine::new(128));
+    let renderer = Arc::new(MapRenderer::new(
+        cfg.tile_url_template.clone(),
+        cfg.tile_cache_memory_max,
+        Some(cfg.tile_cache_dir.clone()),
+        cfg.max_concurrent_renders,
+    ));
+    let voice = Arc::new(VoiceEngine::new(256));
     let sessions = Arc::new(RwLock::new(HashMap::new()));
 
     let state = Arc::new(AppState {
@@ -154,17 +168,19 @@ async fn main() {
         renderer,
         voice,
         sessions: sessions.clone(),
+        user_keys: user_keys.clone(),
         started_at: Instant::now(),
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // Spawn 24/7 Telegram long-polling worker (shares live sessions for /status & /share)
+    // Spawn 24/7 Telegram long-polling worker (shares live sessions & per-user API key map)
     let tg_handle = tokio::spawn(telegram::run_telegram_worker(
         cfg.clone(),
         db.clone(),
         client.clone(),
         sessions,
+        user_keys,
         shutdown_rx,
     ));
 
@@ -197,6 +213,10 @@ async fn main() {
     info!(
         addr = %cfg.bind_addr,
         routing = if cfg.google_maps_api_key.is_some() { "google_routes_v2+osrm" } else { "osrm" },
+        tile_cache_mem = cfg.tile_cache_memory_max,
+        tile_cache_dir = %cfg.tile_cache_dir.display(),
+        max_renders = cfg.max_concurrent_renders,
+        users = db.count_users(),
         "TG Nav Rust server listening"
     );
 

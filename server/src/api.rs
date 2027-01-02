@@ -27,7 +27,8 @@ use std::time::Instant;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-const MAX_ACTIVE_SESSIONS: usize = 64;
+const MAX_ACTIVE_SESSIONS: usize = 512;
+const MAX_SESSIONS_PER_USER: usize = 4;
 const SESSION_TTL_MS: i64 = 7_200_000;
 const REROUTE_COOLDOWN_MS: i64 = 5_000;
 const SEVERE_REROUTE_COOLDOWN_MS: i64 = 3_500;
@@ -43,6 +44,7 @@ pub struct CachedAltRoute {
 pub struct NavSession {
     #[allow(dead_code)]
     pub id: String,
+    pub user_id: i64,
     pub dest_id: String,
     pub dest_name: String,
     pub dest_lat: f64,
@@ -88,15 +90,17 @@ pub struct ActiveSessionSnapshot {
     pub last_updated_ms: i64,
 }
 
-/// Returns a lightweight snapshot of the most recently active navigation session within `max_age_ms`.
+/// Returns a lightweight snapshot of the most recently active navigation session for `user_id`
+/// within `max_age_ms`. Strictly scoped per user to prevent cross-user location leakage.
 pub fn latest_active_session(
     sessions: &RwLock<HashMap<String, NavSession>>,
+    user_id: i64,
     max_age_ms: i64,
 ) -> Option<ActiveSessionSnapshot> {
     let now_ms = Utc::now().timestamp_millis();
     let map = sessions.read().unwrap_or_else(|e| e.into_inner());
     map.values()
-        .filter(|s| now_ms - s.last_updated_ms <= max_age_ms)
+        .filter(|s| s.user_id == user_id && now_ms - s.last_updated_ms <= max_age_ms)
         .max_by_key(|s| s.last_updated_ms)
         .map(|s| ActiveSessionSnapshot {
             session_id: s.id.clone(),
@@ -123,12 +127,14 @@ pub struct AppState {
     pub renderer: Arc<MapRenderer>,
     pub voice: Arc<VoiceEngine>,
     pub sessions: Arc<RwLock<HashMap<String, NavSession>>>,
+    pub user_keys: Arc<RwLock<HashMap<String, i64>>>,
     pub started_at: Instant,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/v1/me", get(whoami))
         .route(
             "/v1/destinations",
             get(list_destinations).post(create_destination),
@@ -156,23 +162,47 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn check_auth(cfg: &Config, headers: &HeaderMap, query_key: Option<&str>) -> Result<(), StatusCode> {
-    let expected = cfg.api_key.as_bytes();
+fn extract_token<'a>(headers: &'a HeaderMap, query_key: Option<&'a str>) -> Option<&'a str> {
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
         if let Some(token) = auth.strip_prefix("Bearer ") {
-            if ct_eq(token.trim().as_bytes(), expected) {
-                return Ok(());
+            let t = token.trim();
+            if !t.is_empty() {
+                return Some(t);
             }
         }
     }
-    if let Some(k) = query_key {
-        if ct_eq(k.trim().as_bytes(), expected) {
-            return Ok(());
-        }
+    query_key.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Authenticates either:
+/// 1. Master `.env` `API_KEY` -> maps seamlessly to `primary_owner_uid` (100% backwards-compatible)
+/// 2. Personal per-user `tgn_...` API key (issued via Telegram `/key`) -> maps to that user's `user_id`
+fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_key: Option<&str>,
+) -> Result<i64, StatusCode> {
+    let Some(token) = extract_token(headers, query_key) else {
+        warn!("Unauthorized API request (missing token)");
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+
+    if ct_eq(token.as_bytes(), state.cfg.api_key.as_bytes()) {
+        return Ok(state.db.primary_owner_uid());
     }
+
+    if let Some(&uid) = state
+        .user_keys
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+    {
+        return Ok(uid);
+    }
+
     warn!("Unauthorized API request");
     Err(StatusCode::UNAUTHORIZED)
 }
@@ -186,26 +216,55 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .values()
         .filter(|s| now_ms - s.last_updated_ms < SESSION_TTL_MS)
         .count();
+    let registered_users = state
+        .user_keys
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
     Json(serde_json::json!({
         "ok": true,
         "service": "tg-nav-server",
+        "multi_user": true,
         "routing": if state.cfg.google_maps_api_key.is_some() { "google_routes_v2+osrm" } else { "osrm" },
         "telegram": state.cfg.telegram_bot_token.is_some(),
         "voice": true,
         "uptime_s": state.started_at.elapsed().as_secs(),
+        "users": registered_users,
         "active_sessions": active_sessions,
-        "cached_tiles": state.renderer.tile_cache_len()
+        "cached_tiles": state.renderer.tile_cache_len(),
+        "disk_tile_cache": state.renderer.disk_cache_enabled(),
+        "max_concurrent_renders": state.renderer.max_concurrent_renders()
     }))
+}
+
+async fn whoami(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let user_id = authenticate(&state, &headers, None)?;
+    let travel_mode = state.db.get_user_mode(user_id);
+    let places = state
+        .db
+        .list_destinations(user_id, 25)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "user_id": user_id,
+        "travel_mode": travel_mode,
+        "saved_places": places
+    })))
 }
 
 async fn nav_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&state.cfg, &headers, None)?;
-    let snap = latest_active_session(&state.sessions, 1_800_000);
+    let user_id = authenticate(&state, &headers, None)?;
+    let snap = latest_active_session(&state.sessions, user_id, 1_800_000);
     Ok(Json(serde_json::json!({
         "ok": true,
+        "user_id": user_id,
         "active": snap.is_some(),
         "session": snap
     })))
@@ -238,17 +297,12 @@ async fn list_destinations(
     headers: HeaderMap,
     Query(q): Query<ListDestQuery>,
 ) -> Result<Json<DestinationsResponse>, StatusCode> {
-    check_auth(&state.cfg, &headers, None)?;
+    let user_id = authenticate(&state, &headers, None)?;
     let raw_destinations = state
         .db
-        .list_destinations(25)
+        .list_destinations(user_id, 25)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let travel_mode = state
-        .db
-        .get_kv("travel_mode")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "moto".to_string());
+    let travel_mode = state.db.get_user_mode(user_id);
 
     let effective_mode = q.mode.as_deref().unwrap_or(&travel_mode);
     let matrix = match (q.lat, q.lng) {
@@ -289,7 +343,7 @@ async fn create_destination(
     headers: HeaderMap,
     Json(payload): Json<CreateDestRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&state.cfg, &headers, None)?;
+    let user_id = authenticate(&state, &headers, None)?;
     if !is_valid_coord(payload.lat, payload.lng) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -301,6 +355,7 @@ async fn create_destination(
     let dest = state
         .db
         .add_destination(
+            user_id,
             &name,
             payload.lat,
             payload.lng,
@@ -315,12 +370,12 @@ async fn delete_destination(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&state.cfg, &headers, None)?;
+    let user_id = authenticate(&state, &headers, None)?;
     let deleted = state
         .db
-        .delete_destination(&id)
+        .delete_destination(user_id, &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    info!(id = %id, deleted, "Destination deleted");
+    info!(user_id, id = %id, deleted, "Destination deleted");
     Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
 }
 
@@ -329,10 +384,10 @@ async fn toggle_favorite(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&state.cfg, &headers, None)?;
+    let user_id = authenticate(&state, &headers, None)?;
     let fav = state
         .db
-        .toggle_favorite(&id)
+        .toggle_favorite(user_id, &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({ "ok": true, "favorite": fav })))
 }
@@ -347,15 +402,10 @@ async fn set_mode(
     headers: HeaderMap,
     Json(payload): Json<SetModeRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    check_auth(&state.cfg, &headers, None)?;
-    let mode = match payload.mode.as_str() {
-        "foot" | "walk" => "foot",
-        "moto" | "motorbike" => "moto",
-        _ => "driving",
-    };
-    state
+    let user_id = authenticate(&state, &headers, None)?;
+    let mode = state
         .db
-        .set_kv("travel_mode", mode)
+        .set_user_mode(user_id, &payload.mode)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({ "ok": true, "travel_mode": mode })))
 }
@@ -480,14 +530,14 @@ async fn nav_update(
     headers: HeaderMap,
     Json(req): Json<NavUpdateRequest>,
 ) -> Result<Json<NavUpdateResponse>, StatusCode> {
-    check_auth(&state.cfg, &headers, None)?;
+    let user_id = authenticate(&state, &headers, None)?;
     if !is_valid_coord(req.lat, req.lng) {
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Resolve destination from DB or inline coords
+    // Resolve destination from user's isolated DB entries or inline coords
     let (dest_id, dest_name, dest_lat, dest_lng) = if let Some(ref did) = req.dest_id {
-        if let Ok(Some(d)) = state.db.get_destination(did) {
+        if let Ok(Some(d)) = state.db.get_destination(user_id, did) {
             (d.id, d.name, d.lat, d.lng)
         } else if let (Some(tl), Some(tg)) = (req.to_lat, req.to_lng) {
             (
@@ -521,8 +571,7 @@ async fn nav_update(
     let mode = req
         .mode
         .clone()
-        .or_else(|| state.db.get_kv("travel_mode").ok().flatten())
-        .unwrap_or_else(|| "driving".to_string());
+        .unwrap_or_else(|| state.db.get_user_mode(user_id));
 
     let session_id = req
         .session_id
@@ -533,11 +582,11 @@ async fn nav_update(
     let force = req.force_reroute.unwrap_or(false);
     let now_ms = Utc::now().timestamp_millis();
 
-    // Zero-copy read & single O(1)-windowed snap on existing session
+    // Zero-copy read & single O(1)-windowed snap on existing session (strictly owned by `user_id`)
     let existing: Option<ExistingSessionSnap> = {
         let map = state.sessions.read().unwrap_or_else(|e| e.into_inner());
         map.get(&session_id).and_then(|s| {
-            if s.dest_id == dest_id && s.mode == mode {
+            if s.user_id == user_id && s.dest_id == dest_id && s.mode == mode {
                 let full_snap = snap_to_polyline_hint(
                     req.lat,
                     req.lng,
@@ -997,6 +1046,21 @@ async fn nav_update(
             }
         } else {
             map.retain(|_, v| now_ms - v.last_updated_ms < SESSION_TTL_MS);
+            // Per-user quota: evict only this user's oldest session before affecting anyone else
+            let user_session_count = map
+                .iter()
+                .filter(|(k, v)| v.user_id == user_id && *k != &session_id)
+                .count();
+            if user_session_count >= MAX_SESSIONS_PER_USER {
+                if let Some(oldest_user_key) = map
+                    .iter()
+                    .filter(|(k, v)| v.user_id == user_id && *k != &session_id)
+                    .min_by_key(|(_, v)| v.last_updated_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_user_key);
+                }
+            }
             if map.len() >= MAX_ACTIVE_SESSIONS && !map.contains_key(&session_id) {
                 if let Some(oldest_key) = map
                     .iter()
@@ -1010,6 +1074,7 @@ async fn nav_update(
                 session_id.clone(),
                 NavSession {
                     id: session_id.clone(),
+                    user_id,
                     dest_id,
                     dest_name,
                     dest_lat,
@@ -1042,6 +1107,7 @@ async fn nav_update(
 
     if rerouted || arrived {
         info!(
+            user_id,
             session_id = %session_id,
             provider = %route.provider,
             rerouted,
@@ -1211,14 +1277,14 @@ async fn render_nav_map(
     headers: HeaderMap,
     Query(q): Query<MapQuery>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&state.cfg, &headers, q.key.as_deref())?;
+    let user_id = authenticate(&state, &headers, q.key.as_deref())?;
     if !is_valid_coord(q.lat, q.lng) {
         return Err(StatusCode::BAD_REQUEST);
     }
 
     let (route_pts_opt, traveled_idx, mut dest) = if let Some(ref sid) = q.session_id {
         let map = state.sessions.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = map.get(sid) {
+        if let Some(s) = map.get(sid).filter(|s| s.user_id == user_id) {
             (
                 Some(Arc::clone(&s.full_points)),
                 s.last_traveled_idx,
@@ -1303,7 +1369,7 @@ async fn render_nav_voice(
     headers: HeaderMap,
     Query(q): Query<VoiceQuery>,
 ) -> Result<Response, StatusCode> {
-    check_auth(&state.cfg, &headers, q.key.as_deref())?;
+    let _user_id = authenticate(&state, &headers, q.key.as_deref())?;
     let lang = normalize_lang(q.lang.as_deref().unwrap_or("th"));
     let mp3 = state
         .voice
@@ -1403,8 +1469,9 @@ mod tests {
             is_direct: false,
             alternatives: Vec::new(),
         });
-        let make_sess = |id: &str, name: &str, updated_ms: i64| NavSession {
+        let make_sess = |id: &str, uid: i64, name: &str, updated_ms: i64| NavSession {
             id: id.into(),
+            user_id: uid,
             dest_id: "d1".into(),
             dest_name: name.into(),
             dest_lat: 7.89,
@@ -1433,13 +1500,20 @@ mod tests {
         };
 
         let map = RwLock::new(HashMap::from([
-            ("stale".into(), make_sess("stale", "Old Place", now_ms - 3_600_000)),
-            ("fresh".into(), make_sess("fresh", "Active Place", now_ms - 5_000)),
+            ("stale".into(), make_sess("stale", 101, "Old Place", now_ms - 3_600_000)),
+            ("fresh".into(), make_sess("fresh", 101, "Active Place", now_ms - 5_000)),
+            ("other_user".into(), make_sess("other_user", 202, "User 2 Secret Place", now_ms - 1_000)),
         ]));
-        let snap = latest_active_session(&map, 1_800_000).unwrap();
-        assert_eq!(snap.session_id, "fresh");
-        assert_eq!(snap.dest_name, "Active Place");
-        assert_eq!(snap.remaining_distance_m, 600);
-        assert_eq!(snap.remaining_duration_s, 90);
+        let snap1 = latest_active_session(&map, 101, 1_800_000).unwrap();
+        assert_eq!(snap1.session_id, "fresh");
+        assert_eq!(snap1.dest_name, "Active Place");
+        assert_eq!(snap1.remaining_distance_m, 600);
+        assert_eq!(snap1.remaining_duration_s, 90);
+
+        let snap2 = latest_active_session(&map, 202, 1_800_000).unwrap();
+        assert_eq!(snap2.session_id, "other_user");
+        assert_eq!(snap2.dest_name, "User 2 Secret Place");
+
+        assert!(latest_active_session(&map, 999, 1_800_000).is_none());
     }
 }
