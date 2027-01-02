@@ -54,6 +54,73 @@ struct TgVenue {
     title: Option<String>,
 }
 
+async fn register_bot_commands(cfg: &Config, db: &Database, client: &Client, token: &str) {
+    let user_cmds = vec![
+        serde_json::json!({ "command": "status", "description": "Live ETA & remaining distance from watch" }),
+        serde_json::json!({ "command": "share", "description": "Live ETA + GPS location pin to forward" }),
+        serde_json::json!({ "command": "list", "description": "Show your saved destinations" }),
+        serde_json::json!({ "command": "key", "description": "Get your personal watch API key" }),
+        serde_json::json!({ "command": "rotatekey", "description": "Revoke old key & issue a new watch key" }),
+        serde_json::json!({ "command": "name", "description": "Rename a saved place (/name # label)" }),
+        serde_json::json!({ "command": "fav", "description": "Pin or unpin a favorite place (/fav #)" }),
+        serde_json::json!({ "command": "del", "description": "Delete a saved place (/del #)" }),
+        serde_json::json!({ "command": "mode", "description": "Set travel mode (moto / car / walk)" }),
+        serde_json::json!({ "command": "clear", "description": "Clear non-favorite destinations" }),
+        serde_json::json!({ "command": "help", "description": "Show usage guide & commands" }),
+    ];
+
+    let url = format!("https://api.telegram.org/bot{}/setMyCommands", token);
+    match client
+        .post(&url)
+        .timeout(Duration::from_secs(10))
+        .json(&serde_json::json!({
+            "commands": user_cmds,
+            "scope": { "type": "default" }
+        }))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {
+            info!(count = user_cmds.len(), "Registered Telegram default slash commands");
+        }
+        Ok(r) => warn!(status = %r.status(), "Telegram setMyCommands (default) failed"),
+        Err(err) => warn!(error = %err.without_url(), "Telegram setMyCommands (default) network error"),
+    }
+
+    // Register extended menu (including admin commands) strictly for admin chat(s)
+    let mut admin_ids: Vec<i64> = cfg.telegram_admin_chat_ids.iter().copied().collect();
+    let owner = db.primary_owner_uid();
+    if owner != 0 && !admin_ids.contains(&owner) {
+        admin_ids.push(owner);
+    }
+
+    if !admin_ids.is_empty() {
+        let mut admin_cmds = user_cmds;
+        admin_cmds.push(serde_json::json!({ "command": "users", "description": "[Admin] List users & active watch rides" }));
+        admin_cmds.push(serde_json::json!({ "command": "allow", "description": "[Admin] Approve user ID (/allow id name)" }));
+        admin_cmds.push(serde_json::json!({ "command": "kick", "description": "[Admin] Revoke user access & API key" }));
+
+        for aid in admin_ids {
+            match client
+                .post(&url)
+                .timeout(Duration::from_secs(10))
+                .json(&serde_json::json!({
+                    "commands": admin_cmds,
+                    "scope": { "type": "chat", "chat_id": aid }
+                }))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    info!(chat_id = aid, count = admin_cmds.len(), "Registered Telegram admin slash commands");
+                }
+                Ok(r) => warn!(chat_id = aid, status = %r.status(), "Telegram setMyCommands (admin) failed"),
+                Err(err) => warn!(chat_id = aid, error = %err.without_url(), "Telegram setMyCommands (admin) network error"),
+            }
+        }
+    }
+}
+
 pub async fn run_telegram_worker(
     cfg: Arc<Config>,
     db: Arc<Database>,
@@ -66,6 +133,8 @@ pub async fn run_telegram_worker(
         info!("TELEGRAM_BOT_TOKEN not set; Telegram worker disabled");
         return;
     };
+
+    register_bot_commands(&cfg, &db, &client, &token).await;
 
     let mut offset: i64 = db
         .get_kv("tg_last_offset")
