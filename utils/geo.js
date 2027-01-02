@@ -176,6 +176,21 @@ export function projectToScreen(lat, lng, centerLat, centerLng, metersPerPx, hea
   return { x: Math.round(cx + rx), y: Math.round(cy + ry) }
 }
 
+export function maneuverIconKey(type, modifier) {
+  const m = (modifier || '').toLowerCase()
+  const t = (type || '').toLowerCase()
+  if (t === 'arrive') return 'arrive'
+  if (t === 'roundabout' || t === 'rotary') return 'roundabout'
+  if (m.includes('uturn')) return 'uturn'
+  if (m.includes('sharp left')) return 'sharp_left'
+  if (m.includes('sharp right')) return 'sharp_right'
+  if (m.includes('slight left')) return 'slight_left'
+  if (m.includes('slight right')) return 'slight_right'
+  if (m.includes('left')) return 'left'
+  if (m.includes('right')) return 'right'
+  return 'straight'
+}
+
 export function maneuverArrow(type, modifier) {
   const m = (modifier || '').toLowerCase()
   const t = (type || '').toLowerCase()

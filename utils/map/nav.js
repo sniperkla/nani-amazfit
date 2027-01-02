@@ -16,7 +16,7 @@ import {
   snapToPolyline,
   formatDistance,
   formatEta,
-  maneuverArrow,
+  maneuverIconKey,
   maneuverActionText,
   maneuverLabel
 } from '../geo'
@@ -200,18 +200,8 @@ export const navMethods = {
       if (app && app.globalData) app.globalData.voiceLang = next
     } catch (_) {}
 
-    if (this.state.widgets.voiceRing) {
-      this.state.widgets.voiceRing.setProperty(
-        prop.COLOR,
-        next === 'off' ? THEME.border : THEME.emerald
-      )
-    }
-    if (this.state.widgets.voiceBtn) {
-      this.state.widgets.voiceBtn.setProperty(prop.MORE, {
-        normal_color: THEME.surface,
-        color: next === 'off' ? THEME.textMuted : THEME.emeraldBright
-      })
-      this.state.widgets.voiceBtn.setProperty(prop.TEXT, VOICE_LABELS[next])
+    if (typeof this.updateVoicePod === 'function') {
+      this.updateVoicePod()
     }
 
     this.request({
@@ -371,14 +361,14 @@ export const navMethods = {
       this.state.nextStepRoad = this.state.dest.name || ''
       this.state.nextStepActionable = false
       this.state.arrivedNotified = true
-      this.pushTurnNotification('★ Arrived', this.state.dest.name || 'Destination reached', 3)
+      this.pushTurnNotification('Arrived', this.state.dest.name || 'Destination reached', 3)
       this.pulseVibrate()
       showToast({ content: `Arrived: ${this.state.dest.name}` })
       if (this.state.voiceLang !== 'off') {
         const prefix = this.state.voiceLang === 'en' ? 'en' : 'th'
         this.playBundledVoice(`${prefix}_arrived.mp3`)
       }
-      this.setTopHud('★', 'Arrived!', this.state.dest.name || 'Destination')
+      this.setTopHud('arrive', 'Arrived', this.state.dest.name || 'Destination')
       this.setBottomMain('0 m · Arrived')
       this.updateHalfScreenTurnHud()
       return
@@ -388,7 +378,7 @@ export const navMethods = {
     if (ns) {
       this.state.nextStepDistM = ns.distance_m
       this.state.lastSyncStepDistM = ns.distance_m
-      const arrow = maneuverArrow(ns.type, ns.mod)
+      const turnKey = maneuverIconKey(ns.type, ns.mod)
       const actionText = maneuverActionText(ns.type, ns.mod)
       const label = maneuverLabel(ns.type, ns.mod, ns.name)
       const stepKey = `${ns.step_idx}_${ns.type}_${ns.mod}_${ns.name}`
@@ -401,7 +391,7 @@ export const navMethods = {
       this.state.nextStepAction = actionText
       this.state.nextStepRoad = ns.name || this.state.dest.name || ''
       this.state.nextStepActionable = isTurnAction
-      this.setTopHud(arrow, formatDistance(ns.distance_m), label)
+      this.setTopHud(turnKey, formatDistance(ns.distance_m), label)
 
       const roadName = ns.name || this.state.dest.name || 'Next road'
       const etaTail = this.formatNotifFooter(liveRemM, liveEtaS)
@@ -409,7 +399,7 @@ export const navMethods = {
         if (stepKey !== this.state.lastTurn200Key) {
           this.state.lastTurn200Key = stepKey
           this.pushTurnNotification(
-            `${arrow} ${actionText} in ${formatDistance(ns.distance_m)}`,
+            `${actionText} in ${formatDistance(ns.distance_m)}`,
             `${roadName}${etaTail}`,
             5
           )
@@ -419,7 +409,7 @@ export const navMethods = {
         if (stepKey !== this.state.lastTurnAlertKey) {
           this.state.lastTurnAlertKey = stepKey
           this.pushTurnNotification(
-            `${arrow} ${actionText.toUpperCase()} NOW (${formatDistance(ns.distance_m)})`,
+            `${actionText.toUpperCase()} NOW (${formatDistance(ns.distance_m)})`,
             roadName,
             3
           )
@@ -439,7 +429,7 @@ export const navMethods = {
       this.state.nextStepRoad = this.state.dest.name || ''
       this.state.nextStepActionable = false
       const brg = Math.round(bearingDegrees(lat, lng, this.state.dest.lat, this.state.dest.lng))
-      this.setTopHud('↑', formatDistance(liveRemM), `${this.state.dest.name || 'Dest'} (${brg}°)`)
+      this.setTopHud('straight', formatDistance(liveRemM), `${this.state.dest.name || 'Dest'} (${brg}°)`)
     }
     this.updateHalfScreenTurnHud()
   },
@@ -566,7 +556,7 @@ export const navMethods = {
           const brg = Math.round(bearingDegrees(lat, lng, this.state.dest.lat, this.state.dest.lng))
           this.state.nextStepDistM = effRemM
           this.state.nextStepActionable = false
-          this.setTopHud('↑', formatDistance(effRemM), `Direct · ${brg}°`)
+          this.setTopHud('straight', formatDistance(effRemM), `Direct · ${brg}°`)
           this.updateHalfScreenTurnHud()
         }
       }
@@ -1114,11 +1104,11 @@ export const navMethods = {
           this.state.nextStepActionable = false
           if (!this.state.arrivedNotified) {
             this.state.arrivedNotified = true
-            this.pushTurnNotification('★ Arrived', this.state.dest.name || 'Destination reached', 3)
+            this.pushTurnNotification('Arrived', this.state.dest.name || 'Destination reached', 3)
             this.pulseVibrate()
             showToast({ content: `Arrived: ${this.state.dest.name}` })
           }
-          this.setTopHud('★', 'Arrived!', this.state.dest.name)
+          this.setTopHud('arrive', 'Arrived', this.state.dest.name)
           this.setBottomMain('0 m · Arrived')
         } else {
           if (res.next_step) {
@@ -1126,7 +1116,7 @@ export const navMethods = {
             this.state.nextStepDistM = typeof ns.distance_m === 'number' ? ns.distance_m : 9999
             this.state.lastSyncStepDistM =
               typeof ns.distance_m === 'number' ? ns.distance_m : this.state.lastSyncRemDistM
-            const arrow = maneuverArrow(ns.type, ns.mod)
+            const turnKey = maneuverIconKey(ns.type, ns.mod)
             const actionText = maneuverActionText(ns.type, ns.mod)
             const label = maneuverLabel(ns.type, ns.mod, ns.name)
             const stepKey =
@@ -1141,7 +1131,7 @@ export const navMethods = {
             this.state.nextStepAction = actionText
             this.state.nextStepRoad = ns.name || this.state.dest.name || ''
             this.state.nextStepActionable = isTurnAction
-            this.setTopHud(arrow, formatDistance(ns.distance_m), label)
+            this.setTopHud(turnKey, formatDistance(ns.distance_m), label)
 
             const roadName = ns.name || this.state.dest.name || 'Next road'
             const etaTail = this.formatNotifFooter(
@@ -1153,7 +1143,7 @@ export const navMethods = {
                 this.state.lastTurn200Key = stepKey
                 const distTxt = formatDistance(ns.distance_m)
                 this.pushTurnNotification(
-                  `${arrow} ${actionText} in ${distTxt}`,
+                  `${actionText} in ${distTxt}`,
                   `${roadName}${etaTail}`,
                   5
                 )
@@ -1164,7 +1154,7 @@ export const navMethods = {
                 this.state.lastTurnAlertKey = stepKey
                 const distTxt = formatDistance(ns.distance_m)
                 this.pushTurnNotification(
-                  `${arrow} ${actionText.toUpperCase()} NOW (${distTxt})`,
+                  `${actionText.toUpperCase()} NOW (${distTxt})`,
                   roadName,
                   3
                 )
@@ -1179,7 +1169,7 @@ export const navMethods = {
             this.state.nextStepRoad = this.state.dest.name || ''
             this.state.nextStepActionable = false
             this.setTopHud(
-              '↑',
+              'straight',
               formatDistance(res.remaining_distance_m),
               `${this.state.dest.name} (${res.bearing_deg || 0}°)`
             )

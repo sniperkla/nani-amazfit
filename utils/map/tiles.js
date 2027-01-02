@@ -1040,8 +1040,8 @@ export const tileMethods = {
     if (!this.state.offlineMode || style === 'vec') {
       this.state.offlineVectorFallback = false
     }
-    if (this.state.widgets.styleBtn) {
-      this.state.widgets.styleBtn.setProperty(prop.TEXT, STYLE_LABELS[style])
+    if (typeof this.updateStylePod === 'function') {
+      this.updateStylePod()
     }
     this.syncLayerVisibility()
     this.updateOrientBtn()

@@ -18,29 +18,65 @@ export const HALF_TURN_HIDE_M = 340
 export const HALF_TURN_MAP_SHIFT_Y = 80
 
 export const MAP_STYLES = ['dark', 'street', 'sat', 'vec', 'txt']
-export const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC', txt: 'TXT' }
+export const STYLE_LABELS = { dark: 'DARK', street: 'DAY', sat: 'SAT', vec: 'VEC', txt: 'HUD' }
+export const STYLE_ICONS = {
+  dark: 'icons/ic_layers_cyan.png',
+  street: 'icons/ic_sun_cyan.png',
+  sat: 'icons/ic_sat_cyan.png',
+  vec: 'icons/ic_radar_cyan.png',
+  txt: 'icons/ic_hud_cyan.png'
+}
 
 export const VOICE_MODES = ['th', 'en', 'off']
-export const VOICE_LABELS = { th: 'TH', en: 'EN', off: 'MUTE' }
+export const VOICE_LABELS = { th: 'TH', en: 'EN', off: 'OFF' }
+
+const LEGACY_ARROW_TO_KEY = {
+  '↑': 'straight',
+  '←': 'left',
+  '→': 'right',
+  '↖': 'slight_left',
+  '↗': 'slight_right',
+  '↙': 'sharp_left',
+  '↘': 'sharp_right',
+  '↶': 'uturn',
+  '↺': 'roundabout',
+  '★': 'arrive'
+}
+
+export function normalizeTurnKey(keyOrArrow) {
+  if (!keyOrArrow) return 'straight'
+  if (LEGACY_ARROW_TO_KEY[keyOrArrow]) return LEGACY_ARROW_TO_KEY[keyOrArrow]
+  return String(keyOrArrow)
+}
+
+export function turnIconSrc(keyOrArrow, tone) {
+  const k = normalizeTurnKey(keyOrArrow)
+  if (tone === 'amber') {
+    return k === 'uturn' ? 'icons/turn_uturn_amber.png' : 'icons/turn_warn_amber.png'
+  }
+  const t = tone === 'emerald' ? 'emerald' : 'cyan'
+  return `icons/turn_${k}_${t}.png`
+}
 
 export const MAX_CACHED_FIX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 export const MAX_CACHED_TILE_AGE_MS = 24 * 60 * 60 * 1000
 export const MAX_CACHED_ROUTE_AGE_MS = 6 * 60 * 60 * 1000
 export const MAX_TILE_CACHE_ENTRIES = 16
 
-// Unified Obsidian Cockpit design tokens (shared by Home, Map HUD, and Vector Radar)
+// Unified Obsidian Precision Cockpit design tokens (shared by Home, Map HUD, and Vector Radar)
 export const THEME = {
-  bg: 0x050914,
+  bg: 0x040812,
   surface: 0x0a1324,
-  surfaceElevated: 0x0f1c33,
+  surfaceElevated: 0x101e36,
+  surfacePress: 0x172a4a,
   surfaceMuted: 0x152238,
-  border: 0x1f324d,
-  borderSubtle: 0x17253b,
+  border: 0x1f3554,
+  borderSubtle: 0x16263d,
   textPrimary: 0xf8fafc,
   textSecondary: 0x94a3b8,
   textMuted: 0x64748b,
   cyan: 0x00d4ff,
-  cyanDeep: 0x0c2842,
+  cyanDeep: 0x0b2540,
   cyanAction: 0x0284c7,
   cyanPress: 0x0369a1,
   emerald: 0x10b981,
@@ -48,10 +84,10 @@ export const THEME = {
   emeraldDeep: 0x06382b,
   amber: 0xf59e0b,
   amberSoft: 0xfbbf24,
-  amberDeep: 0x451a03,
+  amberDeep: 0x3d2005,
   indigo: 0x818cf8,
   indigoBright: 0xc7d2fe,
-  indigoDeep: 0x26236b,
+  indigoDeep: 0x222063,
   crimson: 0xef4444,
   crimsonDark: 0xdc2626,
   crimsonDeep: 0x450a0a
@@ -297,7 +333,7 @@ export function createInitialMapState() {
     lastSyncEtaS: null,
     lastLiveEtaS: null,
     lastLiveRemDistM: null,
-    lastHudArrow: '↑',
+    lastHudArrow: 'straight',
     lastHudDist: 'Routing...',
     lastHudRoad: '',
     nextStepAction: 'Continue',

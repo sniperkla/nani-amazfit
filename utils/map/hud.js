@@ -12,8 +12,10 @@ import {
   HALF_TURN_HIDE_M,
   HALF_TURN_MAP_SHIFT_Y,
   STYLE_LABELS,
+  STYLE_ICONS,
   VOICE_LABELS,
   THEME,
+  turnIconSrc,
   formatArrivalClock,
   speedGaugeColor
 } from './constants'
@@ -23,6 +25,45 @@ const BEZEL_ARC_END = 312
 const BEZEL_ARC_SPAN = BEZEL_ARC_END - BEZEL_ARC_START
 const SPEED_ARC_START = 135
 const SPEED_ARC_SPAN = 270
+
+function attachTapFeedback(hitWidget, bgWidget, getNormalColor, pressColor, onClick) {
+  let pressed = false
+  let downX = 0
+  let downY = 0
+  const restore = () => {
+    if (!pressed) return
+    pressed = false
+    if (bgWidget) {
+      try {
+        bgWidget.setProperty(prop.COLOR, getNormalColor())
+      } catch (_) {}
+    }
+  }
+  hitWidget.addEventListener(event.CLICK_DOWN, (info) => {
+    pressed = true
+    downX = info && typeof info.x === 'number' ? info.x : 0
+    downY = info && typeof info.y === 'number' ? info.y : 0
+    if (bgWidget) {
+      try {
+        bgWidget.setProperty(prop.COLOR, pressColor)
+      } catch (_) {}
+    }
+  })
+  hitWidget.addEventListener(event.MOVE, (info) => {
+    if (!pressed || !info || typeof info.x !== 'number') return
+    if (Math.abs(info.x - downX) > 18 || Math.abs(info.y - downY) > 18) {
+      restore()
+    }
+  })
+  if (event.MOVE_OUT !== undefined) {
+    hitWidget.addEventListener(event.MOVE_OUT, () => restore())
+  }
+  hitWidget.addEventListener(event.CLICK_UP, () => {
+    if (!pressed) return
+    restore()
+    if (typeof onClick === 'function') onClick()
+  })
+}
 
 export function buildMapWidgets(ctx) {
   // 0. Deep AMOLED obsidian backdrop
@@ -163,7 +204,7 @@ export function buildMapWidgets(ctx) {
     h: 76,
     radius: 38,
     color: THEME.surface,
-    alpha: 246
+    alpha: 248
   })
   ctx.state.widgets.topHudStroke = createWidget(widget.STROKE_RECT, {
     x: 100,
@@ -182,21 +223,17 @@ export function buildMapWidgets(ctx) {
     radius: 30,
     color: THEME.cyanDeep
   })
-  ctx.state.widgets.turnArrow = createWidget(widget.TEXT, {
-    x: 108,
-    y: 40,
-    w: 60,
-    h: 60,
-    color: THEME.cyan,
-    text_size: 38,
-    align_h: align.CENTER_H,
-    align_v: align.CENTER_V,
-    text: '↑'
+  ctx.state.widgets.turnArrowImg = createWidget(widget.IMG, {
+    x: 114,
+    y: 46,
+    w: 48,
+    h: 48,
+    src: turnIconSrc('straight', 'cyan')
   })
   ctx.state.widgets.turnDist = createWidget(widget.TEXT, {
     x: 176,
     y: 37,
-    w: 178,
+    w: 172,
     h: 38,
     color: THEME.textPrimary,
     text_size: 30,
@@ -208,25 +245,21 @@ export function buildMapWidgets(ctx) {
   ctx.state.widgets.turnRoad = createWidget(widget.TEXT, {
     x: 176,
     y: 74,
-    w: 178,
+    w: 172,
     h: 26,
     color: THEME.textSecondary,
-    text_size: 18,
+    text_size: 17,
     align_h: align.LEFT,
     align_v: align.CENTER_V,
     text_style: text_style.ELLIPSIS,
     text: ctx.state.dest.name || 'Destination'
   })
-  const topExpandHint = createWidget(widget.TEXT, {
-    x: 354,
-    y: 53,
-    w: 20,
-    h: 34,
-    color: THEME.textMuted,
-    text_size: 16,
-    align_h: align.CENTER_H,
-    align_v: align.CENTER_V,
-    text: '▾'
+  const topExpandIcon = createWidget(widget.IMG, {
+    x: 353,
+    y: 62,
+    w: 16,
+    h: 16,
+    src: 'icons/ic_chev_down.png'
   })
   const topHit = createWidget(widget.IMG, {
     x: 100,
@@ -248,14 +281,14 @@ export function buildMapWidgets(ctx) {
     ctx.state.widgets.topHudBg,
     ctx.state.widgets.topHudStroke,
     ctx.state.widgets.turnArrowBg,
-    ctx.state.widgets.turnArrow,
+    ctx.state.widgets.turnArrowImg,
     ctx.state.widgets.turnDist,
     ctx.state.widgets.turnRoad,
-    topExpandHint,
+    topExpandIcon,
     topHit
   ]
 
-  // 6. Left Edge Rail: Slim Zoom Rocker + 270-deg Circular Speedometer Gauge Pod
+  // 5. Left Edge Rail: Sculpted Vector-Icon Zoom Rocker + 270-deg Circular Speedometer Gauge Pod
   const zoomBg = createWidget(widget.FILL_RECT, {
     x: 16,
     y: 146,
@@ -263,7 +296,7 @@ export function buildMapWidgets(ctx) {
     h: 108,
     radius: 24,
     color: THEME.surface,
-    alpha: 238
+    alpha: 244
   })
   const zoomStroke = createWidget(widget.STROKE_RECT, {
     x: 16,
@@ -274,19 +307,36 @@ export function buildMapWidgets(ctx) {
     line_width: 2,
     color: THEME.border
   })
-  const zoomPlusBtn = createWidget(widget.BUTTON, {
+  const zoomPlusBg = createWidget(widget.FILL_RECT, {
     x: 18,
     y: 148,
     w: 44,
     h: 50,
     radius: 22,
-    normal_color: THEME.surface,
-    press_color: THEME.surfaceElevated,
-    color: THEME.textPrimary,
-    text_size: 28,
-    text: '+',
-    click_func: () => ctx.changeZoom(-1)
+    color: THEME.surface
   })
+  const zoomPlusIcon = createWidget(widget.IMG, {
+    x: 31,
+    y: 164,
+    w: 18,
+    h: 18,
+    src: 'icons/ic_plus.png'
+  })
+  const zoomPlusHit = createWidget(widget.IMG, {
+    x: 16,
+    y: 146,
+    w: 48,
+    h: 53,
+    src: ''
+  })
+  attachTapFeedback(
+    zoomPlusHit,
+    zoomPlusBg,
+    () => THEME.surface,
+    THEME.surfacePress,
+    () => ctx.changeZoom(-1)
+  )
+
   const zoomDiv = createWidget(widget.FILL_RECT, {
     x: 26,
     y: 199,
@@ -294,19 +344,36 @@ export function buildMapWidgets(ctx) {
     h: 2,
     color: THEME.border
   })
-  const zoomMinusBtn = createWidget(widget.BUTTON, {
+
+  const zoomMinusBg = createWidget(widget.FILL_RECT, {
     x: 18,
     y: 202,
     w: 44,
     h: 50,
     radius: 22,
-    normal_color: THEME.surface,
-    press_color: THEME.surfaceElevated,
-    color: THEME.textPrimary,
-    text_size: 28,
-    text: '−',
-    click_func: () => ctx.changeZoom(1)
+    color: THEME.surface
   })
+  const zoomMinusIcon = createWidget(widget.IMG, {
+    x: 31,
+    y: 218,
+    w: 18,
+    h: 18,
+    src: 'icons/ic_minus.png'
+  })
+  const zoomMinusHit = createWidget(widget.IMG, {
+    x: 16,
+    y: 201,
+    w: 48,
+    h: 53,
+    src: ''
+  })
+  attachTapFeedback(
+    zoomMinusHit,
+    zoomMinusBg,
+    () => THEME.surface,
+    THEME.surfacePress,
+    () => ctx.changeZoom(1)
+  )
 
   // Circular Speedometer Pod with 270-deg live arc ring (max R = 232.0px < 240px)
   createWidget(widget.FILL_RECT, {
@@ -316,7 +383,7 @@ export function buildMapWidgets(ctx) {
     h: 68,
     radius: 34,
     color: THEME.surface,
-    alpha: 246
+    alpha: 248
   })
   createWidget(widget.ARC, {
     x: 21,
@@ -342,7 +409,7 @@ export function buildMapWidgets(ctx) {
     x: 24,
     y: 277,
     w: 56,
-    h: 36,
+    h: 35,
     color: THEME.textPrimary,
     text_size: 28,
     align_h: align.CENTER_H,
@@ -353,15 +420,26 @@ export function buildMapWidgets(ctx) {
     x: 24,
     y: 311,
     w: 56,
-    h: 16,
+    h: 15,
     color: THEME.textMuted,
-    text_size: 12,
+    text_size: 11,
     align_h: align.CENTER_H,
     align_v: align.CENTER_V,
-    text: 'km/h'
+    text: 'KM/H'
   })
 
-  // 7. Right Edge Curved Action Pods (hug the circular watch bezel: x = 412 / 418 / 412)
+  // 6. Right Edge Curved Instrument Pods (icon + crisp micro-label hugging circular bezel)
+  // 6a. Map Style Pod (x=410, y=148, 56x56)
+  const initStyle = ctx.currentStyle()
+  ctx.state.widgets.styleBg = createWidget(widget.FILL_RECT, {
+    x: 412,
+    y: 150,
+    w: 52,
+    h: 52,
+    radius: 26,
+    color: THEME.surface,
+    alpha: 244
+  })
   ctx.state.widgets.styleRing = createWidget(widget.STROKE_RECT, {
     x: 410,
     y: 148,
@@ -369,22 +447,52 @@ export function buildMapWidgets(ctx) {
     h: 56,
     radius: 28,
     line_width: 2,
-    color: THEME.border
+    color: initStyle === 'street' ? THEME.amber : THEME.border
   })
-  ctx.state.widgets.styleBtn = createWidget(widget.BUTTON, {
+  ctx.state.widgets.styleIcon = createWidget(widget.IMG, {
+    x: 427,
+    y: 155,
+    w: 22,
+    h: 22,
+    src: STYLE_ICONS[initStyle] || STYLE_ICONS.dark
+  })
+  ctx.state.widgets.styleLabel = createWidget(widget.TEXT, {
     x: 412,
-    y: 150,
+    y: 179,
+    w: 52,
+    h: 16,
+    color: initStyle === 'street' ? THEME.amberSoft : THEME.cyan,
+    text_size: 11,
+    align_h: align.CENTER_H,
+    align_v: align.CENTER_V,
+    text: STYLE_LABELS[initStyle] || 'DARK'
+  })
+  const styleHit = createWidget(widget.IMG, {
+    x: 410,
+    y: 148,
+    w: 56,
+    h: 56,
+    src: ''
+  })
+  attachTapFeedback(
+    styleHit,
+    ctx.state.widgets.styleBg,
+    () => THEME.surface,
+    THEME.surfacePress,
+    () => ctx.cycleMapStyle()
+  )
+
+  // 6b. Voice Pod (x=416, y=212, 56x56)
+  const voiceOff = ctx.state.voiceLang === 'off'
+  ctx.state.widgets.voiceBg = createWidget(widget.FILL_RECT, {
+    x: 418,
+    y: 214,
     w: 52,
     h: 52,
     radius: 26,
-    normal_color: THEME.surface,
-    press_color: THEME.surfaceElevated,
-    color: THEME.cyan,
-    text_size: 14,
-    text: STYLE_LABELS[ctx.currentStyle()],
-    click_func: () => ctx.cycleMapStyle()
+    color: THEME.surface,
+    alpha: 244
   })
-
   ctx.state.widgets.voiceRing = createWidget(widget.STROKE_RECT, {
     x: 416,
     y: 212,
@@ -392,35 +500,75 @@ export function buildMapWidgets(ctx) {
     h: 56,
     radius: 28,
     line_width: 2,
-    color: ctx.state.voiceLang === 'off' ? THEME.border : THEME.emerald
+    color: voiceOff ? THEME.border : THEME.emerald
   })
-  ctx.state.widgets.voiceBtn = createWidget(widget.BUTTON, {
+  ctx.state.widgets.voiceIcon = createWidget(widget.IMG, {
+    x: 433,
+    y: 219,
+    w: 22,
+    h: 22,
+    src: voiceOff ? 'icons/ic_voice_muted.png' : 'icons/ic_voice_emerald.png'
+  })
+  ctx.state.widgets.voiceLabel = createWidget(widget.TEXT, {
     x: 418,
-    y: 214,
+    y: 243,
     w: 52,
-    h: 52,
-    radius: 26,
-    normal_color: THEME.surface,
-    press_color: THEME.emeraldDeep,
-    color: ctx.state.voiceLang === 'off' ? THEME.textMuted : THEME.emeraldBright,
-    text_size: 14,
-    text: VOICE_LABELS[ctx.state.voiceLang] || 'TH',
-    click_func: () => ctx.cycleVoiceLang()
+    h: 16,
+    color: voiceOff ? THEME.textMuted : THEME.emeraldBright,
+    text_size: 11,
+    align_h: align.CENTER_H,
+    align_v: align.CENTER_V,
+    text: VOICE_LABELS[ctx.state.voiceLang] || 'TH'
   })
+  const voiceHit = createWidget(widget.IMG, {
+    x: 416,
+    y: 212,
+    w: 56,
+    h: 56,
+    src: ''
+  })
+  attachTapFeedback(
+    voiceHit,
+    ctx.state.widgets.voiceBg,
+    () => THEME.surface,
+    THEME.emeraldDeep,
+    () => ctx.cycleVoiceLang()
+  )
 
   // Mid-rail controls hidden cleanly whenever Half-Screen Turn Card opens (prevents half-sliced buttons under divider)
   ctx.state.widgets.halfObscuredGroup = [
     zoomBg,
     zoomStroke,
-    zoomPlusBtn,
+    zoomPlusBg,
+    zoomPlusIcon,
+    zoomPlusHit,
     zoomDiv,
-    zoomMinusBtn,
+    zoomMinusBg,
+    zoomMinusIcon,
+    zoomMinusHit,
+    ctx.state.widgets.styleBg,
     ctx.state.widgets.styleRing,
-    ctx.state.widgets.styleBtn,
+    ctx.state.widgets.styleIcon,
+    ctx.state.widgets.styleLabel,
+    styleHit,
+    ctx.state.widgets.voiceBg,
     ctx.state.widgets.voiceRing,
-    ctx.state.widgets.voiceBtn
+    ctx.state.widgets.voiceIcon,
+    ctx.state.widgets.voiceLabel,
+    voiceHit
   ]
 
+  // 6c. Orientation Pod (x=410, y=276, 56x56)
+  const init25d = ctx.state.tilt25d && !ctx.isVectorLayerActive()
+  ctx.state.widgets.orientBg = createWidget(widget.FILL_RECT, {
+    x: 412,
+    y: 278,
+    w: 52,
+    h: 52,
+    radius: 26,
+    color: init25d ? THEME.indigoDeep : THEME.surface,
+    alpha: 244
+  })
   ctx.state.widgets.orientRing = createWidget(widget.STROKE_RECT, {
     x: 410,
     y: 276,
@@ -428,51 +576,102 @@ export function buildMapWidgets(ctx) {
     h: 56,
     radius: 28,
     line_width: 2,
-    color: ctx.state.tilt25d ? THEME.indigo : ctx.state.headingUp ? THEME.cyan : THEME.border
+    color: init25d ? THEME.indigo : ctx.state.headingUp ? THEME.cyan : THEME.border
   })
-  ctx.state.widgets.orientBtn = createWidget(widget.BUTTON, {
+  ctx.state.widgets.orientIcon = createWidget(widget.IMG, {
+    x: 427,
+    y: 283,
+    w: 22,
+    h: 22,
+    src: init25d
+      ? 'icons/ic_tilt3d_indigo.png'
+      : ctx.state.headingUp
+        ? 'icons/ic_heading_cyan.png'
+        : 'icons/ic_compass_white.png'
+  })
+  ctx.state.widgets.orientLabel = createWidget(widget.TEXT, {
     x: 412,
-    y: 278,
+    y: 307,
     w: 52,
-    h: 52,
-    radius: 26,
-    normal_color: ctx.state.tilt25d ? THEME.indigoDeep : THEME.surface,
-    press_color: THEME.surfaceElevated,
-    color: ctx.state.tilt25d
+    h: 16,
+    color: init25d
       ? THEME.indigoBright
       : ctx.state.headingUp
         ? THEME.cyan
         : THEME.textPrimary,
-    text_size: 14,
-    text: ctx.state.tilt25d ? '2.5D' : ctx.state.headingUp ? 'HDG' : 'N-UP',
-    click_func: () => ctx.toggleOrientation()
+    text_size: 11,
+    align_h: align.CENTER_H,
+    align_v: align.CENTER_V,
+    text: init25d ? '2.5D' : ctx.state.headingUp ? 'HDG' : 'N-UP'
   })
+  const orientHit = createWidget(widget.IMG, {
+    x: 410,
+    y: 276,
+    w: 56,
+    h: 56,
+    src: ''
+  })
+  attachTapFeedback(
+    orientHit,
+    ctx.state.widgets.orientBg,
+    () => (ctx.state.tilt25d && !ctx.isVectorLayerActive() ? THEME.indigoDeep : THEME.surface),
+    THEME.surfacePress,
+    () => ctx.toggleOrientation()
+  )
 
-  // 8. Quiet Docked Explore Pill (ALL / LIVE)
+  // 7. Quiet Docked Explore / Recenter Pill (icon + crisp label, zero Unicode dots)
+  ctx.state.widgets.exploreBg = createWidget(widget.FILL_RECT, {
+    x: 192,
+    y: 341,
+    w: 96,
+    h: 30,
+    radius: 15,
+    color: THEME.surface,
+    alpha: 244
+  })
   ctx.state.widgets.exploreRing = createWidget(widget.STROKE_RECT, {
-    x: 196,
-    y: 342,
-    w: 88,
+    x: 192,
+    y: 341,
+    w: 96,
     h: 30,
     radius: 15,
     line_width: 1,
     color: THEME.border
   })
-  ctx.state.widgets.exploreBtn = createWidget(widget.BUTTON, {
-    x: 197,
-    y: 343,
-    w: 86,
-    h: 28,
-    radius: 14,
-    normal_color: THEME.surface,
-    press_color: THEME.cyanAction,
+  ctx.state.widgets.exploreIcon = createWidget(widget.IMG, {
+    x: 213,
+    y: 348,
+    w: 16,
+    h: 16,
+    src: 'icons/ic_overview_slate.png'
+  })
+  ctx.state.widgets.exploreLabel = createWidget(widget.TEXT, {
+    x: 233,
+    y: 341,
+    w: 48,
+    h: 30,
     color: THEME.textSecondary,
     text_size: 14,
-    text: 'ALL',
-    click_func: () => ctx.toggleOverviewOrRecenter()
+    align_h: align.LEFT,
+    align_v: align.CENTER_V,
+    text: 'ALL'
   })
+  const exploreHit = createWidget(widget.IMG, {
+    x: 188,
+    y: 338,
+    w: 104,
+    h: 36,
+    src: ''
+  })
+  attachTapFeedback(
+    exploreHit,
+    ctx.state.widgets.exploreBg,
+    () => (ctx.state.freePan || ctx.state.overviewMode ? 0xd97706 : THEME.surface),
+    THEME.cyanAction,
+    () => ctx.toggleOverviewOrRecenter()
+  )
 
-  // 9. Bottom Telemetry Deck (bezel-safe stadium capsule: max R = 235.8px < 240px)
+  // 8. Bottom Telemetry Deck (bezel-safe stadium capsule: max R = 235.8px < 240px)
   ctx.state.widgets.bottomBg = createWidget(widget.FILL_RECT, {
     x: 104,
     y: 377,
@@ -480,7 +679,7 @@ export function buildMapWidgets(ctx) {
     h: 72,
     radius: 36,
     color: THEME.surface,
-    alpha: 246
+    alpha: 248
   })
   ctx.state.widgets.bottomStroke = createWidget(widget.STROKE_RECT, {
     x: 104,
@@ -493,7 +692,7 @@ export function buildMapWidgets(ctx) {
   })
   ctx.state.widgets.bottomMain = createWidget(widget.TEXT, {
     x: 120,
-    y: 384,
+    y: 383,
     w: 240,
     h: 32,
     color: THEME.textPrimary,
@@ -502,20 +701,37 @@ export function buildMapWidgets(ctx) {
     align_v: align.CENTER_V,
     text: '-- km · -- min'
   })
+  // Real geometric status LED dot (hidden when offline/arrived icon is shown)
+  ctx.state.widgets.bottomLed = createWidget(widget.FILL_RECT, {
+    x: 162,
+    y: 424,
+    w: 8,
+    h: 8,
+    radius: 4,
+    color: THEME.cyan
+  })
+  ctx.state.widgets.bottomStatusIcon = createWidget(widget.IMG, {
+    x: 158,
+    y: 420,
+    w: 16,
+    h: 16,
+    src: 'icons/ic_offline_amber.png'
+  })
+  ctx.state.widgets.bottomStatusIcon.setProperty(prop.VISIBLE, false)
   ctx.state.widgets.bottomSub = createWidget(widget.TEXT, {
-    x: 120,
+    x: 178,
     y: 417,
-    w: 240,
+    w: 184,
     h: 22,
     color: THEME.textSecondary,
     text_size: 15,
-    align_h: align.CENTER_H,
+    align_h: align.LEFT,
     align_v: align.CENTER_V,
     text_style: text_style.ELLIPSIS,
-    text: `● ${STYLE_LABELS[ctx.currentStyle()]} Z${ctx.activeTileZoom()} · LOAD`
+    text: `${STYLE_LABELS[initStyle]} Z${ctx.activeTileZoom()} · LOAD`
   })
 
-  // 10. Map Loading UI (center card on initial load + compact floating pill during pan/zoom refresh)
+  // 9. Map Loading UI (center card on initial load + compact floating pill with real ARC spinner)
   const mapLoadCard = createWidget(widget.FILL_RECT, {
     x: 108,
     y: 152,
@@ -523,7 +739,7 @@ export function buildMapWidgets(ctx) {
     h: 154,
     radius: 28,
     color: THEME.surface,
-    alpha: 246
+    alpha: 248
   })
   const mapLoadStroke = createWidget(widget.STROKE_RECT, {
     x: 108,
@@ -576,7 +792,7 @@ export function buildMapWidgets(ctx) {
     align_h: align.CENTER_H,
     align_v: align.CENTER_V,
     text_style: text_style.ELLIPSIS,
-    text: `${STYLE_LABELS[ctx.currentStyle()]} · Z${ctx.activeTileZoom()}`
+    text: `${STYLE_LABELS[initStyle]} · Z${ctx.activeTileZoom()}`
   })
   const mapLoadBarTrack = createWidget(widget.FILL_RECT, {
     x: 148,
@@ -610,43 +826,70 @@ export function buildMapWidgets(ctx) {
     } catch (_) {}
   }
 
+  // Compact Mini Sync Pill (real rotating 14x14 ARC spinner, zero Unicode pie chars)
   const mapMiniBg = createWidget(widget.FILL_RECT, {
-    x: 168,
+    x: 170,
     y: 114,
-    w: 144,
+    w: 140,
     h: 28,
     radius: 14,
     color: THEME.surface,
-    alpha: 240
+    alpha: 244
   })
   const mapMiniStroke = createWidget(widget.STROKE_RECT, {
-    x: 168,
+    x: 170,
     y: 114,
-    w: 144,
+    w: 140,
     h: 28,
     radius: 14,
     line_width: 1,
     color: THEME.border
   })
+  const mapMiniSpinTrack = createWidget(widget.ARC, {
+    x: 182,
+    y: 121,
+    w: 14,
+    h: 14,
+    start_angle: 0,
+    end_angle: 360,
+    line_width: 2,
+    color: THEME.surfaceMuted
+  })
+  ctx.state.widgets.mapMiniSpin = createWidget(widget.ARC, {
+    x: 182,
+    y: 121,
+    w: 14,
+    h: 14,
+    start_angle: 0,
+    end_angle: 115,
+    line_width: 2,
+    color: THEME.cyan
+  })
   ctx.state.widgets.mapMiniText = createWidget(widget.TEXT, {
-    x: 174,
+    x: 202,
     y: 114,
-    w: 132,
+    w: 98,
     h: 28,
     color: THEME.cyan,
     text_size: 14,
-    align_h: align.CENTER_H,
+    align_h: align.LEFT,
     align_v: align.CENTER_V,
-    text: '◐ Syncing'
+    text: 'Syncing'
   })
-  ctx.state.widgets.mapMiniLoadGroup = [mapMiniBg, mapMiniStroke, ctx.state.widgets.mapMiniText]
+  ctx.state.widgets.mapMiniLoadGroup = [
+    mapMiniBg,
+    mapMiniStroke,
+    mapMiniSpinTrack,
+    ctx.state.widgets.mapMiniSpin,
+    ctx.state.widgets.mapMiniText
+  ]
   for (let i = 0; i < ctx.state.widgets.mapMiniLoadGroup.length; i++) {
     try {
       ctx.state.widgets.mapMiniLoadGroup[i].setProperty(prop.VISIBLE, false)
     } catch (_) {}
   }
 
-  // 11. Half-Screen Turn-Approach Takeover (strictly bezel-chord safe across every row; starts at y=18 below top bezel arc)
+  // 10. Half-Screen Turn-Approach Takeover (strictly bezel-chord safe across every row; starts at y=18 below top bezel arc)
   ctx.state.widgets.halfBg = createWidget(widget.FILL_RECT, {
     x: 0,
     y: 18,
@@ -662,32 +905,28 @@ export function buildMapWidgets(ctx) {
     color: THEME.cyan
   })
   ctx.state.widgets.halfArrowBg = createWidget(widget.FILL_RECT, {
-    x: 202,
+    x: 201,
     y: 22,
-    w: 76,
+    w: 78,
     h: 66,
     radius: 24,
     color: THEME.cyanDeep
   })
   ctx.state.widgets.halfArrowStroke = createWidget(widget.STROKE_RECT, {
-    x: 202,
+    x: 201,
     y: 22,
-    w: 76,
+    w: 78,
     h: 66,
     radius: 24,
     line_width: 2,
     color: THEME.cyan
   })
-  ctx.state.widgets.halfArrow = createWidget(widget.TEXT, {
-    x: 202,
-    y: 22,
-    w: 76,
-    h: 66,
-    color: THEME.cyan,
-    text_size: 48,
-    align_h: align.CENTER_H,
-    align_v: align.CENTER_V,
-    text: '↑'
+  ctx.state.widgets.halfArrowImg = createWidget(widget.IMG, {
+    x: 216,
+    y: 31,
+    w: 48,
+    h: 48,
+    src: turnIconSrc('straight', 'cyan')
   })
   ctx.state.widgets.halfTitle = createWidget(widget.TEXT, {
     x: 54,
@@ -716,7 +955,7 @@ export function buildMapWidgets(ctx) {
   ctx.state.widgets.halfEtaMeta = createWidget(widget.TEXT, {
     x: 44,
     y: 170,
-    w: 266,
+    w: 264,
     h: 22,
     color: THEME.textMuted,
     text_size: 15,
@@ -728,7 +967,7 @@ export function buildMapWidgets(ctx) {
   ctx.state.widgets.halfProgTrack = createWidget(widget.FILL_RECT, {
     x: 44,
     y: 198,
-    w: 266,
+    w: 264,
     h: 10,
     radius: 5,
     color: THEME.surfaceMuted
@@ -751,19 +990,57 @@ export function buildMapWidgets(ctx) {
   halfTapArea.addEventListener(event.CLICK_UP, () => {
     ctx.toggleHudLayout()
   })
-  ctx.state.widgets.halfActionBtn = createWidget(widget.BUTTON, {
-    x: 320,
+
+  // Sculpted HIDE / MAP button with crisp upward chevron PNG (sits ABOVE halfTapArea so touch always registers!)
+  const halfActionBg = createWidget(widget.FILL_RECT, {
+    x: 318,
     y: 174,
-    w: 116,
+    w: 118,
     h: 46,
     radius: 23,
-    normal_color: THEME.surfaceElevated,
-    press_color: THEME.cyanAction,
+    color: THEME.surfaceElevated
+  })
+  const halfActionStroke = createWidget(widget.STROKE_RECT, {
+    x: 318,
+    y: 174,
+    w: 118,
+    h: 46,
+    radius: 23,
+    line_width: 1,
+    color: THEME.border
+  })
+  const halfActionIcon = createWidget(widget.IMG, {
+    x: 339,
+    y: 189,
+    w: 16,
+    h: 16,
+    src: 'icons/ic_chev_up.png'
+  })
+  ctx.state.widgets.halfActionLabel = createWidget(widget.TEXT, {
+    x: 360,
+    y: 174,
+    w: 68,
+    h: 46,
     color: THEME.textPrimary,
     text_size: 17,
-    text: '▴ HIDE',
-    click_func: () => ctx.toggleHudLayout()
+    align_h: align.LEFT,
+    align_v: align.CENTER_V,
+    text: 'HIDE'
   })
+  const halfActionHit = createWidget(widget.IMG, {
+    x: 314,
+    y: 170,
+    w: 126,
+    h: 54,
+    src: ''
+  })
+  attachTapFeedback(
+    halfActionHit,
+    halfActionBg,
+    () => THEME.surfaceElevated,
+    THEME.cyanAction,
+    () => ctx.toggleHudLayout()
+  )
 
   ctx.state.widgets.halfTurnGroup = [
     ctx.state.widgets.halfTopRim,
@@ -771,14 +1048,18 @@ export function buildMapWidgets(ctx) {
     ctx.state.widgets.halfDivider,
     ctx.state.widgets.halfArrowBg,
     ctx.state.widgets.halfArrowStroke,
-    ctx.state.widgets.halfArrow,
+    ctx.state.widgets.halfArrowImg,
     ctx.state.widgets.halfTitle,
     ctx.state.widgets.halfRoad,
     ctx.state.widgets.halfEtaMeta,
     ctx.state.widgets.halfProgTrack,
     ctx.state.widgets.halfProgFill,
     halfTapArea,
-    ctx.state.widgets.halfActionBtn
+    halfActionBg,
+    halfActionStroke,
+    halfActionIcon,
+    ctx.state.widgets.halfActionLabel,
+    halfActionHit
   ]
   for (let i = 0; i < ctx.state.widgets.halfTurnGroup.length; i++) {
     try {
@@ -786,7 +1067,7 @@ export function buildMapWidgets(ctx) {
     } catch (_) {}
   }
 
-  // 12. Exit Confirmation Overlay (prevents accidental swipe-back mid-ride)
+  // 11. Exit Confirmation Overlay (with crisp crimson stop medallion)
   const exitBlocker = createWidget(widget.IMG, {
     x: 0,
     y: 0,
@@ -802,43 +1083,50 @@ export function buildMapWidgets(ctx) {
     w: SCREEN_W,
     h: SCREEN_H,
     color: 0x020617,
-    alpha: 222
+    alpha: 226
   })
   const exitCard = createWidget(widget.FILL_RECT, {
     x: 56,
-    y: 136,
+    y: 126,
     w: 368,
-    h: 208,
+    h: 228,
     radius: 34,
     color: THEME.surface
   })
   const exitCardStroke = createWidget(widget.STROKE_RECT, {
     x: 56,
-    y: 136,
+    y: 126,
     w: 368,
-    h: 208,
+    h: 228,
     radius: 34,
     line_width: 2,
     color: THEME.border
   })
+  const exitIcon = createWidget(widget.IMG, {
+    x: 224,
+    y: 142,
+    w: 32,
+    h: 32,
+    src: 'icons/ic_exit_red.png'
+  })
   const exitTitle = createWidget(widget.TEXT, {
     x: 72,
-    y: 156,
+    y: 180,
     w: 336,
-    h: 40,
+    h: 36,
     color: THEME.textPrimary,
-    text_size: 27,
+    text_size: 26,
     align_h: align.CENTER_H,
     align_v: align.CENTER_V,
     text: 'End navigation?'
   })
   const exitSub = createWidget(widget.TEXT, {
     x: 76,
-    y: 196,
+    y: 218,
     w: 328,
-    h: 32,
+    h: 28,
     color: THEME.textSecondary,
-    text_size: 19,
+    text_size: 18,
     align_h: align.CENTER_H,
     align_v: align.CENTER_V,
     text_style: text_style.ELLIPSIS,
@@ -846,27 +1134,27 @@ export function buildMapWidgets(ctx) {
   })
   const exitStayBtn = createWidget(widget.BUTTON, {
     x: 76,
-    y: 254,
+    y: 274,
     w: 154,
-    h: 64,
-    radius: 32,
+    h: 60,
+    radius: 30,
     normal_color: THEME.surfaceElevated,
     press_color: THEME.border,
     color: THEME.textPrimary,
-    text_size: 22,
+    text_size: 21,
     text: 'Resume',
     click_func: () => ctx.setExitConfirmVisible(false)
   })
   const exitLeaveBtn = createWidget(widget.BUTTON, {
     x: 250,
-    y: 254,
+    y: 274,
     w: 154,
-    h: 64,
-    radius: 32,
+    h: 60,
+    radius: 30,
     normal_color: THEME.crimsonDark,
     press_color: 0xb91c1c,
     color: 0xffffff,
-    text_size: 22,
+    text_size: 21,
     text: 'End',
     click_func: () => {
       ctx.setExitConfirmVisible(false)
@@ -879,6 +1167,7 @@ export function buildMapWidgets(ctx) {
     exitScrim,
     exitCard,
     exitCardStroke,
+    exitIcon,
     exitTitle,
     exitSub,
     exitStayBtn,
@@ -901,6 +1190,59 @@ export const hudMethods = {
 
   isVectorLayerActive() {
     return this.currentStyle() === 'vec' || Boolean(this.state.offlineVectorFallback)
+  },
+
+  updateStylePod() {
+    const style = this.currentStyle()
+    const isDay = style === 'street'
+    const iconSrc = STYLE_ICONS[style] || STYLE_ICONS.dark
+    const lbl = STYLE_LABELS[style] || 'DARK'
+    const ringColor = isDay ? THEME.amber : style === 'vec' || style === 'txt' ? THEME.cyan : THEME.border
+    const textColor = isDay ? THEME.amberSoft : THEME.cyan
+
+    const c = this.uiCache || (this.uiCache = {})
+    const key = `${style}|${ringColor}`
+    if (c.stylePodKey === key) return
+    c.stylePodKey = key
+
+    if (this.state.widgets.styleRing) {
+      this.state.widgets.styleRing.setProperty(prop.COLOR, ringColor)
+    }
+    if (this.state.widgets.styleIcon) {
+      this.state.widgets.styleIcon.setProperty(prop.SRC, iconSrc)
+    }
+    if (this.state.widgets.styleLabel) {
+      this.state.widgets.styleLabel.setProperty(prop.MORE, {
+        text: lbl,
+        color: textColor
+      })
+    }
+  },
+
+  updateVoicePod() {
+    const lang = this.state.voiceLang
+    const isOff = lang === 'off'
+    const ringColor = isOff ? THEME.border : THEME.emerald
+    const iconSrc = isOff ? 'icons/ic_voice_muted.png' : 'icons/ic_voice_emerald.png'
+    const lbl = VOICE_LABELS[lang] || 'TH'
+    const textColor = isOff ? THEME.textMuted : THEME.emeraldBright
+
+    const c = this.uiCache || (this.uiCache = {})
+    if (c.voicePodKey === lang) return
+    c.voicePodKey = lang
+
+    if (this.state.widgets.voiceRing) {
+      this.state.widgets.voiceRing.setProperty(prop.COLOR, ringColor)
+    }
+    if (this.state.widgets.voiceIcon) {
+      this.state.widgets.voiceIcon.setProperty(prop.SRC, iconSrc)
+    }
+    if (this.state.widgets.voiceLabel) {
+      this.state.widgets.voiceLabel.setProperty(prop.MORE, {
+        text: lbl,
+        color: textColor
+      })
+    }
   },
 
   updateBezelArc() {
@@ -934,7 +1276,6 @@ export const hudMethods = {
         color = THEME.cyan
       }
     }
-    // Quantize sweep to 2-deg steps to cut unnecessary IPC updates
     const qSweep = sweep >= BEZEL_ARC_SPAN - 2 ? BEZEL_ARC_SPAN : Math.max(8, Math.round(sweep / 2) * 2)
     const endAngle = BEZEL_ARC_START + qSweep
     const key = `${endAngle}|${color}`
@@ -956,9 +1297,7 @@ export const hudMethods = {
       this.state.halfDismissedStepKey = this.state.nextStepKey || '__none__'
       if (this.currentStyle() === 'txt') {
         this.state.mapStyleIdx = 0
-        if (this.state.widgets.styleBtn) {
-          this.state.widgets.styleBtn.setProperty(prop.TEXT, STYLE_LABELS[this.currentStyle()])
-        }
+        this.updateStylePod()
         this.syncLayerVisibility()
         this.updateBottomSub()
         this.queueMapTile(false)
@@ -1025,15 +1364,11 @@ export const hudMethods = {
         this.state.lastHalfRenderKey = ''
         this.state.halfUrgent = false
         if (!this.state.wrongWayAlert) {
-          if (this.state.widgets.turnArrow) {
-            this.state.widgets.turnArrow.setProperty(prop.TEXT, this.state.lastHudArrow || '↑')
-          }
-          if (this.state.widgets.turnDist) {
-            this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
-          }
-          if (this.state.widgets.turnRoad) {
-            this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
-          }
+          this.setTopHud(
+            this.state.lastHudArrow || 'straight',
+            this.state.lastHudDist || '',
+            this.state.lastHudRoad || ''
+          )
         }
       }
       if (this.isVectorLayerActive()) {
@@ -1058,13 +1393,14 @@ export const hudMethods = {
     const isUrgent =
       !this.state.arrivedNotified && this.state.nextStepActionable && distM <= urgentThreshM
     this.state.halfUrgent = isUrgent
+    const tone = this.state.arrivedNotified || isUrgent ? 'emerald' : 'cyan'
     const bgColor = isUrgent ? 0x05261e : THEME.surface
-    const badgeBg = isUrgent ? THEME.emeraldDeep : THEME.cyanDeep
-    const accentColor = isUrgent ? THEME.emeraldBright : THEME.cyan
+    const badgeBg = this.state.arrivedNotified || isUrgent ? THEME.emeraldDeep : THEME.cyanDeep
+    const accentColor = this.state.arrivedNotified || isUrgent ? THEME.emeraldBright : THEME.cyan
 
     let titleText = action
     if (this.state.arrivedNotified) {
-      titleText = 'Arrived!'
+      titleText = 'Arrived'
     } else if (distM <= 25) {
       titleText = `${action} NOW`
     } else if (typeof distM === 'number' && distM < 9000) {
@@ -1090,15 +1426,15 @@ export const hudMethods = {
           : ''
 
     const rawProgW = this.state.arrivedNotified
-      ? 266
+      ? 264
       : distM <= HALF_TURN_TRIGGER_M
-        ? Math.max(16, Math.round(266 * (1 - Math.max(0, distM) / HALF_TURN_TRIGGER_M)))
+        ? Math.max(16, Math.round(264 * (1 - Math.max(0, distM) / HALF_TURN_TRIGGER_M)))
         : 24
-    const progW = rawProgW >= 264 ? 266 : Math.max(16, Math.round(rawProgW / 4) * 4)
-    const arrowText = this.state.lastHudArrow || '↑'
-    const btnText = isTxtMode ? '▴ MAP' : '▴ HIDE'
+    const progW = rawProgW >= 262 ? 264 : Math.max(16, Math.round(rawProgW / 4) * 4)
+    const arrowSrc = turnIconSrc(this.state.lastHudArrow || 'straight', tone)
+    const btnText = isTxtMode ? 'MAP' : 'HIDE'
 
-    const renderKey = `${bgColor}|${badgeBg}|${accentColor}|${arrowText}|${titleText}|${roadText}|${etaMetaText}|${progW}|${btnText}`
+    const renderKey = `${bgColor}|${badgeBg}|${accentColor}|${arrowSrc}|${titleText}|${roadText}|${etaMetaText}|${progW}|${btnText}`
     if (!changed && renderKey === this.state.lastHalfRenderKey) {
       return
     }
@@ -1123,13 +1459,9 @@ export const hudMethods = {
       this.state.widgets.halfArrowStroke.setProperty(prop.COLOR, accentColor)
     }
     c.halfAccent = accentColor
-    const arrowKey = `${arrowText}|${accentColor}`
-    if (this.state.widgets.halfArrow && (changed || c.halfArrow !== arrowKey)) {
-      c.halfArrow = arrowKey
-      this.state.widgets.halfArrow.setProperty(prop.MORE, {
-        text: arrowText,
-        color: accentColor
-      })
+    if (this.state.widgets.halfArrowImg && (changed || c.halfArrowSrc !== arrowSrc)) {
+      c.halfArrowSrc = arrowSrc
+      this.state.widgets.halfArrowImg.setProperty(prop.SRC, arrowSrc)
     }
     if (this.state.widgets.halfTitle && (changed || c.halfTitle !== titleText)) {
       c.halfTitle = titleText
@@ -1151,9 +1483,9 @@ export const hudMethods = {
         color: accentColor
       })
     }
-    if (this.state.widgets.halfActionBtn && (changed || c.halfBtn !== btnText)) {
+    if (this.state.widgets.halfActionLabel && (changed || c.halfBtn !== btnText)) {
       c.halfBtn = btnText
-      this.state.widgets.halfActionBtn.setProperty(prop.TEXT, btnText)
+      this.state.widgets.halfActionLabel.setProperty(prop.TEXT, btnText)
     }
   },
 
@@ -1167,7 +1499,6 @@ export const hudMethods = {
     } catch (_) {}
   },
 
-  // Strictly enforce mutually exclusive map layers (real PNG vs vector radar canvas)
   syncLayerVisibility() {
     const isVec = this.isVectorLayerActive()
     const canvas = this.state.widgets.canvas
@@ -1203,7 +1534,6 @@ export const hudMethods = {
 
   startMapLoadAnim() {
     if (this.mapLoadTimer || this.destroyed) return
-    const spinChars = ['◐', '◓', '◑', '◒']
     this.mapLoadSpinDeg = this.mapLoadSpinDeg || 0
     this.mapLoadTick = this.mapLoadTick || 0
     this.mapLoadTimer = setInterval(() => {
@@ -1212,8 +1542,8 @@ export const hudMethods = {
         return
       }
       this.mapLoadTick = (this.mapLoadTick + 1) % 1000
+      this.mapLoadSpinDeg = (this.mapLoadSpinDeg + 45) % 360
       if (this.mapLoadCardVisible && this.state.widgets.mapLoadSpin) {
-        this.mapLoadSpinDeg = (this.mapLoadSpinDeg + 45) % 360
         try {
           this.state.widgets.mapLoadSpin.setProperty(prop.MORE, {
             start_angle: this.mapLoadSpinDeg,
@@ -1227,14 +1557,15 @@ export const hudMethods = {
           } catch (_) {}
         }
       }
-      if (this.mapMiniLoadVisible && this.state.widgets.mapMiniText) {
-        const ch = spinChars[this.mapLoadTick % spinChars.length]
-        const label = this.mapMiniLabel || 'Syncing'
+      if (this.mapMiniLoadVisible && this.state.widgets.mapMiniSpin) {
         try {
-          this.state.widgets.mapMiniText.setProperty(prop.TEXT, `${ch} ${label}`)
+          this.state.widgets.mapMiniSpin.setProperty(prop.MORE, {
+            start_angle: this.mapLoadSpinDeg,
+            end_angle: this.mapLoadSpinDeg + 115
+          })
         } catch (_) {}
       }
-    }, 450)
+    }, 400)
   },
 
   updateMapLoadingUi() {
@@ -1332,9 +1663,12 @@ export const hudMethods = {
       if (miniLabel !== this.mapMiniLabel || miniColor !== this.mapMiniColor) {
         this.mapMiniLabel = miniLabel
         this.mapMiniColor = miniColor
+        if (this.state.widgets.mapMiniSpin) {
+          this.state.widgets.mapMiniSpin.setProperty(prop.COLOR, miniColor)
+        }
         if (this.state.widgets.mapMiniText) {
           this.state.widgets.mapMiniText.setProperty(prop.MORE, {
-            text: `◐ ${miniLabel}`,
+            text: miniLabel,
             color: miniColor
           })
         }
@@ -1349,24 +1683,40 @@ export const hudMethods = {
   },
 
   updateExploreBtn() {
-    const btn = this.state.widgets.exploreBtn
-    if (!btn) return
+    const bg = this.state.widgets.exploreBg
+    if (!bg) return
     const mode = this.state.freePan || this.state.overviewMode ? 'LIVE' : 'ALL'
     const c = this.uiCache || (this.uiCache = {})
     if (c.exploreMode === mode) return
     c.exploreMode = mode
     if (mode === 'LIVE') {
+      bg.setProperty(prop.COLOR, 0xd97706)
       if (this.state.widgets.exploreRing) {
-        this.state.widgets.exploreRing.setProperty(prop.COLOR, THEME.amber)
+        this.state.widgets.exploreRing.setProperty(prop.COLOR, THEME.amberSoft)
       }
-      btn.setProperty(prop.MORE, { normal_color: 0xd97706, color: 0xffffff })
-      btn.setProperty(prop.TEXT, '● LIVE')
+      if (this.state.widgets.exploreIcon) {
+        this.state.widgets.exploreIcon.setProperty(prop.SRC, 'icons/ic_recenter_white.png')
+      }
+      if (this.state.widgets.exploreLabel) {
+        this.state.widgets.exploreLabel.setProperty(prop.MORE, {
+          text: 'LIVE',
+          color: 0xffffff
+        })
+      }
     } else {
+      bg.setProperty(prop.COLOR, THEME.surface)
       if (this.state.widgets.exploreRing) {
         this.state.widgets.exploreRing.setProperty(prop.COLOR, THEME.border)
       }
-      btn.setProperty(prop.MORE, { normal_color: THEME.surface, color: THEME.textSecondary })
-      btn.setProperty(prop.TEXT, 'ALL')
+      if (this.state.widgets.exploreIcon) {
+        this.state.widgets.exploreIcon.setProperty(prop.SRC, 'icons/ic_overview_slate.png')
+      }
+      if (this.state.widgets.exploreLabel) {
+        this.state.widgets.exploreLabel.setProperty(prop.MORE, {
+          text: 'ALL',
+          color: THEME.textSecondary
+        })
+      }
     }
   },
 
@@ -1389,6 +1739,9 @@ export const hudMethods = {
   refreshHud() {
     if (this.destroyed || this.state.dragActive) return
     this.updateSpeedBadge()
+    this.updateStylePod()
+    this.updateVoicePod()
+    this.updateOrientBtn()
     this.updateExploreBtn()
     this.updateBottomSub()
     if (this.state.lastBottomMainText) {
@@ -1396,7 +1749,7 @@ export const hudMethods = {
     }
     if (!this.state.wrongWayAlert && !this.state.halfTurnVisible) {
       this.setTopHud(
-        this.state.lastHudArrow || '↑',
+        this.state.lastHudArrow || 'straight',
         this.state.lastHudDist || '',
         this.state.lastHudRoad || ''
       )
@@ -1430,18 +1783,41 @@ export const hudMethods = {
   },
 
   updateOrientBtn() {
-    const btn = this.state.widgets.orientBtn
-    if (!btn) return
+    const bg = this.state.widgets.orientBg
+    if (!bg) return
     const is25d = this.state.tilt25d && !this.isVectorLayerActive()
+    const mode = is25d ? '25d' : this.state.headingUp ? 'hdg' : 'nup'
+    const c = this.uiCache || (this.uiCache = {})
+    if (c.orientMode === mode) return
+    c.orientMode = mode
+
     const ringColor = is25d ? THEME.indigo : this.state.headingUp ? THEME.cyan : THEME.border
+    const fillColor = is25d ? THEME.indigoDeep : THEME.surface
+    const iconSrc = is25d
+      ? 'icons/ic_tilt3d_indigo.png'
+      : this.state.headingUp
+        ? 'icons/ic_heading_cyan.png'
+        : 'icons/ic_compass_white.png'
+    const textColor = is25d
+      ? THEME.indigoBright
+      : this.state.headingUp
+        ? THEME.cyan
+        : THEME.textPrimary
+    const label = is25d ? '2.5D' : this.state.headingUp ? 'HDG' : 'N-UP'
+
+    bg.setProperty(prop.COLOR, fillColor)
     if (this.state.widgets.orientRing) {
       this.state.widgets.orientRing.setProperty(prop.COLOR, ringColor)
     }
-    btn.setProperty(prop.MORE, {
-      normal_color: is25d ? THEME.indigoDeep : THEME.surface,
-      color: is25d ? THEME.indigoBright : this.state.headingUp ? THEME.cyan : THEME.textPrimary
-    })
-    btn.setProperty(prop.TEXT, is25d ? '2.5D' : this.state.headingUp ? 'HDG' : 'N-UP')
+    if (this.state.widgets.orientIcon) {
+      this.state.widgets.orientIcon.setProperty(prop.SRC, iconSrc)
+    }
+    if (this.state.widgets.orientLabel) {
+      this.state.widgets.orientLabel.setProperty(prop.MORE, {
+        text: label,
+        color: textColor
+      })
+    }
   },
 
   updateBottomSub() {
@@ -1459,32 +1835,39 @@ export const hudMethods = {
     let statusText = ''
     let subColor = THEME.textSecondary
     let borderColor = THEME.border
+    let iconSrc = ''
+    let ledColor = THEME.cyan
 
     if (this.state.offlineMode) {
       const offTag = this.state.offlineVectorFallback ? 'OFF-VEC' : 'OFFLINE'
-      statusText = clock ? `● ${offTag} · ${clock}` : `● ${offTag} · ${styleLbl} ${zLbl}`
-      subColor = THEME.amber
+      statusText = clock ? `${offTag} · ${clock}` : `${offTag} · ${styleLbl} ${zLbl}`
+      subColor = THEME.amberSoft
       borderColor = THEME.amber
+      iconSrc = 'icons/ic_offline_amber.png'
     } else if (this.state.arrivedNotified) {
-      statusText = `★ ARRIVED · ${styleLbl}`
+      statusText = `ARRIVED · ${styleLbl}`
       subColor = THEME.emeraldBright
       borderColor = THEME.emerald
+      iconSrc = 'icons/ic_flag_emerald.png'
     } else if (this.currentStyle() === 'vec') {
       const base = this.state.provider || this.state.travelMode.toUpperCase()
-      statusText = clock ? `● ${clock} · VEC ${zLbl}` : `● VEC ${zLbl} · ${base}`
+      statusText = clock ? `${clock} · VEC ${zLbl}` : `VEC ${zLbl} · ${base}`
       subColor = THEME.cyan
+      ledColor = THEME.cyan
     } else {
       const tag = this.state.mapStatusTag || 'LOAD'
       if (tag === 'LIVE' || tag === 'CACHE') {
-        statusText = clock ? `● ${clock} · ${styleLbl} ${zLbl}` : `● ${styleLbl} ${zLbl} · ${tag}`
+        statusText = clock ? `${clock} · ${styleLbl} ${zLbl}` : `${styleLbl} ${zLbl} · ${tag}`
         subColor = THEME.emeraldBright
+        ledColor = THEME.emeraldBright
       } else {
-        statusText = `● ${styleLbl} ${zLbl} · ${tag}`
-        subColor = tag === 'RETRY' || tag === 'TIMEOUT' ? THEME.amber : THEME.cyan
+        statusText = `${styleLbl} ${zLbl} · ${tag}`
+        subColor = tag === 'RETRY' || tag === 'TIMEOUT' ? THEME.amberSoft : THEME.cyan
+        ledColor = subColor
       }
     }
 
-    const subKey = `${statusText}|${subColor}|${borderColor}`
+    const subKey = `${statusText}|${subColor}|${borderColor}|${iconSrc}|${ledColor}`
     const c = this.uiCache || (this.uiCache = {})
     if (c.bottomSubKey !== subKey) {
       c.bottomSubKey = subKey
@@ -1495,12 +1878,29 @@ export const hudMethods = {
       if (this.state.widgets.bottomStroke) {
         this.state.widgets.bottomStroke.setProperty(prop.COLOR, borderColor)
       }
+      if (iconSrc) {
+        if (this.state.widgets.bottomLed) {
+          this.state.widgets.bottomLed.setProperty(prop.VISIBLE, false)
+        }
+        if (this.state.widgets.bottomStatusIcon) {
+          this.state.widgets.bottomStatusIcon.setProperty(prop.SRC, iconSrc)
+          this.state.widgets.bottomStatusIcon.setProperty(prop.VISIBLE, true)
+        }
+      } else {
+        if (this.state.widgets.bottomStatusIcon) {
+          this.state.widgets.bottomStatusIcon.setProperty(prop.VISIBLE, false)
+        }
+        if (this.state.widgets.bottomLed) {
+          this.state.widgets.bottomLed.setProperty(prop.COLOR, ledColor)
+          this.state.widgets.bottomLed.setProperty(prop.VISIBLE, true)
+        }
+      }
     }
     this.updateMapLoadingUi()
   },
 
   setTopHud(arrow, distText, roadText) {
-    this.state.lastHudArrow = arrow
+    this.state.lastHudArrow = arrow || 'straight'
     this.state.lastHudDist = distText
     this.state.lastHudRoad = roadText
     this.updateBezelArc()
@@ -1511,9 +1911,10 @@ export const hudMethods = {
       this.state.nextStepActionable &&
       typeof this.state.nextStepDistM === 'number' &&
       this.state.nextStepDistM <= 80
-    const badgeBg = this.state.arrivedNotified || isUrgent ? THEME.emeraldDeep : THEME.cyanDeep
-    const arrowColor = this.state.arrivedNotified || isUrgent ? THEME.emeraldBright : THEME.cyan
-    const strokeColor = this.state.arrivedNotified || isUrgent ? THEME.emerald : THEME.border
+    const tone = this.state.arrivedNotified || isUrgent ? 'emerald' : 'cyan'
+    const badgeBg = tone === 'emerald' ? THEME.emeraldDeep : THEME.cyanDeep
+    const strokeColor = tone === 'emerald' ? THEME.emerald : THEME.border
+    const iconSrc = turnIconSrc(this.state.lastHudArrow, tone)
 
     if (this.state.widgets.topHudStroke && c.topStroke !== strokeColor) {
       c.topStroke = strokeColor
@@ -1523,10 +1924,9 @@ export const hudMethods = {
       c.topBadgeBg = badgeBg
       this.state.widgets.turnArrowBg.setProperty(prop.COLOR, badgeBg)
     }
-    const arrowKey = `${arrow}|${arrowColor}`
-    if (this.state.widgets.turnArrow && c.topArrow !== arrowKey) {
-      c.topArrow = arrowKey
-      this.state.widgets.turnArrow.setProperty(prop.MORE, { text: arrow, color: arrowColor })
+    if (this.state.widgets.turnArrowImg && c.topArrowSrc !== iconSrc) {
+      c.topArrowSrc = iconSrc
+      this.state.widgets.turnArrowImg.setProperty(prop.SRC, iconSrc)
     }
     if (this.state.widgets.turnDist && c.topDist !== distText) {
       c.topDist = distText
@@ -1578,7 +1978,7 @@ export const hudMethods = {
 
   setWrongWayAlert(active, detailText, isUturn) {
     if (this.uiCache) {
-      this.uiCache.topArrow = null
+      this.uiCache.topArrowSrc = null
       this.uiCache.topDist = null
       this.uiCache.topRoad = null
       this.uiCache.topStroke = null
@@ -1598,14 +1998,18 @@ export const hudMethods = {
       if (this.state.widgets.turnArrowBg) {
         this.state.widgets.turnArrowBg.setProperty(prop.COLOR, 0x7f1d1d)
       }
-      if (this.state.widgets.turnArrow) {
-        this.state.widgets.turnArrow.setProperty(prop.MORE, {
-          text: isUturn ? '↺' : '!',
-          color: 0xfef08a
-        })
+      if (this.state.widgets.turnArrowImg) {
+        this.state.widgets.turnArrowImg.setProperty(
+          prop.SRC,
+          turnIconSrc(isUturn ? 'uturn' : 'warn', 'amber')
+        )
       }
       if (this.state.widgets.turnDist) {
-        this.state.widgets.turnDist.setProperty(prop.TEXT, 'WRONG WAY')
+        this.state.widgets.turnDist.setProperty(prop.MORE, {
+          text: 'WRONG WAY',
+          text_size: 24,
+          color: 0xfef08a
+        })
       }
       if (this.state.widgets.turnRoad) {
         this.state.widgets.turnRoad.setProperty(prop.TEXT, detailText || 'Turn onto route')
@@ -1619,7 +2023,7 @@ export const hudMethods = {
       }
 
       if (!wasOn) {
-        this.pushTurnNotification('↺ WRONG WAY', detailText || 'Turn back onto route', 5)
+        this.pushTurnNotification('WRONG WAY', detailText || 'Turn back onto route', 5)
         this.pulseVibrate()
       }
       if (!this.wrongWayVibTimer) {
@@ -1645,24 +2049,17 @@ export const hudMethods = {
       if (this.state.widgets.topHudBg) {
         this.state.widgets.topHudBg.setProperty(prop.COLOR, THEME.surface)
       }
-      if (this.state.widgets.topHudStroke) {
-        this.state.widgets.topHudStroke.setProperty(prop.COLOR, THEME.border)
-      }
-      if (this.state.widgets.turnArrowBg) {
-        this.state.widgets.turnArrowBg.setProperty(prop.COLOR, THEME.cyanDeep)
-      }
-      if (this.state.widgets.turnArrow) {
-        this.state.widgets.turnArrow.setProperty(prop.MORE, {
-          text: this.state.lastHudArrow || '↑',
-          color: THEME.cyan
+      if (this.state.widgets.turnDist) {
+        this.state.widgets.turnDist.setProperty(prop.MORE, {
+          text_size: 30,
+          color: THEME.textPrimary
         })
       }
-      if (this.state.widgets.turnDist) {
-        this.state.widgets.turnDist.setProperty(prop.TEXT, this.state.lastHudDist || '')
-      }
-      if (this.state.widgets.turnRoad) {
-        this.state.widgets.turnRoad.setProperty(prop.TEXT, this.state.lastHudRoad || '')
-      }
+      this.setTopHud(
+        this.state.lastHudArrow || 'straight',
+        this.state.lastHudDist || '',
+        this.state.lastHudRoad || ''
+      )
       this.updateHalfScreenTurnHud()
     }
   }

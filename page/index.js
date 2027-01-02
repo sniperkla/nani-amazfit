@@ -15,9 +15,27 @@ import {
 
 const MODES = ['moto', 'driving', 'foot']
 const MODE_META = {
-  moto: { label: 'MOTO', bg: THEME.cyanDeep, border: THEME.cyan, text: THEME.cyan },
-  driving: { label: 'DRIVE', bg: THEME.indigoDeep, border: THEME.indigo, text: THEME.indigoBright },
-  foot: { label: 'WALK', bg: THEME.emeraldDeep, border: THEME.emerald, text: THEME.emeraldBright }
+  moto: {
+    label: 'MOTO',
+    icon: 'icons/ic_moto_cyan.png',
+    bg: THEME.cyanDeep,
+    border: THEME.cyan,
+    text: THEME.cyan
+  },
+  driving: {
+    label: 'DRIVE',
+    icon: 'icons/ic_car_indigo.png',
+    bg: THEME.indigoDeep,
+    border: THEME.indigo,
+    text: THEME.indigoBright
+  },
+  foot: {
+    label: 'WALK',
+    icon: 'icons/ic_walk_emerald.png',
+    bg: THEME.emeraldDeep,
+    border: THEME.emerald,
+    text: THEME.emeraldBright
+  }
 }
 const storage = new LocalStorage()
 
@@ -28,6 +46,45 @@ function isFreshFix(fix) {
       typeof fix.ts === 'number' &&
       Date.now() - fix.ts <= MAX_CACHED_FIX_AGE_MS
   )
+}
+
+function attachHomeTap(hitWidget, bgWidget, getNormalColor, pressColor, onClick) {
+  let pressed = false
+  let downX = 0
+  let downY = 0
+  const restore = () => {
+    if (!pressed) return
+    pressed = false
+    if (bgWidget) {
+      try {
+        bgWidget.setProperty(prop.COLOR, getNormalColor())
+      } catch (_) {}
+    }
+  }
+  hitWidget.addEventListener(event.CLICK_DOWN, (info) => {
+    pressed = true
+    downX = info && typeof info.x === 'number' ? info.x : 0
+    downY = info && typeof info.y === 'number' ? info.y : 0
+    if (bgWidget) {
+      try {
+        bgWidget.setProperty(prop.COLOR, pressColor)
+      } catch (_) {}
+    }
+  })
+  hitWidget.addEventListener(event.MOVE, (info) => {
+    if (!pressed || !info || typeof info.x !== 'number') return
+    if (Math.abs(info.x - downX) > 16 || Math.abs(info.y - downY) > 16) {
+      restore()
+    }
+  })
+  if (event.MOVE_OUT !== undefined) {
+    hitWidget.addEventListener(event.MOVE_OUT, () => restore())
+  }
+  hitWidget.addEventListener(event.CLICK_UP, () => {
+    if (!pressed) return
+    restore()
+    if (typeof onClick === 'function') onClick()
+  })
 }
 
 function createInitialHomeState() {
@@ -44,10 +101,15 @@ function createInitialHomeState() {
     widgets: {
       gpsPillBg: null,
       gpsPillStroke: null,
+      gpsIcon: null,
       gpsBadge: null,
-      syncBtn: null,
+      syncBg: null,
+      syncLabel: null,
+      modeBg: null,
       modeRing: null,
-      modeBtn: null,
+      modeIcon: null,
+      modeLabel: null,
+      statusLed: null,
       statusLabel: null,
       listWidgets: []
     }
@@ -85,7 +147,7 @@ Page(
         color: THEME.bg
       })
 
-      // Top circular-safe GPS status capsule (max corner R = 232.8px < 240px)
+      // Top bezel-safe GPS telemetry pill (x=146, y=22, w=188, h=30, r=15 -> maxR = 232.8px < 240px)
       this.state.widgets.gpsPillBg = createWidget(widget.FILL_RECT, {
         x: 146,
         y: 22,
@@ -103,79 +165,166 @@ Page(
         line_width: 1,
         color: THEME.amber
       })
+      this.state.widgets.gpsIcon = createWidget(widget.IMG, {
+        x: 162,
+        y: 29,
+        w: 16,
+        h: 16,
+        src: 'icons/ic_gps_amber.png'
+      })
       this.state.widgets.gpsBadge = createWidget(widget.TEXT, {
-        x: 152,
+        x: 184,
         y: 22,
-        w: 176,
+        w: 144,
         h: 30,
         color: THEME.amberSoft,
-        text_size: 15,
-        align_h: align.CENTER_H,
+        text_size: 14,
+        align_h: align.LEFT,
         align_v: align.CENTER_V,
-        text: '● GPS SEARCHING'
+        text: 'GPS SEARCHING'
       })
 
-      // Clean brand headline
+      // Flagship brand lockup: custom obsidian-cyan compass badge + TG NAV wordmark
+      createWidget(widget.IMG, {
+        x: 166,
+        y: 61,
+        w: 26,
+        h: 26,
+        src: 'icons/ic_brand_nav.png'
+      })
       createWidget(widget.TEXT, {
-        x: 90,
+        x: 199,
         y: 56,
-        w: 300,
+        w: 126,
         h: 36,
         color: THEME.textPrimary,
-        text_size: 28,
-        align_h: align.CENTER_H,
+        text_size: 27,
+        align_h: align.LEFT,
         align_v: align.CENTER_V,
         text: 'TG NAV'
       })
 
-      // Primary action dock: Sync button + semantic travel mode pill
-      this.state.widgets.syncBtn = createWidget(widget.BUTTON, {
-        x: 48,
-        y: 100,
-        w: 226,
+      // Sculpted Primary Action Dock (maxR = 232.2px < 240px)
+      // Left: Sync Places capsule with bespoke refresh vector icon
+      this.state.widgets.syncBg = createWidget(widget.FILL_RECT, {
+        x: 44,
+        y: 98,
+        w: 216,
         h: 56,
         radius: 28,
-        normal_color: THEME.cyanAction,
-        press_color: THEME.cyanPress,
+        color: THEME.cyanAction
+      })
+      createWidget(widget.STROKE_RECT, {
+        x: 44,
+        y: 98,
+        w: 216,
+        h: 56,
+        radius: 28,
+        line_width: 1,
+        color: 0x38bdf8
+      })
+      createWidget(widget.IMG, {
+        x: 74,
+        y: 116,
+        w: 20,
+        h: 20,
+        src: 'icons/ic_sync_white.png'
+      })
+      this.state.widgets.syncLabel = createWidget(widget.TEXT, {
+        x: 102,
+        y: 98,
+        w: 144,
+        h: 56,
         color: 0xffffff,
         text_size: 20,
-        text: '↻ Sync Places',
-        click_func: () => this.syncNow(true)
+        align_h: align.LEFT,
+        align_v: align.CENTER_V,
+        text: 'Sync Places'
       })
-
-      const curMode = MODE_META[this.state.travelMode] || MODE_META.moto
-      this.state.widgets.modeRing = createWidget(widget.STROKE_RECT, {
-        x: 284,
+      const syncHit = createWidget(widget.IMG, {
+        x: 44,
         y: 98,
-        w: 150,
-        h: 60,
-        radius: 30,
+        w: 216,
+        h: 56,
+        src: ''
+      })
+      attachHomeTap(
+        syncHit,
+        this.state.widgets.syncBg,
+        () => THEME.cyanAction,
+        THEME.cyanPress,
+        () => this.syncNow(true)
+      )
+
+      // Right: Semantic Vehicle Mode Pod with bespoke Moto/Car/Walk silhouette icon
+      const curMode = MODE_META[this.state.travelMode] || MODE_META.moto
+      this.state.widgets.modeBg = createWidget(widget.FILL_RECT, {
+        x: 270,
+        y: 98,
+        w: 166,
+        h: 56,
+        radius: 28,
+        color: curMode.bg
+      })
+      this.state.widgets.modeRing = createWidget(widget.STROKE_RECT, {
+        x: 270,
+        y: 98,
+        w: 166,
+        h: 56,
+        radius: 28,
         line_width: 2,
         color: curMode.border
       })
-      this.state.widgets.modeBtn = createWidget(widget.BUTTON, {
-        x: 286,
-        y: 100,
-        w: 146,
-        h: 56,
-        radius: 28,
-        normal_color: curMode.bg,
-        press_color: THEME.surfaceElevated,
-        color: curMode.text,
-        text_size: 20,
-        text: curMode.label,
-        click_func: () => this.cycleTravelMode()
+      this.state.widgets.modeIcon = createWidget(widget.IMG, {
+        x: 302,
+        y: 114,
+        w: 24,
+        h: 24,
+        src: curMode.icon
       })
+      this.state.widgets.modeLabel = createWidget(widget.TEXT, {
+        x: 334,
+        y: 98,
+        w: 92,
+        h: 56,
+        color: curMode.text,
+        text_size: 19,
+        align_h: align.LEFT,
+        align_v: align.CENTER_V,
+        text: curMode.label
+      })
+      const modeHit = createWidget(widget.IMG, {
+        x: 270,
+        y: 98,
+        w: 166,
+        h: 56,
+        src: ''
+      })
+      attachHomeTap(
+        modeHit,
+        this.state.widgets.modeBg,
+        () => (MODE_META[this.state.travelMode] || MODE_META.moto).bg,
+        THEME.surfaceElevated,
+        () => this.cycleTravelMode()
+      )
 
-      // Subtle server / cache telemetry bar
+      // Subtle telemetry status strip with real geometric LED dot (optically centered)
+      this.state.widgets.statusLed = createWidget(widget.FILL_RECT, {
+        x: 162,
+        y: 170,
+        w: 8,
+        h: 8,
+        radius: 4,
+        color: THEME.cyan
+      })
       this.state.widgets.statusLabel = createWidget(widget.TEXT, {
-        x: 48,
-        y: 164,
-        w: 384,
+        x: 178,
+        y: 162,
+        w: 230,
         h: 24,
         color: THEME.textSecondary,
         text_size: 16,
-        align_h: align.CENTER_H,
+        align_h: align.LEFT,
         align_v: align.CENTER_V,
         text_style: text_style.ELLIPSIS,
         text: this.state.statusText
@@ -260,9 +409,16 @@ Page(
                   if (this.state.widgets.gpsPillStroke) {
                     this.state.widgets.gpsPillStroke.setProperty(prop.COLOR, THEME.emerald)
                   }
+                  if (this.state.widgets.gpsIcon) {
+                    this.state.widgets.gpsIcon.setProperty(prop.MORE, {
+                      x: 176,
+                      src: 'icons/ic_gps_emerald.png'
+                    })
+                  }
                   if (this.state.widgets.gpsBadge) {
                     this.state.widgets.gpsBadge.setProperty(prop.MORE, {
-                      text: '● GPS LOCKED',
+                      x: 198,
+                      text: 'GPS LOCKED',
                       color: THEME.emeraldBright
                     })
                   }
@@ -284,10 +440,14 @@ Page(
 
     setStatus(msg, color) {
       this.state.statusText = msg
+      const col = color || THEME.textSecondary
+      if (this.state.widgets.statusLed) {
+        this.state.widgets.statusLed.setProperty(prop.COLOR, col)
+      }
       if (this.state.widgets.statusLabel) {
         this.state.widgets.statusLabel.setProperty(prop.MORE, {
           text: msg,
-          color: color || THEME.textSecondary
+          color: col
         })
       }
     },
@@ -307,8 +467,8 @@ Page(
       this.syncSeq = (this.syncSeq || 0) + 1
       const reqSeq = this.syncSeq
       this.state.syncing = true
-      if (this.state.widgets.syncBtn) {
-        this.state.widgets.syncBtn.setProperty(prop.TEXT, 'Syncing...')
+      if (this.state.widgets.syncLabel) {
+        this.state.widgets.syncLabel.setProperty(prop.TEXT, 'Syncing...')
       }
       this.clearSyncWatchdog()
       this.syncWatchdog = setTimeout(() => {
@@ -316,8 +476,8 @@ Page(
         if (this.destroyed || reqSeq !== this.syncSeq) return
         if (this.state.syncing) {
           this.state.syncing = false
-          if (this.state.widgets.syncBtn) {
-            this.state.widgets.syncBtn.setProperty(prop.TEXT, '↻ Sync Places')
+          if (this.state.widgets.syncLabel) {
+            this.state.widgets.syncLabel.setProperty(prop.TEXT, 'Sync Places')
           }
         }
       }, 12000)
@@ -332,8 +492,8 @@ Page(
           if (this.destroyed || reqSeq < this.syncSeq) return
           this.clearSyncWatchdog()
           this.state.syncing = false
-          if (this.state.widgets.syncBtn) {
-            this.state.widgets.syncBtn.setProperty(prop.TEXT, '↻ Sync Places')
+          if (this.state.widgets.syncLabel) {
+            this.state.widgets.syncLabel.setProperty(prop.TEXT, 'Sync Places')
           }
 
           if (!res || !res.ok) {
@@ -356,7 +516,7 @@ Page(
           if (this.gpsPaused) return
           const tag = res.backend === 'rust' ? 'Live' : 'Local'
           const count = this.state.destinations.length
-          const msg = `● ${tag} · ${count} ${count === 1 ? 'place' : 'places'}`
+          const msg = `${tag} · ${count} ${count === 1 ? 'place' : 'places'}`
           this.setStatus(msg, THEME.emeraldBright)
           if (showFeedback) showToast({ content: msg })
           this.renderList()
@@ -366,10 +526,10 @@ Page(
           this.clearSyncWatchdog()
           this.state.syncing = false
           if (this.gpsPaused) return
-          if (this.state.widgets.syncBtn) {
-            this.state.widgets.syncBtn.setProperty(prop.TEXT, '↻ Sync Places')
+          if (this.state.widgets.syncLabel) {
+            this.state.widgets.syncLabel.setProperty(prop.TEXT, 'Sync Places')
           }
-          this.setStatus(`● Offline cache · ${this.state.destinations.length} places`, THEME.amber)
+          this.setStatus(`Offline cache · ${this.state.destinations.length} places`, THEME.amber)
           if (showFeedback) showToast({ content: 'Open Zepp app on phone' })
         })
     },
@@ -405,15 +565,20 @@ Page(
 
     updateModeButton() {
       const meta = MODE_META[this.state.travelMode] || MODE_META.moto
+      if (this.state.widgets.modeBg) {
+        this.state.widgets.modeBg.setProperty(prop.COLOR, meta.bg)
+      }
       if (this.state.widgets.modeRing) {
         this.state.widgets.modeRing.setProperty(prop.COLOR, meta.border)
       }
-      if (this.state.widgets.modeBtn) {
-        this.state.widgets.modeBtn.setProperty(prop.MORE, {
-          normal_color: meta.bg,
+      if (this.state.widgets.modeIcon) {
+        this.state.widgets.modeIcon.setProperty(prop.SRC, meta.icon)
+      }
+      if (this.state.widgets.modeLabel) {
+        this.state.widgets.modeLabel.setProperty(prop.MORE, {
+          text: meta.label,
           color: meta.text
         })
-        this.state.widgets.modeBtn.setProperty(prop.TEXT, meta.label)
       }
     },
 
@@ -519,54 +684,61 @@ Page(
       if (!list || list.length === 0) {
         added.push(
           createWidget(widget.FILL_RECT, {
-            x: 42,
-            y: 202,
-            w: 396,
-            h: 164,
+            x: 40,
+            y: 196,
+            w: 400,
+            h: 192,
             radius: 26,
             color: THEME.surface
           }),
           createWidget(widget.STROKE_RECT, {
-            x: 42,
-            y: 202,
-            w: 396,
-            h: 164,
+            x: 40,
+            y: 196,
+            w: 400,
+            h: 192,
             radius: 26,
             line_width: 2,
             color: THEME.border
           }),
+          createWidget(widget.IMG, {
+            x: 220,
+            y: 212,
+            w: 40,
+            h: 40,
+            src: 'icons/ic_empty_compass.png'
+          }),
           createWidget(widget.TEXT, {
             x: 64,
-            y: 218,
+            y: 258,
             w: 352,
             h: 32,
             color: THEME.textPrimary,
             text_size: 22,
             align_h: align.CENTER_H,
             align_v: align.CENTER_V,
-            text: 'No destinations yet'
+            text: 'No Saved Places'
           }),
           createWidget(widget.TEXT, {
             x: 64,
-            y: 254,
+            y: 294,
             w: 352,
-            h: 96,
+            h: 80,
             color: THEME.textSecondary,
-            text_size: 18,
+            text_size: 17,
             align_h: align.CENTER_H,
             align_v: align.CENTER_V,
             text_style: text_style.WRAP,
-            text: 'Send a pin, Google Maps link, or place name to your Telegram bot, then tap Sync.'
+            text: 'Send a pin or Google Maps link to your Telegram bot, then tap Sync.'
           })
         )
         this.state.widgets.listWidgets = added
         return
       }
 
-      const startY = 198
-      const cardX = 36
-      const cardW = SCREEN_W - 72
-      const cardH = 96
+      const startY = 194
+      const cardX = 34
+      const cardW = SCREEN_W - 68
+      const cardH = 94
       const gap = 12
 
       for (let i = 0; i < list.length; i++) {
@@ -594,14 +766,21 @@ Page(
             line_width: 2,
             color: THEME.crimson
           })
+          const trashIcon = createWidget(widget.IMG, {
+            x: cardX + 20,
+            y: y + 13,
+            w: 20,
+            h: 20,
+            src: 'icons/ic_trash_red.png'
+          })
           const prompt = createWidget(widget.TEXT, {
-            x: cardX + 18,
+            x: cardX + 46,
             y: y + 8,
-            w: cardW - 36,
+            w: cardW - 66,
             h: 30,
             color: 0xfef08a,
             text_size: 19,
-            align_h: align.CENTER_H,
+            align_h: align.LEFT,
             align_v: align.CENTER_V,
             text_style: text_style.ELLIPSIS,
             text: `Remove ${dest.name || 'place'}?`
@@ -609,13 +788,13 @@ Page(
           const cancelBtn = createWidget(widget.BUTTON, {
             x: cardX + 16,
             y: y + 44,
-            w: 180,
-            h: 42,
-            radius: 21,
+            w: 184,
+            h: 40,
+            radius: 20,
             normal_color: THEME.surfaceElevated,
             press_color: THEME.border,
             color: THEME.textPrimary,
-            text_size: 19,
+            text_size: 18,
             text: 'Keep',
             click_func: () => {
               this.state.selectedDeleteId = null
@@ -623,20 +802,20 @@ Page(
             }
           })
           const delBtn = createWidget(widget.BUTTON, {
-            x: cardX + cardW - 196,
+            x: cardX + cardW - 200,
             y: y + 44,
-            w: 180,
-            h: 42,
-            radius: 21,
+            w: 184,
+            h: 40,
+            radius: 20,
             normal_color: THEME.crimsonDark,
             press_color: 0xb91c1c,
             color: 0xffffff,
-            text_size: 19,
+            text_size: 18,
             text: 'Delete',
             click_func: () => this.deleteDestination(dest)
           })
 
-          added.push(bg, stroke, prompt, cancelBtn, delBtn)
+          added.push(bg, stroke, trashIcon, prompt, cancelBtn, delBtn)
           continue
         }
 
@@ -659,7 +838,6 @@ Page(
         }
 
         const isFav = Boolean(dest.favorite)
-        const displayName = isFav ? `★ ${dest.name}` : dest.name
 
         const bg = createWidget(widget.FILL_RECT, {
           x: cardX,
@@ -676,50 +854,63 @@ Page(
           h: cardH,
           radius: 24,
           line_width: 2,
-          color: isFav ? 0x78350f : THEME.border
+          color: isFav ? 0x78440a : THEME.border
         })
-        const accent = createWidget(widget.FILL_RECT, {
-          x: cardX + 12,
-          y: y + 20,
-          w: 5,
-          h: 56,
-          radius: 3,
-          color: isFav ? THEME.amberSoft : THEME.cyan
+        // Sculpted icon medallion (star for favorite, pin for saved destination)
+        const medallionBg = createWidget(widget.FILL_RECT, {
+          x: cardX + 14,
+          y: y + 25,
+          w: 44,
+          h: 44,
+          radius: 15,
+          color: isFav ? THEME.amberDeep : THEME.cyanDeep
+        })
+        const medallionStroke = createWidget(widget.STROKE_RECT, {
+          x: cardX + 14,
+          y: y + 25,
+          w: 44,
+          h: 44,
+          radius: 15,
+          line_width: 1,
+          color: isFav ? 0x92400e : 0x164e63
+        })
+        const cardIcon = createWidget(widget.IMG, {
+          x: cardX + 25,
+          y: y + 36,
+          w: 22,
+          h: 22,
+          src: isFav ? 'icons/ic_star_amber.png' : 'icons/ic_pin_cyan.png'
         })
         const title = createWidget(widget.TEXT, {
-          x: cardX + 28,
+          x: cardX + 70,
           y: y + 14,
-          w: cardW - 76,
-          h: 36,
+          w: cardW - 110,
+          h: 34,
           color: isFav ? 0xfef3c7 : THEME.textPrimary,
-          text_size: 24,
+          text_size: 23,
           align_h: align.LEFT,
           align_v: align.CENTER_V,
           text_style: text_style.ELLIPSIS,
-          text: displayName || 'Destination'
+          text: dest.name || 'Destination'
         })
         const subtitle = createWidget(widget.TEXT, {
-          x: cardX + 28,
-          y: y + 54,
-          w: cardW - 76,
+          x: cardX + 70,
+          y: y + 52,
+          w: cardW - 110,
           h: 26,
           color: hasRoad ? THEME.cyan : THEME.textSecondary,
-          text_size: 18,
+          text_size: 17,
           align_h: align.LEFT,
           align_v: align.CENTER_V,
           text_style: text_style.ELLIPSIS,
           text: subText
         })
-        const chevron = createWidget(widget.TEXT, {
-          x: cardX + cardW - 42,
-          y: y + 26,
-          w: 28,
-          h: 44,
-          color: THEME.textMuted,
-          text_size: 30,
-          align_h: align.CENTER_H,
-          align_v: align.CENTER_V,
-          text: '›'
+        const chevronIcon = createWidget(widget.IMG, {
+          x: cardX + cardW - 34,
+          y: y + 38,
+          w: 18,
+          h: 18,
+          src: 'icons/ic_chevron_right.png'
         })
         const hit = createWidget(widget.IMG, {
           x: cardX,
@@ -737,6 +928,9 @@ Page(
           longPressed = false
           pressStartX = info && typeof info.x === 'number' ? info.x : 0
           pressStartY = info && typeof info.y === 'number' ? info.y : 0
+          try {
+            bg.setProperty(prop.COLOR, THEME.surfaceElevated)
+          } catch (_) {}
           this.clearHoldTimer()
           this.holdTimer = setTimeout(() => {
             this.holdTimer = null
@@ -752,15 +946,29 @@ Page(
           if (Math.abs(info.x - pressStartX) > 16 || Math.abs(info.y - pressStartY) > 16) {
             moved = true
             this.clearHoldTimer()
+            try {
+              bg.setProperty(prop.COLOR, THEME.surface)
+            } catch (_) {}
           }
         })
+        if (event.MOVE_OUT !== undefined) {
+          hit.addEventListener(event.MOVE_OUT, () => {
+            this.clearHoldTimer()
+            try {
+              bg.setProperty(prop.COLOR, THEME.surface)
+            } catch (_) {}
+          })
+        }
         hit.addEventListener(event.CLICK_UP, () => {
           this.clearHoldTimer()
+          try {
+            bg.setProperty(prop.COLOR, THEME.surface)
+          } catch (_) {}
           if (longPressed || moved) return
           this.openDestination(dest)
         })
 
-        added.push(bg, stroke, accent, title, subtitle, chevron, hit)
+        added.push(bg, stroke, medallionBg, medallionStroke, cardIcon, title, subtitle, chevronIcon, hit)
       }
 
       const bottomY = startY + list.length * (cardH + gap) + 12
